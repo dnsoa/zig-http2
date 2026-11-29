@@ -39,7 +39,8 @@ pub fn build(b: *std.Build) void {
     });
     example_mod.addImport("zig_http2", mod);
     const example_exe = b.addExecutable(.{ .name = "zig-http2-example", .root_module = example_mod });
-    b.installArtifact(example_exe);
-    const example_step = b.step("example", "Build the example (server + client over a socketpair)");
-    example_step.dependOn(&example_exe.step);
+    const install_example = b.addInstallArtifact(example_exe, .{});
+    b.getInstallStep().dependOn(&install_example.step);
+    const example_step = b.step("example", "Build and install the example (server + client over a socketpair)");
+    example_step.dependOn(&install_example.step);
 }
