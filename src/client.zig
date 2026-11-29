@@ -320,7 +320,7 @@ pub const Stream = struct {
             if (end_stream) {
                 var idx0: usize = 0;
                 var off0: usize = 0;
-                try c.writeDataVecWindowForStream(self, &.{}, &idx0, &off0, 0, true);
+                _ = try c.writeDataVecWindowForStream(self, &.{}, &idx0, &off0, 0, true, 0);
                 c.noteEnd(self, true, false);
             }
             return;
@@ -340,7 +340,7 @@ pub const Stream = struct {
                 c.sched.rotateTail(self);
                 c.sched.wakeNext(c.io, c.conn_send_window);
             }
-            const n = blk: while (true) {
+            const res: struct { n: usize, iw_gen: u64 } = blk: while (true) {
                 if (c.dead.load(.acquire)) {
                     c.sched.leaveAndWake(c.io, self, c.conn_send_window);
                     c.send_mu.unlock(c.io);
@@ -368,7 +368,7 @@ pub const Stream = struct {
                     const want: i64 = @intCast(@min(remaining, @as(usize, @intCast(@min(avail, batch_cap)))));
                     self.send_window -= want;
                     c.conn_send_window -= want;
-                    break :blk @as(usize, @intCast(want));
+                    break :blk .{ .n = @as(usize, @intCast(want)), .iw_gen = c.peer_iw_reduce_gen.load(.monotonic) };
                 }
 
                 c.sched.pushTail(self);
@@ -395,11 +395,12 @@ pub const Stream = struct {
                 if (off + got < total_len and self.priority.incremental) {
                     rotate_on_reentry = true;
                 }
-                break :blk got;
+                break :blk .{ .n = got, .iw_gen = c.peer_iw_reduce_gen.load(.monotonic) };
             };
             c.send_mu.unlock(c.io);
+            const n = res.n;
             const last = off + n == total_len;
-            c.writeDataVecWindowForStream(self, slices, &s_idx, &s_off, n, end_stream and last) catch |err| {
+            const wrote = c.writeDataVecWindowForStream(self, slices, &s_idx, &s_off, n, end_stream and last, res.iw_gen) catch |err| {
                 c.send_mu.lockUncancelable(c.io);
                 if (err == error.StreamReset or err == error.StreamClosed) {
                     self.send_window = @min(@as(i64, 0x7fff_ffff), self.send_window + @as(i64, @intCast(n)));
@@ -411,6 +412,13 @@ pub const Stream = struct {
                 c.send_mu.unlock(c.io);
                 return err;
             };
+            if (!wrote) {
+                // Peer lowered SETTINGS_INITIAL_WINDOW_SIZE (and SETTINGS(ACK)
+                // was flushed) before we entered `fw.lock()`; credit was already
+                // refunded — retry reservation against the updated window.
+                rotate_on_reentry = false;
+                continue;
+            }
             off += n;
             if (last and stayed_in_sched) {
                 c.send_mu.lockUncancelable(c.io);
@@ -694,11 +702,18 @@ pub const Stream = struct {
         const c = self.client;
         if (!c.tryBeginOp()) return error.ConnectionClosed;
         defer c.endOp();
-        // Wake local waiters and immediately reclaim unread buffers/flow-control
-        // credit before writing RST_STREAM(CANCEL) so slow callers calling
-        // cancel() do not pin connection receive window or memory until close().
-        const res = self.abortLocal();
+        // Hold `c.streams_mu` across `abortLocalLocked`, `wakeStreamSender`, and
+        // `noteEnd` so a worker woken from `readEvent`/`readBody`/`send` that
+        // immediately runs `defer s.close()` -> `removeStream()` blocks on
+        // `streams_mu` instead of freeing `self` while `cancel()` still touches it.
+        // Lock order: `streams_mu -> {recv_mu, send_mu, admit_mu}`.
+        c.streams_mu.lockUncancelable(c.io);
+        const sid = self.id;
+        const res = self.abortLocalLocked();
         c.noteEnd(self, true, true); // reset closes both directions
+        c.streams_mu.unlock(c.io);
+        // Never touch `self` after unlocking `streams_mu`: a woken worker may
+        // now have destroyed `self` via `Stream.close()`.
         if (c.dead.load(.acquire)) return error.ConnectionClosed;
         if (res.owed > 0) {
             const conn_amt = c.creditConn(res.owed, true);
@@ -707,7 +722,7 @@ pub const Stream = struct {
         if (res.send_rst) {
             var p: [4]u8 = undefined;
             std.mem.writeInt(u32, &p, @backingInt(p2.ErrorCode.cancel), .big);
-            try c.writeFrame(.rst_stream, 0, self.id, &p);
+            try c.writeFrame(.rst_stream, 0, sid, &p);
         }
     }
 
@@ -716,14 +731,17 @@ pub const Stream = struct {
     /// Returns the unconsumed flow-control cost owed back to `conn_recv_window` and
     /// whether a wire `RST_STREAM(CANCEL)` still needs to be emitted (false if
     /// already cancelled, reset, GOAWAY-refused, or fully closed).
-    /// Touches no wire; idempotent and callable from any thread.
-    fn abortLocal(self: *Stream) struct { owed: u32, send_rst: bool } {
+    /// Caller MUST hold `self.client.streams_mu`. Touches no wire; idempotent.
+    fn abortLocalLocked(self: *Stream) struct { owed: u32, send_rst: bool } {
         const c = self.client;
-        self.aborted.store(true, .release);
         self.recv_mu.lockUncancelable(c.io);
         const already_closed = self.cancelled or self.reset != null or self.goaway_refused or
             (self.remote_closed and self.local_closed.load(.acquire));
         self.cancelled = true;
+        // Publish `aborted` under `recv_mu` AFTER setting `cancelled = true` so a
+        // woken sender entering `Stream.close()` always observes `cancelled == true`
+        // under `recv_mu` and cannot race into a redundant `cancel()`.
+        self.aborted.store(true, .release);
         const owed = self.unconsumedFcCost();
         self.freeQueued(c.gpa);
         self.recv_cond.broadcast(c.io);
@@ -849,6 +867,10 @@ pub const Client = struct {
     send_mu: Io.Mutex = .init,
     send_cond: Io.Condition = .init,
     conn_send_window: i64 = p2.default_window,
+    /// Incremented under `send_mu` whenever peer `SETTINGS_INITIAL_WINDOW_SIZE`
+    /// decreases, so `writeDataVecWindowForStream` detects an unlocked-gap window
+    /// reduction after `SETTINGS(ACK)` and retries without emitting over-window DATA.
+    peer_iw_reduce_gen: std.atomic.Value(u64) = .init(0),
     sched: priority_sched.PriorityScheduler(Stream) = .{},
 
     // Inbound (receive) flow control, connection level: every DATA frame is
@@ -1161,6 +1183,35 @@ pub const Client = struct {
         try self.writeFrame(.priority_update, 0, 0, payload[0 .. 4 + fv.len]);
     }
 
+    /// Cancels an active stream by ID without requiring a live `*Stream` pointer.
+    /// Safe to call concurrently with another thread owning `*Stream` (even if
+    /// that thread completes and calls `Stream.close()` concurrently). No-op if
+    /// `sid` is already closed or unknown.
+    pub fn cancelStream(self: *Client, sid: u31) !void {
+        if (!self.tryBeginOp()) return error.ConnectionClosed;
+        defer self.endOp();
+        var owed: u32 = 0;
+        var send_rst = false;
+        self.streams_mu.lockUncancelable(self.io);
+        if (self.streams.get(sid)) |st| {
+            const res = st.abortLocalLocked();
+            self.noteEnd(st, true, true);
+            owed = res.owed;
+            send_rst = res.send_rst;
+        }
+        self.streams_mu.unlock(self.io);
+        if (self.dead.load(.acquire)) return error.ConnectionClosed;
+        if (owed > 0) {
+            const conn_amt = self.creditConn(owed, true);
+            self.writeWindowUpdates(conn_amt, 0, 0);
+        }
+        if (send_rst) {
+            var p: [4]u8 = undefined;
+            std.mem.writeInt(u32, &p, @backingInt(p2.ErrorCode.cancel), .big);
+            try self.writeFrame(.rst_stream, 0, sid, &p);
+        }
+    }
+
     /// Emits an RFC 9218 `PRIORITY_UPDATE` frame on stream `0` for `sid` (`> 0` odd client ID)
     /// and updates the local outbound scheduler if `sid` is currently open.
     pub fn sendPriorityUpdate(self: *Client, sid: u31, prio: p2.StreamPriority) !void {
@@ -1333,7 +1384,8 @@ pub const Client = struct {
         start_off: *usize,
         byte_count: usize,
         end_stream: bool,
-    ) !void {
+        expected_iw_gen: u64,
+    ) !bool {
         const fw = self.writer();
         fw.lock();
         if (fw.broken) {
@@ -1352,12 +1404,33 @@ pub const Client = struct {
             try fw.finishAndUnlockEx(null, true);
             return error.StreamClosed;
         }
+        if (byte_count > 0 and self.peer_iw_reduce_gen.load(.acquire) != expected_iw_gen) {
+            // Lock order: `fw.mu -> send_mu` (matches `openStreamWithBodyImpl`).
+            // If a concurrent `SETTINGS(INITIAL_WINDOW_SIZE)` reduction drove
+            // `st.send_window < 0` (meaning `SETTINGS(ACK)` may already have
+            // flushed ahead of us on the wire), refund the reservation and let
+            // `Stream.sendVec` retry against the reduced window (RFC 9113 §6.9.2).
+            self.send_mu.lockUncancelable(self.io);
+            const over_window = st.send_window < 0;
+            if (over_window) {
+                st.send_window = @min(@as(i64, 0x7fff_ffff), st.send_window + @as(i64, @intCast(byte_count)));
+                self.conn_send_window = @min(@as(i64, 0x7fff_ffff), self.conn_send_window + @as(i64, @intCast(byte_count)));
+                self.send_cond.broadcast(self.io);
+                self.sched.wakeNext(self.io, self.conn_send_window);
+            }
+            self.send_mu.unlock(self.io);
+            if (over_window) {
+                try fw.finishAndUnlockEx(null, true);
+                return false;
+            }
+        }
         const err_opt: ?anyerror = if (p2.runTimed(self.io, fw.write_timeout_ms, writeStreamDataVecWindowThunk, .{ fw, &self.peer_max_frame, st.id, slices, start_idx, start_off, byte_count, end_stream })) |_|
             null
         else |e|
             e;
         if (err_opt == null and end_stream) st.local_closed.store(true, .release);
         try fw.finishAndUnlockEx(err_opt, true);
+        return true;
     }
 
     fn writeStreamTrailersThunk(fw: *frame_writer.FrameWriter, sid: u31, max: usize, block: []const u8) anyerror!void {
@@ -2240,7 +2313,7 @@ pub const Client = struct {
                 self.streams_mu.unlock(self.io);
                 if (kind == .headers) kind.headers.deinit(self.gpa);
                 if (fc_cost > 0) {
-                    const conn_amt = self.creditConn(fc_cost, false);
+                    const conn_amt = self.creditConnEx(fc_cost, false, false);
                     self.writeWindowUpdates(conn_amt, 0, 0);
                 }
                 if (flood_charge and self.recordControlFlood()) {
@@ -2355,7 +2428,7 @@ pub const Client = struct {
                 // The frame is dropped: return the connection window we
                 // deducted on arrival (batched to avoid 1-byte WU amplification).
                 if (fc_cost > 0) {
-                    const conn_amt = self.creditConn(fc_cost, false);
+                    const conn_amt = self.creditConnEx(fc_cost, false, false);
                     self.writeWindowUpdates(conn_amt, 0, 0);
                 }
                 if (self.recordControlFlood()) {
@@ -2412,7 +2485,7 @@ pub const Client = struct {
                 // emitting RST_STREAM(STREAM_CLOSED) or charging FloodGuard;
                 // over-window DATA charges FloodGuard (no duplicate RST_STREAM).
                 if (fc_cost > 0) {
-                    const conn_amt = self.creditConn(fc_cost, false);
+                    const conn_amt = self.creditConnEx(fc_cost, false, false);
                     self.writeWindowUpdates(conn_amt, 0, 0);
                 }
                 if (cancel_over_window and self.recordControlFlood()) {
@@ -2442,24 +2515,32 @@ pub const Client = struct {
             // closed streams). Use batched credit (`flush_all = false`) so
             // 1-byte closed-stream DATA floods cannot trigger per-frame WUs.
             if (fc_cost > 0) {
-                const conn_amt = self.creditConn(fc_cost, false);
+                const conn_amt = self.creditConnEx(fc_cost, false, false);
                 self.writeWindowUpdates(conn_amt, 0, 0);
             }
         }
     }
 
     /// Records `amt` consumed/reclaimed connection-level bytes and returns the
-    /// stream-0 WINDOW_UPDATE increment to emit. When `flush_all` is false
-    /// (stream still receiving), batches until half of `connection_window_size`;
-    /// when `flush_all` is true (stream ended or removed), flushes all pending
-    /// connection credit so sub-threshold credit is never stranded on idle.
+    /// stream-0 WINDOW_UPDATE increment to emit. Uses adaptive low-water
+    /// replenishment so active consumers never deadlock when other unread
+    /// streams pin more than half of `connection_window_size`.
     fn creditConn(self: *Client, amt: u32, flush_all: bool) u32 {
+        return self.creditConnEx(amt, flush_all, true);
+    }
+
+    /// Like `creditConn`; `adaptive_low_water` is enabled for active consumer
+    /// credits (flushing once `conn_recv_pending >= conn_recv_window`, i.e.,
+    /// half of the remaining unbuffered connection window) and disabled for
+    /// discarded closed/reset-stream `DATA` so 1-byte closed-stream floods
+    /// cannot trigger per-frame stream-0 `WINDOW_UPDATE` amplification.
+    fn creditConnEx(self: *Client, amt: u32, flush_all: bool, adaptive_low_water: bool) u32 {
         self.fc_mu.lockUncancelable(self.io);
         defer self.fc_mu.unlock(self.io);
         self.conn_recv_pending += @as(i64, amt);
         if (self.conn_recv_pending <= 0) return 0;
         const threshold = @max(@as(i64, 1), p2.clampConnWindow(self.cfg.connection_window_size) >> 1);
-        if (flush_all or self.conn_recv_pending >= threshold) {
+        if (flush_all or self.conn_recv_pending >= threshold or (adaptive_low_water and self.conn_recv_pending >= self.conn_recv_window)) {
             const room: i64 = 0x7fff_ffff - self.conn_recv_window;
             const grant = @min(self.conn_recv_pending, @max(@as(i64, 0), room));
             if (grant > 0) {
@@ -2522,33 +2603,43 @@ pub const Client = struct {
         // Length == 4 is guaranteed by proto.validateInboundFrame before dispatch.
         const incr: i64 = @intCast(std.mem.readInt(u32, payload[0..4], .big) & 0x7fff_ffff);
         // A 0 increment is a PROTOCOL_ERROR: connection-level is fatal, stream
-        // level resets just that stream (RFC 7540 §6.9).
+        // level resets just that stream (RFC 9113 §6.9), while closed streams
+        // are ignored per RFC 9113 §5.1 (still charged to FloodGuard).
         if (incr == 0) {
             if (sid == 0) {
                 self.sendGoaway(.protocol_error);
                 return error.ProtocolError;
             }
+            var reset_live = false;
             self.streams_mu.lockUncancelable(self.io);
             if (self.streams.get(sid)) |st| {
-                st.aborted.store(true, .release);
-                st.recv_mu.lockUncancelable(self.io);
-                if (st.reset == null) st.reset = @backingInt(p2.ErrorCode.protocol_error);
-                st.recv_cond.broadcast(self.io);
-                st.recv_mu.unlock(self.io);
-                self.wakeStreamSender(st);
-                self.noteEnd(st, true, true);
+                // `st.remote_closed` is reader-thread-only; checking it alongside
+                // `local_closed` avoids resetting a fully-closed stream awaiting `close()`.
+                if (!st.aborted.load(.acquire) and !(st.remote_closed and st.local_closed.load(.acquire))) {
+                    st.aborted.store(true, .release);
+                    st.recv_mu.lockUncancelable(self.io);
+                    if (st.reset == null) st.reset = @backingInt(p2.ErrorCode.protocol_error);
+                    st.recv_cond.broadcast(self.io);
+                    st.recv_mu.unlock(self.io);
+                    self.wakeStreamSender(st);
+                    self.noteEnd(st, true, true);
+                    reset_live = true;
+                }
             }
             self.streams_mu.unlock(self.io);
-            var p: [4]u8 = undefined;
-            std.mem.writeInt(u32, &p, @backingInt(p2.ErrorCode.protocol_error), .big);
-            self.writeFrame(.rst_stream, 0, sid, &p) catch {};
+            if (reset_live) {
+                var p: [4]u8 = undefined;
+                std.mem.writeInt(u32, &p, @backingInt(p2.ErrorCode.protocol_error), .big);
+                self.writeFrame(.rst_stream, 0, sid, &p) catch {};
+            }
             if (self.recordControlFlood()) {
                 self.sendGoaway(.enhance_your_calm);
                 return error.ProtocolError;
             }
             return;
         }
-        if (incr < p2.small_window_update_threshold) {
+        const charged_small = incr < p2.small_window_update_threshold;
+        if (charged_small) {
             if (self.recordControlFlood()) {
                 self.sendGoaway(.enhance_your_calm);
                 return error.ProtocolError;
@@ -2557,6 +2648,7 @@ pub const Client = struct {
         var conn_overflow = false;
         var overflow_sid: ?u31 = null;
         var updated_window = false;
+        var ignored_closed = false;
         {
             self.streams_mu.lockUncancelable(self.io);
             defer self.streams_mu.unlock(self.io);
@@ -2576,7 +2668,7 @@ pub const Client = struct {
                         }
                     }
                 } else if (self.streams.get(sid)) |st| {
-                    if (!st.aborted.load(.acquire)) {
+                    if (!st.aborted.load(.acquire) and !(st.remote_closed and st.local_closed.load(.acquire))) {
                         if (st.send_window + incr > 0x7fff_ffff) {
                             // Stream overflow: close the stream locally and
                             // reset just that stream (RFC 7540 §6.9.1). Defer
@@ -2591,7 +2683,11 @@ pub const Client = struct {
                             updated_window = true;
                             if (st.send_window > 0) st.send_cond.broadcast(self.io);
                         }
+                    } else {
+                        ignored_closed = true;
                     }
+                } else {
+                    ignored_closed = true;
                 }
             }
             if (overflow_st) |st| {
@@ -2608,6 +2704,11 @@ pub const Client = struct {
         }
         if (updated_window) {
             self.noteSubstantiveRx();
+        } else if (ignored_closed and !charged_small) {
+            if (self.recordControlFlood()) {
+                self.sendGoaway(.enhance_your_calm);
+                return error.ProtocolError;
+            }
         }
         // Send the reset outside streams_mu/send_mu: writeFrame takes write_mu,
         // and openStream takes write_mu -> streams_mu, so holding streams_mu
@@ -2710,6 +2811,9 @@ pub const Client = struct {
             const delta: i64 = @as(i64, new_iw) - @as(i64, self.peer_initial_window.load(.acquire));
             self.peer_initial_window.store(new_iw, .release);
             if (delta != 0) {
+                if (delta < 0) {
+                    _ = self.peer_iw_reduce_gen.fetchAdd(1, .acq_rel);
+                }
                 var it = self.streams.valueIterator();
                 while (it.next()) |s| {
                     // RFC 9113 §6.9.2: only adjust send windows on streams in
@@ -8616,7 +8720,7 @@ test "R2 Batch 1 client regressions: DATA precedes queued SETTINGS(ACK), trailer
         const slices = [_][]const u8{"xyz"};
         var idx: usize = 0;
         var off: usize = 0;
-        try client.writeDataVecWindowForStream(&st, &slices, &idx, &off, 3, false);
+        try testing.expect(try client.writeDataVecWindowForStream(&st, &slices, &idx, &off, 3, false, 0));
 
         const written = fixed_w.buffered();
         try testing.expectEqual(@as(usize, 9 + 3 + 9), written.len);
@@ -9133,5 +9237,305 @@ test "R2 Batch 2 client regressions: idempotent cancel, cancel+close ring, RST/G
         try testing.expect(ev2.data.end_stream);
         try testing.expectEqualStrings(body, ev2.data.payload);
         try testing.expect(!client.dead.load(.acquire));
+    }
+}
+
+test "R3 Batch 1 client regressions: cross-thread cancel UAF/cancelStream, receive-window deadlock, SETTINGS wire-order refund, and WINDOW_UPDATE flood" {
+    const io = testing.io;
+
+    // 1. P0-1: Cross-thread `Stream.cancel()` + worker `defer s.close()` stress AND `Client.cancelStream(sid)`.
+    {
+        const addr = try net.IpAddress.parse("127.0.0.1", 0);
+        var srv = try addr.listen(io, .{ .mode = .stream, .reuse_address = true });
+        defer srv.deinit(io);
+        const port = srv.socket.address.ip4.port;
+        const caddr = try net.IpAddress.parse("127.0.0.1", port);
+        const cstream = try caddr.connect(io, .{ .mode = .stream });
+        var accepted = try srv.accept(io);
+        defer accepted.close(io);
+
+        var crbuf: [8192]u8 = undefined;
+        var cwbuf: [8192]u8 = undefined;
+        var csr = cstream.reader(io, &crbuf);
+        var csw = cstream.writer(io, &cwbuf);
+        var client: Client = undefined;
+        try client.init(io, testing.allocator, &csr.interface, &csw.interface);
+
+        var arbuf: [8192]u8 = undefined;
+        var awbuf: [4096]u8 = undefined;
+        var asr = accepted.reader(io, &arbuf);
+        var asw = accepted.writer(io, &awbuf);
+        try ctHandshake(&asr.interface, &asw.interface);
+
+        // Background server drain thread so socket buffers never stall writes.
+        const Drain = struct {
+            r: *Io.Reader,
+            fn run(self: *@This()) void {
+                while (true) {
+                    var f = ctRead(testing.allocator, self.r) catch return;
+                    f.deinit(testing.allocator);
+                }
+            }
+        };
+        var dr: Drain = .{ .r = &asr.interface };
+        const drain_th = try std.Thread.spawn(.{}, Drain.run, .{&dr});
+        defer {
+            client.deinit();
+            cstream.close(io);
+            drain_th.join();
+        }
+
+        const Worker = struct {
+            s: *Stream,
+            entered: Io.Event = .unset,
+            fn run(self: *@This()) void {
+                defer self.s.close();
+                var arena = std.heap.ArenaAllocator.init(testing.allocator);
+                defer arena.deinit();
+                self.entered.set(testing.io);
+                _ = self.s.readEvent(arena.allocator()) catch {};
+            }
+        };
+
+        for (0..32) |i| {
+            const s = try client.openStream(.{ .path = "/cancel-race" }, true);
+            const sid = s.id;
+            var w: Worker = .{ .s = s };
+            const wth = try std.Thread.spawn(.{}, Worker.run, .{&w});
+            try w.entered.wait(io);
+            if (i % 2 == 0) {
+                try s.cancel();
+            } else {
+                try client.cancelStream(sid);
+            }
+            wth.join();
+            try testing.expectEqual(@as(u32, 0), client.activeStreams());
+            // Cancelling an already-closed stream ID is a safe no-op.
+            try client.cancelStream(sid);
+        }
+    }
+}
+
+test "R3 Batch 1 client regressions (part 2): receive-window deadlock, SETTINGS wire-order refund, and WINDOW_UPDATE flood" {
+    const io = testing.io;
+
+    // 2. P1-1: Connection receive flow-control must NOT deadlock when unread streams pin > cwnd / 2.
+    {
+        const addr = try net.IpAddress.parse("127.0.0.1", 0);
+        var srv = try addr.listen(io, .{ .mode = .stream, .reuse_address = true });
+        defer srv.deinit(io);
+        const port = srv.socket.address.ip4.port;
+        const caddr = try net.IpAddress.parse("127.0.0.1", port);
+        const cstream = try caddr.connect(io, .{ .mode = .stream });
+        defer cstream.close(io);
+        var accepted = try srv.accept(io);
+        defer accepted.close(io);
+
+        var crbuf: [16384]u8 = undefined;
+        var cwbuf: [8192]u8 = undefined;
+        var csr = cstream.reader(io, &crbuf);
+        var csw = cstream.writer(io, &cwbuf);
+        var client: Client = undefined;
+        try client.initWithConfig(io, testing.allocator, &csr.interface, &csw.interface, .{
+            .connection_window_size = 65535,
+            .initial_window_size = 40000,
+        });
+        defer client.deinit();
+
+        var arbuf: [8192]u8 = undefined;
+        var awbuf: [16384]u8 = undefined;
+        var asr = accepted.reader(io, &arbuf);
+        var asw = accepted.writer(io, &awbuf);
+        var pf: [p2.preface.len]u8 = undefined;
+        try asr.interface.readSliceAll(&pf);
+        var cs = try ctRead(testing.allocator, &asr.interface);
+        cs.deinit(testing.allocator);
+        try ctWrite(&asw.interface, .settings, 0, 0, "");
+        try ctWrite(&asw.interface, .settings, p2.flag_ack, 0, "");
+
+        const s1 = try client.openStream(.{ .path = "/unread" }, true);
+        defer s1.close();
+        const s2 = try client.openStream(.{ .path = "/active" }, true);
+        defer s2.close();
+
+        const h200 = [_]u8{0x88};
+        try ctWrite(&asw.interface, .headers, p2.flag_end_headers, 1, &h200);
+        try ctWrite(&asw.interface, .headers, p2.flag_end_headers, 3, &h200);
+
+        // Pin 35,000 bytes (> 65535/2 = 32767) unread on stream 1 (split into <=16384B frames).
+        const chunk16k: [16000]u8 = @splat('u');
+        const chunk3k: [3000]u8 = @splat('u');
+        try ctWrite(&asw.interface, .data, 0, 1, &chunk16k);
+        try ctWrite(&asw.interface, .data, 0, 1, &chunk16k);
+        try ctWrite(&asw.interface, .data, 0, 1, &chunk3k);
+
+        // Send 30,000 bytes on stream 3 (leaving only 535 bytes of conn_recv_window).
+        const chunk15k: [15000]u8 = @splat('a');
+        try ctWrite(&asw.interface, .data, 0, 3, &chunk15k);
+        try ctWrite(&asw.interface, .data, 0, 3, &chunk15k);
+        var peer_conn_win: usize = 65535 - 35_000 - 30_000;
+        var peer_stream_win: usize = 40_000 - 30_000;
+
+        // Read headers + 30,000 bytes on stream 3: adaptive low-water MUST emit stream-0 WINDOW_UPDATE
+        // even though 35,000 > cwnd/2 bytes remain pinned unread on stream 1.
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const ev_h = try s2.readEvent(arena.allocator());
+        try testing.expect(ev_h == .headers);
+        var rbuf: [8192]u8 = undefined;
+        var got_s2: usize = 0;
+        while (got_s2 < 30_000) {
+            const n = try s2.readBody(&rbuf);
+            try testing.expect(n > 0);
+            got_s2 += n;
+        }
+
+        // Send 30,000 more bytes (END_STREAM) in chunks bounded by real replenished windows.
+        var rem_send: usize = 30_000;
+        var saw_conn_wu = false;
+        while (rem_send > 0) {
+            while (peer_conn_win == 0 or peer_stream_win == 0) {
+                var f = try ctRead(testing.allocator, &asr.interface);
+                defer f.deinit(testing.allocator);
+                if (f.hdr.ftype == .window_update) {
+                    const inc = std.mem.readInt(u32, f.payload[0..4], .big) & 0x7fff_ffff;
+                    if (f.hdr.sid == 0) {
+                        peer_conn_win += inc;
+                        saw_conn_wu = true;
+                    } else if (f.hdr.sid == 3) {
+                        peer_stream_win += inc;
+                    }
+                }
+            }
+            const send_n = @min(@min(rem_send, @min(peer_conn_win, peer_stream_win)), chunk15k.len);
+            const flags: u8 = if (send_n == rem_send) p2.flag_end_stream else 0;
+            try ctWrite(&asw.interface, .data, flags, 3, chunk15k[0..send_n]);
+            peer_conn_win -= send_n;
+            peer_stream_win -= send_n;
+            rem_send -= send_n;
+            while (got_s2 < 60_000 - rem_send) {
+                const n = try s2.readBody(&rbuf);
+                try testing.expect(n > 0);
+                got_s2 += n;
+            }
+        }
+        try testing.expect(saw_conn_wu);
+        try testing.expectEqual(@as(usize, 0), try s2.readBody(&rbuf));
+        try testing.expectEqual(@as(usize, 60_000), got_s2);
+    }
+
+    // 3. P1-2: `writeDataVecWindowForStream` detects unlocked-gap SETTINGS_INITIAL_WINDOW_SIZE
+    //    reduction, refunds credit, and emits 0 over-window DATA bytes.
+    {
+        var wire_buf: [256]u8 = undefined;
+        var fixed_w = Io.Writer.fixed(&wire_buf);
+        var dummy_r_buf: [16]u8 = undefined;
+        var dummy_r = Io.Reader.fixed(&dummy_r_buf);
+        var client: Client = .{
+            .io = io,
+            .gpa = testing.allocator,
+            .r = &dummy_r,
+            .w = &fixed_w,
+            .dec = hpack.Decoder.init(testing.allocator, 4096),
+            .fw = .{ .io = io, .w = &fixed_w, .gpa = testing.allocator },
+            .fw_bound = true,
+        };
+        defer {
+            client.fw.deinitWithAllocator(testing.allocator);
+            client.dec.deinit();
+            client.streams.deinit(testing.allocator);
+        }
+        var st: Stream = .{ .client = &client, .id = 1, .send_window = 65535 - 16384 };
+        client.conn_send_window = 65535 - 16384;
+        try client.streams.put(testing.allocator, 1, &st);
+
+        const iw_gen = client.peer_iw_reduce_gen.load(.monotonic);
+        // Peer shrinks INITIAL_WINDOW_SIZE to 0 -> st.send_window drops to -16384, iw_gen increments.
+        try client.applyInitialWindow(0);
+        try testing.expectEqual(@as(i64, -16384), st.send_window);
+
+        const payload: [16384]u8 = @splat('d');
+        const slices = [_][]const u8{&payload};
+        var idx: usize = 0;
+        var off: usize = 0;
+        const wrote = try client.writeDataVecWindowForStream(&st, &slices, &idx, &off, payload.len, false, iw_gen);
+        try testing.expect(!wrote);
+        try testing.expectEqual(@as(usize, 0), fixed_w.buffered().len);
+        try testing.expectEqual(@as(i64, 0), st.send_window);
+        try testing.expectEqual(@as(i64, 65535), client.conn_send_window);
+    }
+
+    // 4. P1-3: `handleWindowUpdate` ignores completed streams awaiting `close()` (no spurious RST)
+    //    and charges FloodGuard on closed-stream WINDOW_UPDATE(incr >= 1024).
+    {
+        const addr = try net.IpAddress.parse("127.0.0.1", 0);
+        var srv = try addr.listen(io, .{ .mode = .stream, .reuse_address = true });
+        defer srv.deinit(io);
+        const port = srv.socket.address.ip4.port;
+        const caddr = try net.IpAddress.parse("127.0.0.1", port);
+        const cstream = try caddr.connect(io, .{ .mode = .stream });
+        defer cstream.close(io);
+        var accepted = try srv.accept(io);
+        defer accepted.close(io);
+
+        var crbuf: [8192]u8 = undefined;
+        var cwbuf: [8192]u8 = undefined;
+        var csr = cstream.reader(io, &crbuf);
+        var csw = cstream.writer(io, &cwbuf);
+        var client: Client = undefined;
+        try client.initWithConfig(io, testing.allocator, &csr.interface, &csw.interface, .{
+            .max_control_frames_per_window = 4,
+            .control_frame_window_ms = 10_000,
+        });
+        defer client.deinit();
+
+        var arbuf: [8192]u8 = undefined;
+        var awbuf: [4096]u8 = undefined;
+        var asr = accepted.reader(io, &arbuf);
+        var asw = accepted.writer(io, &awbuf);
+        try ctHandshake(&asr.interface, &asw.interface);
+
+        const s1 = try client.openStream(.{ .path = "/done-wu" }, true);
+        const h200 = [_]u8{0x88};
+        try ctWrite(&asw.interface, .headers, p2.flag_end_headers | p2.flag_end_stream, 1, &h200);
+        // Send WU(0) and overflowing WU(max) while s1 is fully closed but still awaiting close().
+        var wu0: [4]u8 = @splat(0);
+        var wu_max: [4]u8 = undefined;
+        std.mem.writeInt(u32, &wu_max, 0x7fff_ffff, .big);
+        try ctWrite(&asw.interface, .window_update, 0, 1, &wu0);
+        try ctWrite(&asw.interface, .window_update, 0, 1, &wu_max);
+        const fence = [_]u8{ 'w', 'u', 'd', 'o', 'n', 'e', '0', '1' };
+        try ctWrite(&asw.interface, .ping, 0, 0, &fence);
+
+        var saw_rst1 = false;
+        while (true) {
+            var f = try ctRead(testing.allocator, &asr.interface);
+            defer f.deinit(testing.allocator);
+            if (f.hdr.ftype == .rst_stream and f.hdr.sid == 1) saw_rst1 = true;
+            if (f.hdr.ftype == .ping and (f.hdr.flags & p2.flag_ack) != 0 and std.mem.eql(u8, f.payload, &fence)) break;
+        }
+        try testing.expect(!saw_rst1);
+
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const ev1 = try s1.readEvent(arena.allocator());
+        try testing.expect(ev1 == .headers);
+        try testing.expectError(error.EndOfStream, s1.readEvent(arena.allocator()));
+        s1.close();
+
+        // Closed-stream WINDOW_UPDATE(incr = 4096 >= small_window_update_threshold) flood trips ENHANCE_YOUR_CALM.
+        var wu4k: [4]u8 = undefined;
+        std.mem.writeInt(u32, &wu4k, 4096, .big);
+        for (0..6) |_| ctWrite(&asw.interface, .window_update, 0, 1, &wu4k) catch break;
+
+        var saw_calm = false;
+        while (!saw_calm) {
+            var f = try ctRead(testing.allocator, &asr.interface);
+            defer f.deinit(testing.allocator);
+            if (f.hdr.ftype == .goaway) {
+                try testing.expectEqual(@backingInt(p2.ErrorCode.enhance_your_calm), std.mem.readInt(u32, f.payload[4..8], .big));
+                saw_calm = true;
+            }
+        }
     }
 }
