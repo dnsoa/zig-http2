@@ -2154,19 +2154,41 @@ pub const Client = struct {
         if (st) |s| {
             s.recv_mu.lockUncancelable(self.io);
             if (s.reset != null or s.cancelled or s.goaway_refused) {
+                var flood_charge = false;
+                var send_fc_rst = false;
+                if (kind == .headers) {
+                    flood_charge = true;
+                } else {
+                    // RFC 9113 §5.1 / §6.9: in-flight DATA sent before the peer
+                    // processes our RST_STREAM is valid up to the stream's
+                    // advertised `recv_window` (and before remote `END_STREAM`).
+                    // Only charge FloodGuard for post-EOF or over-window DATA so
+                    // cancelling concurrent downloads never tears down healthy streams.
+                    if (s.remote_closed) {
+                        flood_charge = true;
+                    } else {
+                        const was_nonneg = s.recv_window >= 0;
+                        s.recv_window -= @as(i64, fc_cost);
+                        if (s.recv_window < 0) {
+                            flood_charge = true;
+                            if (was_nonneg) send_fc_rst = true;
+                        }
+                        if (end_stream) s.remote_closed = true;
+                    }
+                }
                 s.recv_mu.unlock(self.io);
                 self.streams_mu.unlock(self.io);
                 if (kind == .headers) kind.headers.deinit(self.gpa);
-                // Stream is already closed locally (e.g. reset by us on a
-                // WINDOW_UPDATE overflow or cancelled): discard later inbound
-                // frames, return connection-level credit batched (never
-                // per-frame flush to prevent 1-byte WU amplification), and
-                // bound discarded-frame floods via FloodGuard.
                 if (fc_cost > 0) {
                     const conn_amt = self.creditConn(fc_cost, false);
                     self.writeWindowUpdates(conn_amt, 0, 0);
                 }
-                if (self.recordControlFlood()) {
+                if (send_fc_rst) {
+                    var p: [4]u8 = undefined;
+                    std.mem.writeInt(u32, &p, @backingInt(p2.ErrorCode.flow_control_error), .big);
+                    self.writeFrame(.rst_stream, 0, sid, &p) catch {};
+                }
+                if (flood_charge and self.recordControlFlood()) {
                     self.sendGoaway(.enhance_your_calm);
                     return error.ProtocolError;
                 }
@@ -8471,7 +8493,9 @@ test "R2 Batch 1 client regressions: DATA precedes queued SETTINGS(ACK), trailer
         try testing.expectEqual(p2.FrameType.rst_stream, p2.parseHeader(written2[0..9]).ftype);
     }
 
-    // 2. Cancelled stream 1-byte DATA flood: 0 per-frame WINDOW_UPDATE(0, 1) and trips GOAWAY(ENHANCE_YOUR_CALM).
+    // 2. Cancelled stream DATA: in-flight frames within advertised stream window
+    //    are silently discarded without per-frame WU amplification or tripping
+    //    FloodGuard; frames past recv_window emit FLOW_CONTROL_ERROR and trip GOAWAY.
     {
         const addr = try net.IpAddress.parse("127.0.0.1", 0);
         var srv = try addr.listen(io, .{ .mode = .stream, .reuse_address = true });
@@ -8490,6 +8514,7 @@ test "R2 Batch 1 client regressions: DATA precedes queued SETTINGS(ACK), trailer
         var client: Client = undefined;
         try client.initWithConfig(io, testing.allocator, &csr.interface, &csw.interface, .{
             .connection_window_size = 65535,
+            .initial_window_size = 6,
             .max_control_frames_per_window = 4,
             .control_frame_window_ms = 10_000,
         });
@@ -8510,20 +8535,44 @@ test "R2 Batch 1 client regressions: DATA precedes queued SETTINGS(ACK), trailer
         defer s1.close();
         try s1.cancel();
 
+        // 6 in-flight 1-byte DATA frames (== initial_window_size, > max_control_frames_per_window=4):
+        // must NOT trip FloodGuard or emit per-frame stream-0 WINDOW_UPDATEs.
         const one_b = [_]u8{'z'};
-        for (0..6) |_| ctWrite(&asw.interface, .data, 0, 1, &one_b) catch break;
+        for (0..6) |_| try ctWrite(&asw.interface, .data, 0, 1, &one_b);
+        const ping_fence = [_]u8{ 'c', 'a', 'n', 'c', 'e', 'l', 'o', 'k' };
+        try ctWrite(&asw.interface, .ping, 0, 0, &ping_fence);
 
         var wu_count: usize = 0;
+        while (true) {
+            var f = try ctRead(testing.allocator, &asr.interface);
+            defer f.deinit(testing.allocator);
+            if (f.hdr.ftype == .window_update and f.hdr.sid == 0) wu_count += 1;
+            if (f.hdr.ftype == .ping and (f.hdr.flags & p2.flag_ack) != 0 and std.mem.eql(u8, f.payload, &ping_fence)) break;
+        }
+        try testing.expectEqual(@as(usize, 0), wu_count);
+        try testing.expect(!client.dead.load(.acquire));
+
+        // Next 6 over-window 1-byte DATA frames MUST emit RST_STREAM(FLOW_CONTROL_ERROR)
+        // and trip GOAWAY(ENHANCE_YOUR_CALM) still with 0 per-frame WINDOW_UPDATEs.
+        for (0..6) |_| ctWrite(&asw.interface, .data, 0, 1, &one_b) catch break;
+
+        var saw_fc_rst = false;
         var saw_calm = false;
         while (!saw_calm) {
             var f = try ctRead(testing.allocator, &asr.interface);
             defer f.deinit(testing.allocator);
             if (f.hdr.ftype == .window_update and f.hdr.sid == 0) wu_count += 1;
+            if (f.hdr.ftype == .rst_stream and f.hdr.sid == 1) {
+                if (std.mem.readInt(u32, f.payload[0..4], .big) == @backingInt(p2.ErrorCode.flow_control_error)) {
+                    saw_fc_rst = true;
+                }
+            }
             if (f.hdr.ftype == .goaway) {
                 try testing.expectEqual(@backingInt(p2.ErrorCode.enhance_your_calm), std.mem.readInt(u32, f.payload[4..8], .big));
                 saw_calm = true;
             }
         }
+        try testing.expect(saw_fc_rst);
         try testing.expectEqual(@as(usize, 0), wu_count);
     }
 
