@@ -385,6 +385,20 @@ pub const EncoderContext = struct {
         headers: []const Header,
         auto_content_length: ?u64,
     ) Error!void {
+        return self.encodeResponseEx(gpa, out, status, headers, auto_content_length, false);
+    }
+
+    /// Like `encodeResponse`, with an explicit `forbid_content_length` flag for
+    /// contexts where RFC 9110 §8.6 prohibits `content-length` (e.g. 2xx `CONNECT`).
+    pub fn encodeResponseEx(
+        self: *EncoderContext,
+        gpa: std.mem.Allocator,
+        out: *std.ArrayList(u8),
+        status: u16,
+        headers: []const Header,
+        auto_content_length: ?u64,
+        forbid_content_length: bool,
+    ) Error!void {
         // Pre-validate status and all application headers BEFORE mutating `self.dyn`
         // or flushing pending table-size updates so an invalid header never
         // desynchronizes the connection's HPACK state.
@@ -400,8 +414,8 @@ pub const EncoderContext = struct {
         const status_str = std.fmt.bufPrint(&sbuf, "{d}", .{status}) catch unreachable;
         try self.emitFieldLower(gpa, out, ":status", status_str);
 
-        // RFC 9110 §8.6: MUST NOT send `content-length` on 1xx or 204 responses.
-        const forbid_cl = status < 200 or status == 204;
+        // RFC 9110 §8.6: MUST NOT send `content-length` on 1xx, 204, or 2xx CONNECT responses.
+        const forbid_cl = forbid_content_length or status < 200 or status == 204;
         var saw_cl = false;
         for (headers) |h| {
             if (isConnectionSpecific(h.name) or std.ascii.eqlIgnoreCase(h.name, "te")) continue;
@@ -695,6 +709,7 @@ pub const Encoder = struct {
             try emitLiteral(arena, out, 0, stack_buf[0..name.len], value, never_index);
         } else {
             const lname = try lower(arena, name);
+            defer arena.free(lname);
             try emitLiteral(arena, out, 0, lname, value, never_index);
         }
     }
@@ -1623,5 +1638,46 @@ test "Batch 2: HPACK OOM preservation, TSU edge cases, response status/204 CL, p
         out.clearRetainingCapacity();
         try testing.expectError(error.InvalidHeader, enc.encodeTrailers(testing.allocator, &out, &.{.{ .name = "connection", .value = "close" }}));
         try testing.expectError(error.InvalidHeader, enc.encodeTrailers(testing.allocator, &out, &.{.{ .name = "te", .value = "trailers" }}));
+    }
+}
+
+test "R2 Batch 1: stateless Encoder long uppercase header leak-free and encodeResponseEx forbid_content_length" {
+    // 1. Stateless Encoder.emitField must free >256B lowercased header names on GPA.
+    {
+        var dec = Decoder.init(testing.allocator, 4096);
+        defer dec.deinit();
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(testing.allocator);
+        var long_upper: [272]u8 = @splat('A');
+        long_upper[0] = 'X';
+        long_upper[1] = '-';
+        var long_lower: [272]u8 = @splat('a');
+        long_lower[0] = 'x';
+        long_lower[1] = '-';
+        try Encoder.encodeRequest(testing.allocator, &out, "GET", "https", "/", "example.com", &.{
+            .{ .name = &long_upper, .value = "val" },
+        });
+        const hs = try dec.decode(testing.allocator, out.items);
+        defer freeHeaders(testing.allocator, hs);
+        try testing.expectEqualStrings("val", findHeader(hs, &long_lower).?);
+    }
+
+    // 2. EncoderContext.encodeResponseEx(..., forbid_content_length=true) omits both explicit & auto CL.
+    {
+        var enc = EncoderContext.initWithMaxSize(4096);
+        defer enc.deinit(testing.allocator);
+        var dec = Decoder.init(testing.allocator, 4096);
+        defer dec.deinit();
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(testing.allocator);
+        try enc.encodeResponseEx(testing.allocator, &out, 200, &.{
+            .{ .name = "content-length", .value = "42" },
+            .{ .name = "x-connect", .value = "ok" },
+        }, 42, true);
+        const hs = try dec.decode(testing.allocator, out.items);
+        defer freeHeaders(testing.allocator, hs);
+        try testing.expectEqualStrings("200", findHeader(hs, ":status").?);
+        try testing.expectEqualStrings("ok", findHeader(hs, "x-connect").?);
+        try testing.expectEqual(@as(?[]const u8, null), findHeader(hs, "content-length"));
     }
 }
