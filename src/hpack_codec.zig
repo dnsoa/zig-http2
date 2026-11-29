@@ -542,7 +542,7 @@ pub fn encodeStringShortest(str: []const u8, allocator: Allocator, out: *std.Arr
 }
 
 fn encodeStringRaw(str: []const u8, allocator: Allocator, out: *std.ArrayList(u8)) !void {
-    var len_buf: [10]u8 = undefined;
+    var len_buf: [11]u8 = undefined;
     const len_bytes = try encodeInteger(str.len, 7, &len_buf);
     try out.ensureUnusedCapacity(allocator, len_bytes + str.len);
     out.appendSliceAssumeCapacity(len_buf[0..len_bytes]);
@@ -550,7 +550,7 @@ fn encodeStringRaw(str: []const u8, allocator: Allocator, out: *std.ArrayList(u8
 }
 
 fn encodeStringHuffman(str: []const u8, hlen: usize, allocator: Allocator, out: *std.ArrayList(u8)) !void {
-    var len_buf: [10]u8 = undefined;
+    var len_buf: [11]u8 = undefined;
     const len_bytes = try encodeInteger(hlen, 7, &len_buf);
     len_buf[0] |= 0x80; // Set Huffman flag.
     try out.ensureUnusedCapacity(allocator, len_bytes + hlen);
