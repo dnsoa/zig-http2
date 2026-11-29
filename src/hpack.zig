@@ -285,12 +285,14 @@ pub const Decoder = struct {
             const e = try self.lookup(n.value);
             name = if (n.value <= static_len) e.name else try arena.dupe(u8, e.name);
         } else {
-            const s = decStr(data[i..], arena) catch return Error.Truncated;
+            const s = decStr(data[i..], arena) catch |err|
+                return if (err == error.OutOfMemory) Error.OutOfMemory else Error.Truncated;
             name = s.value;
             i += s.len;
         }
         errdefer freeSlice(arena, name);
-        const v = decStr(data[i..], arena) catch return Error.Truncated;
+        const v = decStr(data[i..], arena) catch |err|
+            return if (err == error.OutOfMemory) Error.OutOfMemory else Error.Truncated;
         i += v.len;
         return .{ .name = name, .value = v.value, .consumed = i };
     }
@@ -329,8 +331,9 @@ pub const EncoderContext = struct {
     pub fn configureLocalMax(self: *EncoderContext, local_max: usize) void {
         self.local_max_size = local_max;
         const eff = @min(local_max, self.peer_max_size);
-        if (eff != self.dyn.max_size) {
-            self.pending_min_size = if (self.pending_min_size) |m| @min(m, eff) else eff;
+        if (self.pending_target_size != null or eff != self.dyn.max_size) {
+            const prev_min = self.pending_min_size orelse self.dyn.max_size;
+            self.pending_min_size = @min(prev_min, eff);
             self.pending_target_size = eff;
         }
     }
@@ -339,6 +342,7 @@ pub const EncoderContext = struct {
     /// and `last_seen` within a SETTINGS frame). Preserves intermediate minima
     /// across multiple SETTINGS frames per RFC 7541 §4.2.
     pub fn notePeerHeaderTableSize(self: *EncoderContext, min_seen: u32, last_seen: u32) void {
+        const prev_peer = self.peer_max_size;
         self.peer_max_size = last_seen;
         const min_eff = @min(@as(usize, min_seen), self.local_max_size);
         const target_eff = @min(@as(usize, last_seen), self.local_max_size);
@@ -348,7 +352,10 @@ pub const EncoderContext = struct {
             self.pending_target_size = target_eff;
             return;
         }
-        if (min_eff < self.dyn.max_size or target_eff != self.dyn.max_size) {
+        // RFC 7541 §4.2: any acknowledged reduction in peer `SETTINGS_HEADER_TABLE_SIZE`
+        // requires emitting a Dynamic Table Size Update even if `local_max_size` was
+        // already below `min_seen`.
+        if (min_eff < self.dyn.max_size or target_eff != self.dyn.max_size or @as(usize, min_seen) < prev_peer) {
             self.pending_min_size = min_eff;
             self.pending_target_size = target_eff;
         }
@@ -378,9 +385,10 @@ pub const EncoderContext = struct {
         headers: []const Header,
         auto_content_length: ?u64,
     ) Error!void {
-        // Pre-validate all application headers BEFORE mutating `self.dyn` or
-        // flushing pending table-size updates so an invalid header never
+        // Pre-validate status and all application headers BEFORE mutating `self.dyn`
+        // or flushing pending table-size updates so an invalid header never
         // desynchronizes the connection's HPACK state.
+        if (status < 100 or status > 599 or status == 101) return Error.InvalidHeader;
         for (headers) |h| {
             if (!proto.isValidOutboundHeaderName(h.name) or !proto.isValidFieldValue(h.value)) {
                 return Error.InvalidHeader;
@@ -392,19 +400,24 @@ pub const EncoderContext = struct {
         const status_str = std.fmt.bufPrint(&sbuf, "{d}", .{status}) catch unreachable;
         try self.emitFieldLower(gpa, out, ":status", status_str);
 
+        // RFC 9110 §8.6: MUST NOT send `content-length` on 1xx or 204 responses.
+        const forbid_cl = status < 200 or status == 204;
         var saw_cl = false;
         for (headers) |h| {
             if (isConnectionSpecific(h.name) or std.ascii.eqlIgnoreCase(h.name, "te")) continue;
-            if (auto_content_length != null and !saw_cl and std.ascii.eqlIgnoreCase(h.name, "content-length")) {
+            if (std.ascii.eqlIgnoreCase(h.name, "content-length")) {
+                if (forbid_cl) continue;
                 saw_cl = true;
             }
             try self.emitField(gpa, out, h.name, h.value);
         }
-        if (auto_content_length) |cl| {
-            if (!saw_cl) {
-                var cl_buf: [20]u8 = undefined;
-                const cl_str = std.fmt.bufPrint(&cl_buf, "{d}", .{cl}) catch unreachable;
-                try self.emitFieldLower(gpa, out, "content-length", cl_str);
+        if (!forbid_cl) {
+            if (auto_content_length) |cl| {
+                if (!saw_cl) {
+                    var cl_buf: [20]u8 = undefined;
+                    const cl_str = std.fmt.bufPrint(&cl_buf, "{d}", .{cl}) catch unreachable;
+                    try self.emitFieldLower(gpa, out, "content-length", cl_str);
+                }
             }
         }
     }
@@ -433,12 +446,20 @@ pub const EncoderContext = struct {
         protocol: ?[]const u8,
         headers: []const Header,
     ) Error!void {
-        if (!proto.isValidToken(method) or !proto.isValidFieldValue(scheme) or
-            !proto.isValidFieldValue(path) or !proto.isValidFieldValue(authority))
-        {
-            return Error.InvalidHeader;
+        if (!proto.isValidToken(method)) return Error.InvalidHeader;
+        const is_plain_connect = std.mem.eql(u8, method, "CONNECT") and protocol == null;
+        if (is_plain_connect) {
+            // RFC 9113 §8.5: plain CONNECT MUST include `:authority` and omit `:scheme`/`:path`.
+            if (!proto.isValidAuthority(authority)) return Error.InvalidHeader;
+        } else {
+            if (!proto.isValidScheme(scheme) or path.len == 0 or !proto.isValidFieldValue(path)) {
+                return Error.InvalidHeader;
+            }
+            if (authority.len > 0 and !proto.isValidAuthority(authority)) {
+                return Error.InvalidHeader;
+            }
+            if (protocol) |pr| if (!proto.isValidToken(pr)) return Error.InvalidHeader;
         }
-        if (protocol) |pr| if (!proto.isValidToken(pr)) return Error.InvalidHeader;
         for (headers) |h| {
             if (!proto.isValidOutboundHeaderName(h.name) or !proto.isValidFieldValue(h.value)) {
                 return Error.InvalidHeader;
@@ -448,8 +469,10 @@ pub const EncoderContext = struct {
 
         try self.emitFieldLower(gpa, out, ":method", method);
         if (protocol) |proto_val| try self.emitFieldLower(gpa, out, ":protocol", proto_val);
-        try self.emitFieldLower(gpa, out, ":scheme", scheme);
-        try self.emitFieldLower(gpa, out, ":path", path);
+        if (!is_plain_connect) {
+            try self.emitFieldLower(gpa, out, ":scheme", scheme);
+            try self.emitFieldLower(gpa, out, ":path", path);
+        }
         if (authority.len > 0) try self.emitFieldLower(gpa, out, ":authority", authority);
 
         for (headers) |h| {
@@ -471,7 +494,9 @@ pub const EncoderContext = struct {
         headers: []const Header,
     ) Error!void {
         for (headers) |h| {
-            if (!proto.isValidOutboundHeaderName(h.name) or !proto.isValidFieldValue(h.value)) {
+            if (!proto.isValidOutboundHeaderName(h.name) or !proto.isValidFieldValue(h.value) or
+                isConnectionSpecific(h.name) or std.ascii.eqlIgnoreCase(h.name, "te"))
+            {
                 return Error.InvalidHeader;
             }
         }
@@ -602,10 +627,13 @@ pub const Encoder = struct {
         protocol: ?[]const u8,
         headers: []const Header,
     ) Error!void {
+        const is_plain_connect = std.mem.eql(u8, method, "CONNECT") and protocol == null;
         try emitPseudo(arena, out, ":method", method);
         if (protocol) |proto_val| try emitPseudo(arena, out, ":protocol", proto_val);
-        try emitPseudo(arena, out, ":scheme", scheme);
-        try emitPseudo(arena, out, ":path", path);
+        if (!is_plain_connect) {
+            try emitPseudo(arena, out, ":scheme", scheme);
+            try emitPseudo(arena, out, ":path", path);
+        }
         if (authority.len > 0) try emitPseudo(arena, out, ":authority", authority);
         for (headers) |h| {
             // RFC 9113 §8.2.2: drop connection-specific headers; in requests
@@ -1505,4 +1533,95 @@ test "EncoderContext compresses repeatable CDN headers, skips high-churn fields,
     try testing.expectEqual(@as(usize, 2048), dec.dyn.max_size);
     try testing.expectEqualStrings("204", findHeader(hs3, ":status").?);
     try testing.expectEqualStrings("resize", findHeader(hs3, "x-after").?);
+}
+
+test "Batch 2: HPACK OOM preservation, TSU edge cases, response status/204 CL, plain CONNECT, and trailer validation" {
+    // 1. Decoder.literal preserves error.OutOfMemory rather than mapping to Truncated.
+    {
+        var dec = Decoder.init(testing.allocator, 4096);
+        defer dec.deinit();
+        var blk: std.ArrayList(u8) = .empty;
+        defer blk.deinit(testing.allocator);
+        try Encoder.encodeTrailers(testing.allocator, &blk, &.{.{ .name = "x-oom", .value = "payload" }});
+        var fail_alloc = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+        try testing.expectError(error.OutOfMemory, dec.decode(fail_alloc.allocator(), blk.items));
+    }
+
+    // 2. configureLocalMax: shrink then revert to dyn.max_size before encoding still emits TSU pair.
+    {
+        var enc = EncoderContext.initWithMaxSize(4096);
+        defer enc.deinit(testing.allocator);
+        enc.configureLocalMax(64);
+        enc.configureLocalMax(4096);
+        try testing.expectEqual(@as(?usize, 64), enc.pending_min_size);
+        try testing.expectEqual(@as(?usize, 4096), enc.pending_target_size);
+
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(testing.allocator);
+        try enc.encodeResponse(testing.allocator, &out, 200, &.{}, null);
+        // Must begin with TSU(64) (0x3f 0x21).
+        try testing.expectEqual(@as(u8, 0x3f), out.items[0]);
+        try testing.expectEqual(@as(u8, 33), out.items[1]);
+    }
+
+    // 3. notePeerHeaderTableSize: peer lowers 4096 -> 2048 while local_max=1024 still emits TSU(1024).
+    {
+        var enc = EncoderContext.initWithMaxSize(1024);
+        defer enc.deinit(testing.allocator);
+        enc.notePeerHeaderTableSize(2048, 2048);
+        try testing.expectEqual(@as(?usize, 1024), enc.pending_target_size);
+
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(testing.allocator);
+        try enc.encodeResponse(testing.allocator, &out, 200, &.{}, null);
+        // TSU prefix byte has bits 001xxxxx (0x20..0x3f).
+        try testing.expect((out.items[0] & 0xe0) == 0x20);
+    }
+
+    // 4. encodeResponse rejects invalid statuses (99, 101, 600) and suppresses content-length on 1xx/204.
+    {
+        var enc = EncoderContext.initWithMaxSize(4096);
+        defer enc.deinit(testing.allocator);
+        var dec = Decoder.init(testing.allocator, 4096);
+        defer dec.deinit();
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(testing.allocator);
+
+        try testing.expectError(error.InvalidHeader, enc.encodeResponse(testing.allocator, &out, 99, &.{}, null));
+        try testing.expectError(error.InvalidHeader, enc.encodeResponse(testing.allocator, &out, 101, &.{}, null));
+        try testing.expectError(error.InvalidHeader, enc.encodeResponse(testing.allocator, &out, 600, &.{}, null));
+
+        try enc.encodeResponse(testing.allocator, &out, 204, &.{
+            .{ .name = "content-length", .value = "10" },
+            .{ .name = "x-ok", .value = "1" },
+        }, 10);
+        const hs = try dec.decode(testing.allocator, out.items);
+        defer freeHeaders(testing.allocator, hs);
+        try testing.expectEqualStrings("204", findHeader(hs, ":status").?);
+        try testing.expectEqual(@as(?[]const u8, null), findHeader(hs, "content-length"));
+        try testing.expectEqualStrings("1", findHeader(hs, "x-ok").?);
+    }
+
+    // 5. Plain RFC 9113 §8.5 CONNECT omits :scheme/:path; encodeTrailers rejects connection-specific & te.
+    {
+        var enc = EncoderContext.initWithMaxSize(4096);
+        defer enc.deinit(testing.allocator);
+        var dec = Decoder.init(testing.allocator, 4096);
+        defer dec.deinit();
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(testing.allocator);
+
+        try testing.expectError(error.InvalidHeader, enc.encodeRequestEx(testing.allocator, &out, "CONNECT", "", "", "bad/host", null, &.{}));
+        try enc.encodeRequestEx(testing.allocator, &out, "CONNECT", "", "", "proxy.test:443", null, &.{});
+        const hs = try dec.decode(testing.allocator, out.items);
+        defer freeHeaders(testing.allocator, hs);
+        try testing.expectEqualStrings("CONNECT", findHeader(hs, ":method").?);
+        try testing.expectEqualStrings("proxy.test:443", findHeader(hs, ":authority").?);
+        try testing.expectEqual(@as(?[]const u8, null), findHeader(hs, ":scheme"));
+        try testing.expectEqual(@as(?[]const u8, null), findHeader(hs, ":path"));
+
+        out.clearRetainingCapacity();
+        try testing.expectError(error.InvalidHeader, enc.encodeTrailers(testing.allocator, &out, &.{.{ .name = "connection", .value = "close" }}));
+        try testing.expectError(error.InvalidHeader, enc.encodeTrailers(testing.allocator, &out, &.{.{ .name = "te", .value = "trailers" }}));
+    }
 }

@@ -293,13 +293,13 @@ const H2Stream = struct {
     /// Whether the request has a body (no END_STREAM on HEADERS). Set on the
     /// reader thread before the worker is spawned; read once by the worker.
     has_body: bool = false,
-    /// Atomic mirror of `rx_eof` so outbound `END_STREAM` writers can release
-    /// the RFC 9113 §5.1.2 concurrency slot before `w.flush()` wakes the peer.
-    rx_eof_atomic: std.atomic.Value(bool) = .init(false),
-    /// Set once the outbound `END_STREAM` frame is staged for flushing, used
-    /// strictly for RFC 9113 §5.1.2 concurrency-slot release (`releaseStreamSlot`)
-    /// so `response_finished` (Rapid Reset exemption) stays strictly post-write.
-    resp_end_stream_queued: std.atomic.Value(bool) = .init(false),
+    /// Bitmask of half-close states (`close_flag_rx` = peer `END_STREAM`
+    /// received, `close_flag_tx` = response `END_STREAM` staged on wire).
+    /// Updated via atomic `fetchOr(..., .acq_rel)` so concurrent RX and TX
+    /// completions observe each other's bit under a single RMW (eliminating
+    /// Dekker store-load reordering) and release the RFC 9113 §5.1.2
+    /// concurrency slot exactly once.
+    close_flags: std.atomic.Value(u8) = .init(0),
     slot_counted: bool = false,
     global_counted: bool = false,
     slot_released: std.atomic.Value(bool) = .init(false),
@@ -342,6 +342,10 @@ const H2Stream = struct {
     /// Set by the watchdog just before it exits; the worker waits on this
     /// before freeing `self` (replaces the old `deadline_thread.join()`).
     watchdog_done: Io.Event = .unset,
+
+    const close_flag_rx: u8 = 1 << 0;
+    const close_flag_tx: u8 = 1 << 1;
+    const close_flag_both: u8 = close_flag_rx | close_flag_tx;
 
     /// Sets/tightens/extends the per-RPC deadline; the first call starts the
     /// watchdog, subsequent calls wake it up to re-read the new deadline.
@@ -648,6 +652,7 @@ fn deadlineWaiter(st: *H2Stream) void {
     conn.workers_mu.lockUncancelable(conn.io);
     conn.active_workers -= 1;
     conn.workers_cond.broadcast(conn.io);
+    conn.drain_wake.set(conn.io);
     conn.workers_mu.unlock(conn.io);
 }
 
@@ -677,20 +682,32 @@ const H2Sink = struct {
         try st.conn.encodeAndWriteResponse(st, status_code, headers, null, "", false);
     }
 
+    fn isValidFinalStatus(status_code: u16) bool {
+        return status_code >= 200 and status_code <= 599;
+    }
+
+    fn bodyForbidden(st: *const H2Stream, status_code: u16) bool {
+        return std.mem.eql(u8, st.req.method, "HEAD") or status_code == 204 or status_code == 304;
+    }
+
     fn sendHead(ctx: *anyopaque, res: *types.Response) anyerror!void {
         const self: *H2Sink = @ptrCast(@alignCast(ctx));
         const st = self.stream;
         if (st.reset.load(.acquire) or st.conn.closing.load(.acquire)) return error.StreamReset;
-        try st.conn.encodeAndWriteResponse(st, res.status_code, res.extra.items, res.content_length, "", false);
+        if (!isValidFinalStatus(res.status_code)) return error.InvalidHeader;
+        const cl = if (res.status_code == 204) null else res.content_length;
+        try st.conn.encodeAndWriteResponse(st, res.status_code, res.extra.items, cl, "", false);
     }
 
-    fn writeBody(ctx: *anyopaque, _: *types.Response, bytes: []const u8) anyerror!void {
+    fn writeBody(ctx: *anyopaque, res: *types.Response, bytes: []const u8) anyerror!void {
         const self: *H2Sink = @ptrCast(@alignCast(ctx));
+        if (bodyForbidden(self.stream, res.status_code)) return;
         try self.stream.sendBody(bytes);
     }
 
-    fn writeBodyVec(ctx: *anyopaque, _: *types.Response, slices: []const []const u8) anyerror!void {
+    fn writeBodyVec(ctx: *anyopaque, res: *types.Response, slices: []const []const u8) anyerror!void {
         const self: *H2Sink = @ptrCast(@alignCast(ctx));
+        if (bodyForbidden(self.stream, res.status_code)) return;
         try self.stream.sendBodyVec(slices);
     }
 
@@ -712,9 +729,11 @@ const H2Sink = struct {
         const conn = st.conn;
         if (st.timed_out.load(.acquire)) return error.DeadlineExceeded;
         if (st.reset.load(.acquire) or conn.closing.load(.acquire)) return error.StreamReset;
+        if (!isValidFinalStatus(res.status_code)) return error.InvalidHeader;
 
-        if (body.len == 0) {
-            try conn.encodeAndWriteResponse(st, res.status_code, res.extra.items, res.content_length, "", true);
+        const cl = if (res.status_code == 204) null else res.content_length;
+        if (body.len == 0 or bodyForbidden(st, res.status_code)) {
+            try conn.encodeAndWriteResponse(st, res.status_code, res.extra.items, cl, "", true);
             st.response_finished.store(true, .release);
             return;
         }
@@ -743,7 +762,7 @@ const H2Sink = struct {
 
         if (first_n > 0) {
             const fits_all = first_n == body.len;
-            conn.encodeAndWriteResponse(st, res.status_code, res.extra.items, res.content_length, body[0..first_n], fits_all) catch |err| {
+            conn.encodeAndWriteResponse(st, res.status_code, res.extra.items, cl, body[0..first_n], fits_all) catch |err| {
                 if (err == error.StreamReset or err == error.InvalidHeader) {
                     conn.send_mu.lockUncancelable(conn.io);
                     st.send_window += @as(i64, @intCast(first_n));
@@ -759,7 +778,7 @@ const H2Sink = struct {
                 try st.sendBodyImpl(body[first_n..], true);
             }
         } else {
-            try conn.encodeAndWriteResponse(st, res.status_code, res.extra.items, res.content_length, "", false);
+            try conn.encodeAndWriteResponse(st, res.status_code, res.extra.items, cl, "", false);
             res.head_sent = true;
             try st.sendBodyImpl(body, true);
         }
@@ -770,7 +789,7 @@ const H2Sink = struct {
         const self: *H2Sink = @ptrCast(@alignCast(ctx));
         const st = self.stream;
         if (st.reset.load(.acquire) or st.conn.closing.load(.acquire)) return error.StreamReset;
-        if (res.trailers.items.len > 0) {
+        if (res.trailers.items.len > 0 and res.status_code != 204 and res.status_code != 304) {
             try st.conn.encodeAndWriteTrailers(st, res.trailers.items);
         } else {
             try st.endStream();
@@ -880,6 +899,11 @@ const Connection = struct {
     peer_wait_since_ns: ?i96 = null,
     /// Monotonic timestamp (ns, `.awake`) when graceful drain started (`enterDraining`).
     drain_started_ns: ?i96 = null,
+    /// Wakeup event for `drainTimerThunk` whenever `drain_started_ns`,
+    /// `peer_waiters`, `peer_wait_since_ns`, or `active_workers` changes under
+    /// `workers_mu`, so a tightened peer-wait deadline never waits behind a
+    /// long `drain_timeout_ms` sleep.
+    drain_wake: Io.Event = .unset,
     // Worker task group: workers and watchdogs are added as tasks here; drained together via await.
     worker_group: Io.Group = .init,
 
@@ -929,6 +953,11 @@ const Connection = struct {
         }
     }
 
+    inline fn markStreamHalfClosed(self: *Connection, st: *H2Stream, bit: u8) void {
+        const prev = st.close_flags.fetchOr(bit, .acq_rel);
+        if ((prev | bit) == H2Stream.close_flag_both) self.releaseStreamSlot(st);
+    }
+
     fn releaseStreamSlot(self: *Connection, st: *H2Stream) void {
         if (!st.slot_counted) return;
         if (!st.slot_released.swap(true, .acq_rel)) {
@@ -956,7 +985,7 @@ const Connection = struct {
             .conn = self,
             .id = sid,
             .arena_state = saved_arena,
-            .req = undefined,
+            .req = .{},
             .send_window = self.peer.initial_window_size,
             .recv_window = @intCast(clampInitialWindow(self.srv.config.initial_window_size)),
             .rx_buf = saved_rx,
@@ -1048,6 +1077,7 @@ const Connection = struct {
         self.workers_mu.lockUncancelable(self.io);
         self.drain_started_ns = now;
         self.workers_cond.broadcast(self.io);
+        self.drain_wake.set(self.io);
         self.workers_mu.unlock(self.io);
     }
 
@@ -1057,6 +1087,7 @@ const Connection = struct {
         if (self.peer_waiters == 0) self.peer_wait_since_ns = now;
         self.peer_waiters += 1;
         self.workers_cond.broadcast(self.io);
+        self.drain_wake.set(self.io);
         self.workers_mu.unlock(self.io);
     }
 
@@ -1065,6 +1096,7 @@ const Connection = struct {
         self.peer_waiters -= 1;
         if (self.peer_waiters == 0) self.peer_wait_since_ns = null;
         self.workers_cond.broadcast(self.io);
+        self.drain_wake.set(self.io);
         self.workers_mu.unlock(self.io);
     }
 
@@ -1164,8 +1196,7 @@ const Connection = struct {
             return error.StreamReset;
         }
         if (end_stream) {
-            st.resp_end_stream_queued.store(true, .release);
-            if (st.rx_eof_atomic.load(.acquire)) self.releaseStreamSlot(st);
+            self.markStreamHalfClosed(st, H2Stream.close_flag_tx);
         }
         const err_opt: ?anyerror = if (runTimed(self.io, self.cw.write_timeout_ms, writeStreamDataVecBatchThunk, .{ &self.cw, &self.peer.max_frame_size, st.id, slices, start_idx, start_off, byte_count, end_stream })) |_|
             null
@@ -1185,8 +1216,7 @@ const Connection = struct {
             return error.StreamReset;
         }
         if (flags & flag_end_stream != 0) {
-            st.resp_end_stream_queued.store(true, .release);
-            if (st.rx_eof_atomic.load(.acquire)) self.releaseStreamSlot(st);
+            self.markStreamHalfClosed(st, H2Stream.close_flag_tx);
         }
         const err_opt: ?anyerror = if (runTimed(self.io, self.cw.write_timeout_ms, ConnWriter.writeSingleFrameThunk, .{ &self.cw, ftype, flags, st.id, payload })) |_|
             null
@@ -1299,8 +1329,7 @@ const Connection = struct {
             return self.cw.finishAndUnlock(err);
         };
         if (end_stream) {
-            st.resp_end_stream_queued.store(true, .release);
-            if (st.rx_eof_atomic.load(.acquire)) self.releaseStreamSlot(st);
+            self.markStreamHalfClosed(st, H2Stream.close_flag_tx);
         }
         const err_opt: ?anyerror = if (runTimed(self.io, self.cw.write_timeout_ms, writeHeadersAndDataThunk, .{ &self.cw, sid, max, self.cw.hpack_buf.items, data, end_stream })) |_|
             null
@@ -1337,8 +1366,7 @@ const Connection = struct {
             }
             return self.cw.finishAndUnlock(err);
         };
-        st.resp_end_stream_queued.store(true, .release);
-        if (st.rx_eof_atomic.load(.acquire)) self.releaseStreamSlot(st);
+        self.markStreamHalfClosed(st, H2Stream.close_flag_tx);
         const err_opt: ?anyerror = if (runTimed(self.io, self.cw.write_timeout_ms, writeHeadersAndDataThunk, .{ &self.cw, sid, max, self.cw.hpack_buf.items, "", true })) |_|
             null
         else |e|
@@ -1684,16 +1712,19 @@ fn drainTimerThunk(conn: *Connection) bool {
             return true;
         }
         const rem_ns = dl - now;
+        // `drainTimerThunk` is the sole waiter on `drain_wake`, and every producer
+        // signals `drain_wake.set()` while holding `workers_mu`. Resetting under
+        // `workers_mu` guarantees a newly armed/tightened peer-wait deadline or
+        // `active_workers == 0` wakes `waitTimeout` promptly without lost wakeups.
+        conn.drain_wake.reset();
         conn.workers_mu.unlock(conn.io);
-        Io.sleep(conn.io, .{ .nanoseconds = rem_ns }, .awake) catch return false;
+        conn.drain_wake.waitTimeout(conn.io, .{
+            .duration = .{ .raw = .{ .nanoseconds = rem_ns }, .clock = .awake },
+        }) catch |err| switch (err) {
+            error.Timeout => {},
+            error.Canceled => return false,
+        };
         conn.workers_mu.lockUncancelable(conn.io);
-        if (conn.active_workers == 0) break;
-        if (nextDrainDeadlineNsLocked(conn)) |cur_dl| {
-            if (Io.Timestamp.now(conn.io, .awake).nanoseconds >= cur_dl) {
-                conn.workers_mu.unlock(conn.io);
-                return true;
-            }
-        }
     }
     conn.workers_mu.unlock(conn.io);
     return false;
@@ -2056,6 +2087,10 @@ fn applyInitialWindow(conn: *Connection, new_iw: u32) bool {
         var it = conn.streams.valueIterator();
         while (it.next()) |st| {
             if (st.*.reset.load(.acquire)) continue;
+            // RFC 9113 §6.9.2: only adjust send windows on streams in `open` or
+            // `half-closed (remote)` — skip streams whose final response END_STREAM
+            // is already queued (`half-closed (local)` / `closed`).
+            if ((st.*.close_flags.load(.acquire) & H2Stream.close_flag_tx) != 0) continue;
             // Each window is <= 2^31-1 and |delta| < 2^31, so the sum cannot
             // overflow i64; a result over 2^31-1 is the illegal state itself.
             st.*.send_window += delta;
@@ -2415,8 +2450,7 @@ fn handleData(conn: *Connection, fh: ParsedHeader, payload: []const u8) bool {
     }
     if (end_stream) {
         s.rx_eof = true;
-        s.rx_eof_atomic.store(true, .release);
-        if (s.resp_end_stream_queued.load(.acquire)) conn.releaseStreamSlot(s);
+        conn.markStreamHalfClosed(s, H2Stream.close_flag_rx);
     }
     // Padding/framing overhead is "consumed" on arrival: credit it immediately.
     const overhead: i64 = fc_len - @as(i64, @intCast(data.len));
@@ -2542,12 +2576,25 @@ fn handleHeaders(conn: *Connection, r: *Io.Reader, fh: ParsedHeader, first: []co
     else blk: {
         try cont_block.appendSlice(gpa, frag);
         // Pull CONTINUATION frames until END_HEADERS (no interleaving permitted).
-        // The accumulated block is hard-capped: an attacker streaming CONTINUATION
-        // frames forever must not grow `cont_block` without bound (CVE-2024-27316 class).
+        // Enforce a total deadline across the entire CONTINUATION sequence so a
+        // peer trickling 1-byte frames cannot stretch `head_timeout_ms` by N×.
+        const cont_deadline_ns: ?i96 = if (conn.srv.config.head_timeout_ms > 0)
+            Io.Timestamp.now(conn.io, .awake).nanoseconds + @as(i96, conn.srv.config.head_timeout_ms) * std.time.ns_per_ms
+        else
+            null;
+        const remainingContMs = struct {
+            fn calc(io: Io, deadline_ns: ?i96) !u64 {
+                const dl = deadline_ns orelse return 0;
+                const rem_ns = dl - Io.Timestamp.now(io, .awake).nanoseconds;
+                if (rem_ns <= 0) return error.Timeout;
+                const ms_floor: u64 = @intCast(@divTrunc(rem_ns, std.time.ns_per_ms));
+                return @max(@as(u64, 1), ms_floor);
+            }
+        }.calc;
         var cont_frames: usize = 0;
         while (true) {
             var hb: [9]u8 = undefined;
-            try readSliceTimed(conn, r, &hb, conn.srv.config.head_timeout_ms);
+            try readSliceTimed(conn, r, &hb, try remainingContMs(conn.io, cont_deadline_ns));
             const cf = parseHeader(&hb);
             if (cf.ftype != .continuation or cf.sid != fh.sid) {
                 sendGoaway(conn, .protocol_error);
@@ -2567,10 +2614,11 @@ fn handleHeaders(conn: *Connection, r: *Io.Reader, fh: ParsedHeader, first: []co
                 return error.ProtocolError;
             }
             if (cf.length > 0) {
+                const dst_ms = try remainingContMs(conn.io, cont_deadline_ns);
                 try cont_block.ensureUnusedCapacity(gpa, cf.length);
                 const prev_len = cont_block.items.len;
                 const dst = cont_block.addManyAsSliceAssumeCapacity(cf.length);
-                readSliceTimed(conn, r, dst, conn.srv.config.head_timeout_ms) catch |err| {
+                readSliceTimed(conn, r, dst, dst_ms) catch |err| {
                     cont_block.items.len = prev_len;
                     return err;
                 };
@@ -2610,6 +2658,17 @@ fn handleHeaders(conn: *Connection, r: *Io.Reader, fh: ParsedHeader, first: []co
             }
         }
         conn.streams_mu.unlock(conn.io);
+        // RFC 9113 §5.1: if we sent an early response (half-closed local) without
+        // reading the request body, a single trailing HEADERS(END_STREAM) from the
+        // client is valid and completes the stream cleanly after decoding HPACK
+        // (no spurious RST_STREAM(STREAM_CLOSED)).
+        if (was_early_closed and (fh.flags & flag_end_stream != 0)) {
+            decodeDiscard(conn, hdr_block) catch |err| {
+                sendGoaway(conn, hpackErrorToCode(err));
+                return error.ProtocolError;
+            };
+            return;
+        }
         if (!was_early_closed) {
             const now_ns = Io.Timestamp.now(conn.io, .awake).nanoseconds;
             if (conn.flood.recordReset(now_ns, conn.srv.config)) {
@@ -2683,7 +2742,7 @@ fn handleHeaders(conn: *Connection, r: *Io.Reader, fh: ParsedHeader, first: []co
             }
         }
         st.rx_eof = true;
-        st.rx_eof_atomic.store(true, .release);
+        st.close_flags.store(H2Stream.close_flag_rx, .release);
     } else {
         st.has_body = true;
     }
@@ -2793,8 +2852,20 @@ fn handleTrailingHeaders(conn: *Connection, fh: ParsedHeader, block: []const u8)
 
     conn.streams_mu.lockUncancelable(conn.io);
     const s = conn.streams.get(fh.sid) orelse {
+        var was_early_closed = false;
+        for (&conn.early_closed) |*slot| {
+            if (slot.* == fh.sid) {
+                slot.* = 0;
+                was_early_closed = true;
+                break;
+            }
+        }
         conn.streams_mu.unlock(conn.io);
+        // RFC 9113 §5.1: worker finished early while peer sent trailing
+        // HEADERS(END_STREAM). HPACK is already decoded above; close cleanly.
+        if (was_early_closed and (fh.flags & flag_end_stream != 0)) return;
         rstStreamCode(conn, fh.sid, .stream_closed); // worker already finished/removed
+        if (!was_early_closed and recordServerResetFlood(conn)) return error.ProtocolError;
         return;
     };
     s.rx_mu.lockUncancelable(conn.io);
@@ -2822,8 +2893,7 @@ fn handleTrailingHeaders(conn: *Connection, fh: ParsedHeader, block: []const u8)
     s.rx_trailers = saved_trailers;
     saved_trailers = &.{};
     s.rx_eof = true;
-    s.rx_eof_atomic.store(true, .release);
-    if (s.resp_end_stream_queued.load(.acquire)) conn.releaseStreamSlot(s);
+    conn.markStreamHalfClosed(s, H2Stream.close_flag_rx);
     s.rx_cond.broadcast(conn.io);
     s.rx_mu.unlock(conn.io);
     conn.streams_mu.unlock(conn.io);
@@ -2858,6 +2928,7 @@ fn spawnFallbackThread(conn: *Connection, comptime f: anytype, args: std.meta.Ar
         conn.workers_mu.lockUncancelable(conn.io);
         conn.active_workers -= 1;
         conn.workers_cond.broadcast(conn.io);
+        conn.drain_wake.set(conn.io);
         conn.workers_mu.unlock(conn.io);
         return false;
     };
@@ -2877,6 +2948,7 @@ fn spawnFallbackThread(conn: *Connection, comptime f: anytype, args: std.meta.Ar
     conn.fallback_threads.ensureUnusedCapacity(conn.gpa, 1) catch {
         conn.active_workers -= 1;
         conn.workers_cond.broadcast(conn.io);
+        conn.drain_wake.set(conn.io);
         conn.workers_mu.unlock(conn.io);
         conn.gpa.destroy(ft);
         return false;
@@ -2884,6 +2956,7 @@ fn spawnFallbackThread(conn: *Connection, comptime f: anytype, args: std.meta.Ar
     const t = std.Thread.spawn(.{}, Runner.run, .{ ft, args }) catch {
         conn.active_workers -= 1;
         conn.workers_cond.broadcast(conn.io);
+        conn.drain_wake.set(conn.io);
         conn.workers_mu.unlock(conn.io);
         conn.gpa.destroy(ft);
         return false;
@@ -2988,8 +3061,7 @@ fn buildRequestEx(arena: std.mem.Allocator, decoded: []const hpack.Header, allow
             content_length = cl;
         }
         if (std.mem.eql(u8, h.name, "host")) {
-            if (host != null or h.value.len == 0) return error.BadRequest;
-            for (h.value) |ch| if (ch <= 0x20 or ch >= 0x7f or ch == '@') return error.BadRequest;
+            if (host != null or !proto2.isValidAuthority(h.value)) return error.BadRequest;
             host = h.value;
         }
         if (std.mem.eql(u8, h.name, "priority")) {
@@ -3062,31 +3134,40 @@ fn buildRequestEx(arena: std.mem.Allocator, decoded: []const hpack.Header, allow
 
     if (!seen_method or !proto2.isValidToken(method)) return error.BadRequest;
     const is_connect = std.mem.eql(u8, method, "CONNECT");
+    const is_plain_connect = is_connect and !seen_protocol;
     if (seen_protocol) {
         // RFC 8441 §4: `:protocol` is only valid on `CONNECT` when enabled, and
-        // requires `:scheme`, `:path`, and non-empty `:authority`.
+        // requires `:scheme`, `:path`, and non-empty valid `:authority`.
         if (!allow_extended_connect or !is_connect) return error.BadRequest;
         if (!proto2.isValidToken(protocol.?)) return error.BadRequest;
-        if (!seen_authority or authority.len == 0) return error.BadRequest;
-    } else if (is_connect) {
-        return error.BadRequest;
+        if (!seen_authority or !proto2.isValidAuthority(authority)) return error.BadRequest;
+    } else if (is_plain_connect) {
+        // RFC 9113 §8.5: standard `CONNECT` MUST omit `:scheme` and `:path` and
+        // MUST carry a valid `:authority`.
+        if (seen_scheme or seen_path) return error.BadRequest;
+        if (!seen_authority or !proto2.isValidAuthority(authority)) return error.BadRequest;
     }
-    if (!seen_scheme or !proto2.isValidScheme(scheme)) return error.BadRequest;
-    if (!seen_path or path.len == 0) return error.BadRequest;
-    for (path) |ch| if (ch <= 0x20 or ch >= 0x7f) return error.BadRequest;
+    if (!is_plain_connect) {
+        if (!seen_scheme or !proto2.isValidScheme(scheme)) return error.BadRequest;
+        if (!seen_path or path.len == 0) return error.BadRequest;
+        for (path) |ch| if (ch <= 0x20 or ch >= 0x7f) return error.BadRequest;
 
-    const is_http_scheme = std.ascii.eqlIgnoreCase(scheme, "http") or
-        std.ascii.eqlIgnoreCase(scheme, "https") or
-        std.ascii.eqlIgnoreCase(scheme, "ws") or
-        std.ascii.eqlIgnoreCase(scheme, "wss");
-    if (is_http_scheme) {
-        const is_asterisk_options = std.mem.eql(u8, method, "OPTIONS") and std.mem.eql(u8, path, "*");
-        if (path[0] != '/' and !is_asterisk_options) return error.BadRequest;
-    }
+        const is_http_scheme = std.ascii.eqlIgnoreCase(scheme, "http") or
+            std.ascii.eqlIgnoreCase(scheme, "https") or
+            std.ascii.eqlIgnoreCase(scheme, "ws") or
+            std.ascii.eqlIgnoreCase(scheme, "wss");
+        if (is_http_scheme) {
+            const is_asterisk_options = std.mem.eql(u8, method, "OPTIONS") and std.mem.eql(u8, path, "*");
+            if (path[0] != '/' and !is_asterisk_options) return error.BadRequest;
+        }
 
-    if (seen_authority) {
-        if (authority.len == 0 and (is_http_scheme or host != null)) return error.BadRequest;
-        for (authority) |ch| if (ch <= 0x20 or ch >= 0x7f or ch == '@') return error.BadRequest;
+        if (seen_authority) {
+            if (authority.len == 0) {
+                if (is_http_scheme or host != null) return error.BadRequest;
+            } else if (!proto2.isValidAuthority(authority)) {
+                return error.BadRequest;
+            }
+        }
     }
     if (authority.len > 0) {
         if (host) |existing_host| {
@@ -3142,6 +3223,7 @@ fn runStream(st: *H2Stream) void {
         conn.workers_mu.lockUncancelable(conn.io);
         conn.active_workers -= 1;
         conn.workers_cond.broadcast(conn.io);
+        conn.drain_wake.set(conn.io);
         conn.workers_mu.unlock(conn.io);
     }
 
@@ -7131,7 +7213,7 @@ test "server SETTINGS clamps initial_window_size, advertises MAX_HEADER_LIST_SIZ
             .conn = &conn,
             .id = 1,
             .arena_state = std.heap.ArenaAllocator.init(testing.allocator),
-            .req = undefined,
+            .req = .{},
             .send_window = 0x7fff_ffff,
         };
         defer st.arena_state.deinit();
@@ -7198,7 +7280,7 @@ test "H2Sink coalesces Response.send and empty/204 responses into a single flush
             .conn = &conn,
             .id = 1,
             .arena_state = std.heap.ArenaAllocator.init(testing.allocator),
-            .req = undefined,
+            .req = .{},
             .send_window = default_window,
         };
         defer st.arena_state.deinit();
@@ -7245,7 +7327,7 @@ test "H2Sink coalesces Response.send and empty/204 responses into a single flush
             .conn = &conn,
             .id = 3,
             .arena_state = std.heap.ArenaAllocator.init(testing.allocator),
-            .req = undefined,
+            .req = .{},
             .send_window = default_window,
         };
         defer st.arena_state.deinit();
@@ -7458,7 +7540,7 @@ test "H2Sink.sendComplete restores both stream and connection send windows on pr
         .conn = &conn,
         .id = 1,
         .arena_state = std.heap.ArenaAllocator.init(testing.allocator),
-        .req = undefined,
+        .req = .{},
         .send_window = default_window,
     };
     defer st.arena_state.deinit();
@@ -7773,7 +7855,7 @@ test "server batches multi-frame sendBody and sendComplete into bounded 64 KiB f
             .conn = &conn,
             .id = 1,
             .arena_state = std.heap.ArenaAllocator.init(testing.allocator),
-            .req = undefined,
+            .req = .{},
             .send_window = 256 * 1024,
         };
         defer st.arena_state.deinit();
@@ -7832,7 +7914,7 @@ test "server batches multi-frame sendBody and sendComplete into bounded 64 KiB f
             .conn = &conn,
             .id = 3,
             .arena_state = std.heap.ArenaAllocator.init(testing.allocator),
-            .req = undefined,
+            .req = .{},
             .send_window = 256 * 1024,
         };
         defer st.arena_state.deinit();
@@ -8134,7 +8216,7 @@ test "server stateful HPACK EncoderContext compresses repeated headers and skips
             .conn = &conn,
             .id = 1,
             .arena_state = std.heap.ArenaAllocator.init(testing.allocator),
-            .req = undefined,
+            .req = .{},
             .send_window = 65535,
         };
         defer st.arena_state.deinit();
@@ -8317,7 +8399,7 @@ test "server per-stream send_cond wakes target stream and RST unblocks conn-wind
             .conn = &conn,
             .id = 5,
             .arena_state = std.heap.ArenaAllocator.init(testing.allocator),
-            .req = undefined,
+            .req = .{},
             .send_window = 16_384,
         };
         defer st5.arena_state.deinit();
@@ -8325,7 +8407,7 @@ test "server per-stream send_cond wakes target stream and RST unblocks conn-wind
             .conn = &conn,
             .id = 7,
             .arena_state = std.heap.ArenaAllocator.init(testing.allocator),
-            .req = undefined,
+            .req = .{},
             .send_window = 16_384,
         };
         defer st7.arena_state.deinit();
@@ -8873,7 +8955,7 @@ test "PR 51 review regressions: early_closed HEADERS one-shot, draining HEADERS 
             .conn = &conn,
             .id = 1,
             .arena_state = std.heap.ArenaAllocator.init(testing.allocator),
-            .req = undefined,
+            .req = .{},
             .send_window = 16_384,
             .priority = .{ .urgency = 0, .incremental = true },
         };
@@ -9315,9 +9397,8 @@ test "Batch 1 server regressions: keepalive PING does not defeat idle_timeout_ms
         };
         const th = try std.Thread.spawn(.{}, serveRawH2OnFd, .{ &srv, fds[0] });
         th_spawned = true;
-        var closed_peer = false;
         defer {
-            if (!closed_peer) _ = c.close(fds[1]);
+            _ = c.close(fds[1]);
             th.join();
         }
 
@@ -9340,8 +9421,6 @@ test "Batch 1 server regressions: keepalive PING does not defeat idle_timeout_ms
         const elapsed_ms = @divFloor(Io.Timestamp.now(testing.io, .awake).nanoseconds - t0, std.time.ns_per_ms);
         try testing.expect(pings_acked >= 1);
         try testing.expect(elapsed_ms < 1_000);
-        _ = c.close(fds[1]);
-        closed_peer = true;
     }
 
     // 2. MadeYouReset: flooding malformed 0-byte HEADERS (each provoking server-initiated
@@ -9383,5 +9462,338 @@ test "Batch 1 server regressions: keepalive PING does not defeat idle_timeout_ms
         var goaway = try readFrameOfType(testing.allocator, &reader.interface, .goaway);
         defer goaway.deinit(testing.allocator);
         try testing.expectEqual(@backingInt(ErrorCode.enhance_your_calm), std.mem.readInt(u32, goaway.payload[4..8], .big));
+    }
+}
+
+test "Batch 2 server regressions: plain CONNECT, strict authority, HEAD/204/304 suppression, early_closed trailers, half-closed initial window, wakeable drain, and CONTINUATION deadline" {
+    // 1. Plain RFC 9113 §8.5 CONNECT & strict authority validation in buildRequest.
+    {
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        const ok_connect = [_]hpack.Header{
+            .{ .name = ":method", .value = "CONNECT" },
+            .{ .name = ":authority", .value = "tunnel.example:443" },
+        };
+        const req = try buildRequest(arena, &ok_connect);
+        try testing.expectEqualStrings("CONNECT", req.method);
+        try testing.expectEqualStrings("tunnel.example:443", req.authority);
+        try testing.expectEqualStrings("", req.scheme);
+        try testing.expectEqualStrings("", req.target);
+
+        // Plain CONNECT with :scheme or :path MUST be rejected.
+        try testing.expectError(error.BadRequest, buildRequest(arena, &[_]hpack.Header{
+            .{ .name = ":method", .value = "CONNECT" },
+            .{ .name = ":scheme", .value = "https" },
+            .{ .name = ":authority", .value = "tunnel.example:443" },
+        }));
+        try testing.expectError(error.BadRequest, buildRequest(arena, &[_]hpack.Header{
+            .{ .name = ":method", .value = "CONNECT" },
+            .{ .name = ":path", .value = "/" },
+            .{ .name = ":authority", .value = "tunnel.example:443" },
+        }));
+        // Invalid :authority / host containing `/` or `?` MUST be rejected.
+        try testing.expectError(error.BadRequest, buildRequest(arena, &[_]hpack.Header{
+            .{ .name = ":method", .value = "GET" },
+            .{ .name = ":scheme", .value = "https" },
+            .{ .name = ":path", .value = "/" },
+            .{ .name = ":authority", .value = "evil.com/injected" },
+        }));
+        try testing.expectError(error.BadRequest, buildRequest(arena, &[_]hpack.Header{
+            .{ .name = ":method", .value = "GET" },
+            .{ .name = ":scheme", .value = "https" },
+            .{ .name = ":path", .value = "/" },
+            .{ .name = "host", .value = "evil.com?q=1" },
+        }));
+    }
+
+    // 2. H2Sink suppresses DATA on HEAD/204/304 and omits content-length on 204.
+    {
+        const Handlers = struct {
+            fn handle(ctx: *types.Context) anyerror!void {
+                if (std.mem.eql(u8, ctx.req.target, "/head")) {
+                    ctx.res.setContentLength(5);
+                    try ctx.res.write("hello");
+                    try ctx.res.finish();
+                } else if (std.mem.eql(u8, ctx.req.target, "/204")) {
+                    ctx.res.status(204);
+                    ctx.res.setContentLength(5);
+                    try ctx.res.write("never");
+                    try ctx.res.finish();
+                } else {
+                    try ctx.res.send(304, "text/plain", "not-modified-body");
+                }
+            }
+        };
+        const fds = try newSocketPair();
+        var th_spawned = false;
+        errdefer if (!th_spawned) {
+            _ = c.close(fds[0]);
+            _ = c.close(fds[1]);
+        };
+        var srv: Server = .{
+            .io = testing.io,
+            .gpa = testing.allocator,
+            .handler = Handlers.handle,
+        };
+        const th = try std.Thread.spawn(.{}, serveRawH2OnFd, .{ &srv, fds[0] });
+        th_spawned = true;
+        defer {
+            _ = c.close(fds[1]);
+            th.join();
+        }
+        var rbuf: [4096]u8 = undefined;
+        var wbuf: [4096]u8 = undefined;
+        var reader = peerStream(fds[1]).reader(testing.io, &rbuf);
+        var writer = peerStream(fds[1]).writer(testing.io, &wbuf);
+        try rawHandshake(&reader.interface, &writer.interface);
+
+        var dec = hpack.Decoder.init(testing.allocator, 4096);
+        defer dec.deinit();
+        var req_enc: std.ArrayList(u8) = .empty;
+        defer req_enc.deinit(testing.allocator);
+
+        // Stream 1: HEAD /head -> content-length: 5 present, 0 DATA bytes.
+        try hpack.Encoder.encodeRequest(testing.allocator, &req_enc, "HEAD", "https", "/head", "test.local", &.{});
+        try writeFrame(&writer.interface, .headers, flag_end_headers | flag_end_stream, 1, req_enc.items);
+        var data_bytes_1: usize = 0;
+        var cl_1: ?[]const u8 = null;
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        while (true) {
+            var f = try readFrameAlloc(testing.allocator, &reader.interface);
+            defer f.deinit(testing.allocator);
+            if (f.header.sid != 1) continue;
+            if (f.header.ftype == .headers) {
+                const hs = try dec.decode(arena_state.allocator(), f.payload);
+                for (hs) |h| if (std.mem.eql(u8, h.name, "content-length")) {
+                    cl_1 = h.value;
+                };
+            } else if (f.header.ftype == .data) {
+                data_bytes_1 += f.payload.len;
+            }
+            if (f.header.flags & flag_end_stream != 0) break;
+        }
+        try testing.expectEqual(@as(usize, 0), data_bytes_1);
+        try testing.expectEqualStrings("5", cl_1.?);
+
+        // Stream 3: GET /204 -> status 204, no content-length, 0 DATA bytes.
+        req_enc.clearRetainingCapacity();
+        try hpack.Encoder.encodeRequest(testing.allocator, &req_enc, "GET", "https", "/204", "test.local", &.{});
+        try writeFrame(&writer.interface, .headers, flag_end_headers | flag_end_stream, 3, req_enc.items);
+        var data_bytes_3: usize = 0;
+        var has_cl_3 = false;
+        while (true) {
+            var f = try readFrameAlloc(testing.allocator, &reader.interface);
+            defer f.deinit(testing.allocator);
+            if (f.header.sid != 3) continue;
+            if (f.header.ftype == .headers) {
+                const hs = try dec.decode(arena_state.allocator(), f.payload);
+                for (hs) |h| if (std.mem.eql(u8, h.name, "content-length")) {
+                    has_cl_3 = true;
+                };
+            } else if (f.header.ftype == .data) {
+                data_bytes_3 += f.payload.len;
+            }
+            if (f.header.flags & flag_end_stream != 0) break;
+        }
+        try testing.expectEqual(@as(usize, 0), data_bytes_3);
+        try testing.expect(!has_cl_3);
+
+        // Stream 5: GET /304 -> status 304 via sendComplete, 0 DATA bytes.
+        req_enc.clearRetainingCapacity();
+        try hpack.Encoder.encodeRequest(testing.allocator, &req_enc, "GET", "https", "/304", "test.local", &.{});
+        try writeFrame(&writer.interface, .headers, flag_end_headers | flag_end_stream, 5, req_enc.items);
+        var data_bytes_5: usize = 0;
+        while (true) {
+            var f = try readFrameAlloc(testing.allocator, &reader.interface);
+            defer f.deinit(testing.allocator);
+            if (f.header.sid != 5) continue;
+            if (f.header.ftype == .headers) {
+                _ = try dec.decode(arena_state.allocator(), f.payload);
+            } else if (f.header.ftype == .data) {
+                data_bytes_5 += f.payload.len;
+            }
+            if (f.header.flags & flag_end_stream != 0) break;
+        }
+        try testing.expectEqual(@as(usize, 0), data_bytes_5);
+    }
+
+    // 3. early_closed trailing HEADERS(END_STREAM) emits NO RST_STREAM and keeps HPACK synced.
+    {
+        const fds = try newSocketPair();
+        var th_spawned = false;
+        errdefer if (!th_spawned) {
+            _ = c.close(fds[0]);
+            _ = c.close(fds[1]);
+        };
+        var srv: Server = .{
+            .io = testing.io,
+            .gpa = testing.allocator,
+            .handler = earlyRespondHandler,
+        };
+        const th = try std.Thread.spawn(.{}, serveRawH2OnFd, .{ &srv, fds[0] });
+        th_spawned = true;
+        defer {
+            _ = c.close(fds[1]);
+            th.join();
+        }
+        var rbuf: [4096]u8 = undefined;
+        var wbuf: [4096]u8 = undefined;
+        var reader = peerStream(fds[1]).reader(testing.io, &rbuf);
+        var writer = peerStream(fds[1]).writer(testing.io, &wbuf);
+        try rawHandshake(&reader.interface, &writer.interface);
+
+        // Stream 1: open without END_STREAM -> server responds early -> sid=1 in early_closed.
+        try writeFrame(&writer.interface, .headers, flag_end_headers, 1, &trailers_req_block);
+        while (true) {
+            var f = try readFrameAlloc(testing.allocator, &reader.interface);
+            const es = f.header.sid == 1 and (f.header.flags & flag_end_stream != 0);
+            f.deinit(testing.allocator);
+            if (es) break;
+        }
+        Io.sleep(testing.io, .{ .nanoseconds = 15 * std.time.ns_per_ms }, .awake) catch {};
+
+        // Send valid trailing HEADERS(END_STREAM) on sid=1, then a PING to fence ordering.
+        const late_trailer = [_]u8{ 0x40, 3, 'x', '-', 't', 2, 'o', 'k' }; // indexed insertion -> tests HPACK sync
+        try writeFrame(&writer.interface, .headers, flag_end_headers | flag_end_stream, 1, &late_trailer);
+        const ping_p = [_]u8{ 'e', 'a', 'r', 'l', 'y', 't', 'r', 'l' };
+        try writeFrame(&writer.interface, .ping, 0, 0, &ping_p);
+
+        var saw_rst_1 = false;
+        while (true) {
+            var f = try readFrameAlloc(testing.allocator, &reader.interface);
+            defer f.deinit(testing.allocator);
+            if (f.header.ftype == .rst_stream and f.header.sid == 1) saw_rst_1 = true;
+            if (f.header.ftype == .ping and (f.header.flags & flag_ack) != 0 and std.mem.eql(u8, f.payload, &ping_p)) break;
+        }
+        try testing.expect(!saw_rst_1);
+    }
+
+    // 4. applyInitialWindow skips half-closed (local) streams (no spurious FLOW_CONTROL_ERROR).
+    {
+        var srv: Server = .{ .io = testing.io, .gpa = testing.allocator, .handler = h2TestHandler };
+        var sink_buf: [256]u8 = undefined;
+        var discard_w = Io.Writer.fixed(&sink_buf);
+        var conn: Connection = .{
+            .srv = &srv,
+            .gpa = testing.allocator,
+            .io = testing.io,
+            .cw = .{ .io = testing.io, .w = &discard_w, .gpa = testing.allocator },
+            .decoder = hpack.Decoder.init(testing.allocator, 4096),
+        };
+        defer conn.deinit();
+        const st = conn.acquireStream(1, false).?;
+        defer conn.recycleStream(st);
+        st.send_window = 0x7fff_ff00;
+        st.close_flags.store(H2Stream.close_flag_tx, .release);
+        try conn.streams.put(testing.allocator, 1, st);
+        // Raising initial window by +1024 would overflow st.send_window if not skipped!
+        try testing.expect(applyInitialWindow(&conn, 65535 + 1024));
+        try testing.expectEqual(@as(i64, 0x7fff_ff00), st.send_window);
+    }
+
+    // 5. drainTimerThunk wakes promptly when notePeerWaitBegin tightens deadline under a long drain_timeout_ms.
+    {
+        var srv: Server = .{
+            .io = testing.io,
+            .gpa = testing.allocator,
+            .handler = h2TestHandler,
+            .config = .{
+                .drain_timeout_ms = 30_000,
+                .head_timeout_ms = 50,
+                .idle_timeout_ms = 5_000,
+            },
+        };
+        var sink_buf: [256]u8 = undefined;
+        var discard_w = Io.Writer.fixed(&sink_buf);
+        var conn: Connection = .{
+            .srv = &srv,
+            .gpa = testing.allocator,
+            .io = testing.io,
+            .cw = .{ .io = testing.io, .w = &discard_w, .gpa = testing.allocator },
+            .decoder = hpack.Decoder.init(testing.allocator, 4096),
+            .active_workers = 1,
+        };
+        defer conn.deinit();
+        conn.enterDraining();
+
+        const Waker = struct {
+            c: *Connection,
+            fn run(self: *@This()) void {
+                Io.sleep(self.c.io, .{ .nanoseconds = 15 * std.time.ns_per_ms }, .awake) catch {};
+                self.c.notePeerWaitBegin();
+            }
+        };
+        var waker: Waker = .{ .c = &conn };
+        const t0 = Io.Timestamp.now(testing.io, .awake).nanoseconds;
+        const wt = try std.Thread.spawn(.{}, Waker.run, .{&waker});
+        const expired = drainTimerThunk(&conn);
+        wt.join();
+        const elapsed_ms = @divFloor(Io.Timestamp.now(testing.io, .awake).nanoseconds - t0, std.time.ns_per_ms);
+        try testing.expect(expired);
+        try testing.expect(elapsed_ms < 1_000);
+    }
+
+    // 6. CONTINUATION total deadline bounds trickled empty CONTINUATION frames within head_timeout_ms.
+    {
+        const fds = try newSocketPair();
+        var th_spawned = false;
+        errdefer if (!th_spawned) {
+            _ = c.close(fds[0]);
+            _ = c.close(fds[1]);
+        };
+        var srv: Server = .{
+            .io = testing.io,
+            .gpa = testing.allocator,
+            .handler = h2TestHandler,
+            .config = .{
+                .head_timeout_ms = 90,
+                .idle_timeout_ms = 5_000,
+            },
+        };
+        const th = try std.Thread.spawn(.{}, serveRawH2OnFd, .{ &srv, fds[0] });
+        th_spawned = true;
+        defer {
+            _ = c.close(fds[1]);
+            th.join();
+        }
+        var rbuf: [4096]u8 = undefined;
+        var wbuf: [4096]u8 = undefined;
+        var reader = peerStream(fds[1]).reader(testing.io, &rbuf);
+        var writer = peerStream(fds[1]).writer(testing.io, &wbuf);
+        try rawHandshake(&reader.interface, &writer.interface);
+
+        const t0 = Io.Timestamp.now(testing.io, .awake).nanoseconds;
+        // HEADERS without END_HEADERS, then trickle empty CONTINUATION frames every 25ms.
+        try writeFrame(&writer.interface, .headers, flag_end_stream, 1, &[_]u8{0x82});
+        const Trickler = struct {
+            io: Io,
+            w: *Io.Writer,
+            stop: std.atomic.Value(bool) = .init(false),
+            fn run(self: *@This()) void {
+                for (0..40) |_| {
+                    if (self.stop.load(.acquire)) break;
+                    Io.sleep(self.io, .{ .nanoseconds = 25 * std.time.ns_per_ms }, .awake) catch break;
+                    if (self.stop.load(.acquire)) break;
+                    writeFrame(self.w, .continuation, 0, 1, "") catch break;
+                }
+            }
+        };
+        var tr: Trickler = .{ .io = testing.io, .w = &writer.interface };
+        const tr_th = try std.Thread.spawn(.{}, Trickler.run, .{&tr});
+        defer {
+            tr.stop.store(true, .release);
+            tr_th.join();
+        }
+        // Server must close the connection once total CONTINUATION time exceeds head_timeout_ms (90ms).
+        while (true) {
+            var f = readFrameAlloc(testing.allocator, &reader.interface) catch break;
+            f.deinit(testing.allocator);
+        }
+        const elapsed_ms = @divFloor(Io.Timestamp.now(testing.io, .awake).nanoseconds - t0, std.time.ns_per_ms);
+        try testing.expect(elapsed_ms < 800);
+        tr.stop.store(true, .release);
     }
 }

@@ -33,7 +33,9 @@ pub const Header = hpack.Header;
 pub const RequestHead = struct {
     method: []const u8 = "POST",
     scheme: []const u8 = "https",
-    path: []const u8,
+    /// Request `:path` pseudo-header. Must be non-empty for normal requests and
+    /// Extended `CONNECT`; omit (leave `""`) for standard RFC 9113 §8.5 `CONNECT`.
+    path: []const u8 = "",
     authority: []const u8 = "",
     /// Optional RFC 8441 Extended `CONNECT` `:protocol` pseudo-header
     /// (e.g. `"websocket"`). Requires `method = "CONNECT"` and peer support.
@@ -168,7 +170,7 @@ pub const Config = struct {
     /// and omit `SETTINGS_MAX_HEADER_LIST_SIZE`.
     max_header_list_size: u32 = @intCast(hpack.default_max_header_list_size),
     /// Max non-ACK `PING`, post-preface non-ACK `SETTINGS`, `PRIORITY`,
-    /// `PRIORITY_UPDATE`, and tiny (`< 1024 B`) `WINDOW_UPDATE` frames allowed
+    /// and tiny (`< 1024 B`) `WINDOW_UPDATE` frames allowed
     /// from the origin within `control_frame_window_ms` before tearing down
     /// with `GOAWAY(ENHANCE_YOUR_CALM)`. `0` disables.
     max_control_frames_per_window: u32 = 500,
@@ -1454,26 +1456,38 @@ pub const Client = struct {
         defer self.endOp();
         if (self.dead.load(.acquire)) return error.ConnectionClosed;
 
+        const is_connect = std.mem.eql(u8, head.method, "CONNECT");
+        const is_plain_connect = is_connect and head.protocol == null;
         if (head.protocol) |proto_tok| {
-            if (!std.mem.eql(u8, head.method, "CONNECT") or
+            if (!is_connect or
                 !p2.isValidToken(proto_tok) or
                 !p2.isValidScheme(head.scheme) or
                 head.path.len == 0 or
-                head.authority.len == 0)
+                !p2.isValidAuthority(head.authority))
             {
                 return error.InvalidConnectRequest;
             }
             if (!self.peerSupportsExtendedConnect()) return error.ExtendedConnectUnsupported;
+        } else if (is_plain_connect) {
+            // RFC 9113 §8.5: standard CONNECT requires valid `:authority` and omits `:scheme`/`:path`.
+            if (!p2.isValidAuthority(head.authority) or head.path.len != 0) {
+                return error.InvalidConnectRequest;
+            }
         }
 
-        if (!p2.isValidToken(head.method) or !p2.isValidScheme(head.scheme) or head.path.len == 0) {
+        if (!p2.isValidToken(head.method)) {
             return error.InvalidHeader;
         }
-        for (head.path) |ch| {
-            if (ch <= 0x20 or ch >= 0x7f) return error.InvalidHeader;
-        }
-        for (head.authority) |ch| {
-            if (ch <= 0x20 or ch >= 0x7f or ch == '@') return error.InvalidHeader;
+        if (!is_plain_connect) {
+            if (!p2.isValidScheme(head.scheme) or head.path.len == 0) {
+                return error.InvalidHeader;
+            }
+            for (head.path) |ch| {
+                if (ch <= 0x20 or ch >= 0x7f) return error.InvalidHeader;
+            }
+            if (head.authority.len > 0 and !p2.isValidAuthority(head.authority)) {
+                return error.InvalidHeader;
+            }
         }
         for (head.headers) |h| {
             if (!p2.isValidOutboundHeaderName(h.name) or !p2.isValidFieldValue(h.value)) {
@@ -2036,11 +2050,18 @@ pub const Client = struct {
                 self.kill();
                 return error.ProtocolError;
             },
-            .priority, .priority_update => {
+            .priority => {
                 if (self.recordControlFlood()) {
                     self.sendGoaway(.enhance_your_calm);
                     return error.ProtocolError;
                 }
+            },
+            .priority_update => {
+                // RFC 9218 §7.1: PRIORITY_UPDATE is client-to-server only; a server
+                // sending it to a client is a connection error of type PROTOCOL_ERROR.
+                self.sendGoaway(.protocol_error);
+                self.kill();
+                return error.ProtocolError;
             },
             else => {},
         }
@@ -2495,7 +2516,10 @@ pub const Client = struct {
             if (delta != 0) {
                 var it = self.streams.valueIterator();
                 while (it.next()) |s| {
-                    if (s.*.aborted.load(.acquire)) continue;
+                    // RFC 9113 §6.9.2: only adjust send windows on streams in
+                    // `open` or `half-closed (remote)` — skip aborted or
+                    // `half-closed (local)` streams.
+                    if (s.*.aborted.load(.acquire) or s.*.local_closed.load(.acquire)) continue;
                     // Each window is <= 2^31-1 and |delta| < 2^31, so the sum
                     // cannot overflow i64; a result over 2^31-1 is the illegal
                     // state itself.
@@ -8092,5 +8116,109 @@ test "Batch 1 client regressions: 1xx flood cap, Stream.queue coalescing, padded
         }
         ps_th.join();
         try testing.expectEqualStrings("ok", out5[0..got5]);
+    }
+}
+
+test "Batch 2 client regressions: server PRIORITY_UPDATE rejected, plain CONNECT supported, and applyInitialWindow skips local_closed" {
+    const io = testing.io;
+
+    // 1. Plain RFC 9113 §8.5 CONNECT omits :scheme/:path, rejects bad authority/non-empty path,
+    //    and applyInitialWindow skips local_closed streams without spurious FLOW_CONTROL_ERROR.
+    {
+        const addr = try net.IpAddress.parse("127.0.0.1", 0);
+        var srv = try addr.listen(io, .{ .mode = .stream, .reuse_address = true });
+        defer srv.deinit(io);
+        const port = srv.socket.address.ip4.port;
+        const caddr = try net.IpAddress.parse("127.0.0.1", port);
+        const cstream = try caddr.connect(io, .{ .mode = .stream });
+        defer cstream.close(io);
+        var accepted = try srv.accept(io);
+        defer accepted.close(io);
+
+        var crbuf: [8192]u8 = undefined;
+        var cwbuf: [8192]u8 = undefined;
+        var csr = cstream.reader(io, &crbuf);
+        var csw = cstream.writer(io, &cwbuf);
+        var client: Client = undefined;
+        try client.init(io, testing.allocator, &csr.interface, &csw.interface);
+        defer client.deinit();
+
+        var arbuf: [8192]u8 = undefined;
+        var awbuf: [4096]u8 = undefined;
+        var asr = accepted.reader(io, &arbuf);
+        var asw = accepted.writer(io, &awbuf);
+
+        var pf: [p2.preface.len]u8 = undefined;
+        try asr.interface.readSliceAll(&pf);
+        var cs = try ctRead(testing.allocator, &asr.interface);
+        cs.deinit(testing.allocator);
+        try ctWrite(&asw.interface, .settings, 0, 0, "");
+        try ctWrite(&asw.interface, .settings, p2.flag_ack, 0, "");
+
+        // Bad plain CONNECT inputs rejected locally.
+        try testing.expectError(error.InvalidConnectRequest, client.openStream(.{ .method = "CONNECT", .authority = "bad/host" }, false));
+        try testing.expectError(error.InvalidConnectRequest, client.openStream(.{ .method = "CONNECT", .path = "/nope", .authority = "tunnel.example:443" }, false));
+
+        // Valid plain CONNECT emits :method CONNECT + :authority only (no :scheme/:path).
+        const sc = try client.openStream(.{ .method = "CONNECT", .authority = "tunnel.example:443" }, false);
+        defer sc.close();
+        var dec = hpack.Decoder.init(testing.allocator, 4096);
+        defer dec.deinit();
+        while (true) {
+            var f = try ctRead(testing.allocator, &asr.interface);
+            defer f.deinit(testing.allocator);
+            if (f.hdr.ftype == .headers and f.hdr.sid == 1) {
+                const hs = try dec.decode(testing.allocator, f.payload);
+                defer hpack.freeHeaders(testing.allocator, hs);
+                var saw_method = false;
+                var saw_auth = false;
+                var saw_scheme = false;
+                var saw_path = false;
+                for (hs) |h| {
+                    if (std.mem.eql(u8, h.name, ":method") and std.mem.eql(u8, h.value, "CONNECT")) saw_method = true;
+                    if (std.mem.eql(u8, h.name, ":authority") and std.mem.eql(u8, h.value, "tunnel.example:443")) saw_auth = true;
+                    if (std.mem.eql(u8, h.name, ":scheme")) saw_scheme = true;
+                    if (std.mem.eql(u8, h.name, ":path")) saw_path = true;
+                }
+                try testing.expect(saw_method);
+                try testing.expect(saw_auth);
+                try testing.expect(!saw_scheme);
+                try testing.expect(!saw_path);
+                break;
+            }
+        }
+
+        // Stream 3: bodyless GET (local_closed=true). Pin send_window near 2^31-1 and send
+        // SETTINGS_INITIAL_WINDOW_SIZE increase -> must NOT trigger FLOW_CONTROL_ERROR!
+        const s3 = try client.openStream(.{ .method = "GET", .path = "/hc-local" }, true);
+        defer s3.close();
+        client.send_mu.lockUncancelable(io);
+        s3.send_window = 0x7fff_ff00;
+        client.send_mu.unlock(io);
+        var sw_payload: [6]u8 = undefined;
+        p2.putSetting(&sw_payload, p2.set_initial_window_size, 65535 + 1024);
+        try ctWrite(&asw.interface, .settings, 0, 0, &sw_payload);
+        // Respond 200 OK on stream 3 -> confirms connection stayed alive and healthy!
+        const h200 = [_]u8{0x88};
+        try ctWrite(&asw.interface, .headers, p2.flag_end_headers | p2.flag_end_stream, 3, &h200);
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const ev = try s3.readEvent(arena_state.allocator());
+        try testing.expect(ev == .headers);
+        try testing.expect(!client.dead.load(.acquire));
+
+        // 2. Server-sent PRIORITY_UPDATE MUST trigger GOAWAY(PROTOCOL_ERROR) (RFC 9218 §7.1).
+        const bad_pu = [_]u8{ 0, 0, 0, 1, 'u', '=', '0' };
+        try ctWrite(&asw.interface, .priority_update, 0, 0, &bad_pu);
+        var saw_ga = false;
+        while (!saw_ga) {
+            var f = try ctRead(testing.allocator, &asr.interface);
+            defer f.deinit(testing.allocator);
+            if (f.hdr.ftype == .goaway) {
+                const code = std.mem.readInt(u32, f.payload[4..8], .big);
+                try testing.expectEqual(@backingInt(p2.ErrorCode.protocol_error), code);
+                saw_ga = true;
+            }
+        }
     }
 }

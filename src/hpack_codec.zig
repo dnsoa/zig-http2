@@ -316,20 +316,45 @@ pub const DynamicTable = struct {
             return;
         };
 
-        // Evict entries until we have room (RFC 7541 §4.4: an entry larger than
-        // max_size still empties the table).
-        while (self.count > 0 and (entry_size > self.max_size or self.current_size > self.max_size - entry_size)) {
-            self.evictOne();
+        // If a single entry is larger than max_size, RFC 7541 §4.4 empties the table.
+        if (entry_size > self.max_size) {
+            self.clearAll();
+            return;
         }
 
-        // If a single entry is larger than max_size, don't add it.
-        if (entry_size > self.max_size) return;
-
-        // Ensure byte pool has at least `2 * max_size` bytes so wrap-to-0 never
-        // collides with the oldest surviving entry.
+        // Pre-allocate required backing buffers BEFORE evicting live entries so an
+        // `OutOfMemory` error leaves `self` completely intact. Also cap `min_storage`
+        // to `maxInt(u32)` so `Slot.offset` never truncates on 64-bit targets.
         const min_storage = std.math.mul(usize, @max(self.max_size, 64), 2) catch return error.OutOfMemory;
-        if (self.storage.len < min_storage) {
-            const new_storage = try gpa.alloc(u8, min_storage);
+        if (min_storage > std.math.maxInt(u32)) return error.OutOfMemory;
+
+        var new_storage_opt: ?[]u8 = if (self.storage.len < min_storage)
+            try gpa.alloc(u8, min_storage)
+        else
+            null;
+        errdefer if (new_storage_opt) |buf| gpa.free(buf);
+
+        // Compute surviving count after eviction to decide whether `slots` must grow.
+        var surv_count = self.count;
+        var surv_size = self.current_size;
+        while (surv_count > 0 and surv_size > self.max_size - entry_size) {
+            const oldest_phys = (self.head + surv_count - 1) % self.slots.len;
+            const oldest_sl = self.slots[oldest_phys];
+            surv_size -= @as(usize, oldest_sl.name_len) + @as(usize, oldest_sl.value_len) + 32;
+            surv_count -= 1;
+        }
+        const new_slots_opt: ?[]Slot = if (surv_count == self.slots.len) blk: {
+            const min_slots = @max(@as(usize, 16), (self.max_size / 32) + 1);
+            const new_cap: usize = @max(min_slots, if (self.slots.len == 0) 16 else self.slots.len * 2);
+            break :blk try gpa.alloc(Slot, new_cap);
+        } else null;
+
+        // Allocations succeeded — now commit evictions and buffer swaps infallibly.
+        while (self.count > 0 and self.current_size > self.max_size - entry_size) {
+            self.evictOne();
+        }
+        if (new_storage_opt) |new_storage| {
+            new_storage_opt = null;
             // Compact live entries oldest-first so physical order matches `write_pos`.
             var pos: usize = 0;
             var rev: usize = self.count;
@@ -346,12 +371,7 @@ pub const DynamicTable = struct {
             self.storage = new_storage;
             self.write_pos = pos;
         }
-
-        // Ensure slot ring capacity (at most `max_size / 32` entries can fit).
-        if (self.count == self.slots.len) {
-            const min_slots = @max(@as(usize, 16), (self.max_size / 32) + 1);
-            const new_cap: usize = @max(min_slots, if (self.slots.len == 0) 16 else self.slots.len * 2);
-            const new_slots = try gpa.alloc(Slot, new_cap);
+        if (new_slots_opt) |new_slots| {
             for (0..self.count) |i| {
                 new_slots[i] = self.slots[(self.head + i) % self.slots.len];
             }
@@ -708,10 +728,68 @@ pub const HuffmanCodec = struct {
         break :blk t;
     };
 
-    /// Decodes Huffman-encoded data. The common ≤8-bit codes resolve through a
-    /// comptime 256-entry table (O(1) per symbol); only the rare long codes
-    /// (9..30 bits) fall back to a length-ascending scan. Bounded by the
-    /// caller's header-block cap, so the worst case is no worse than before.
+    const CanonicalTable = struct {
+        first_code: [31]u32,
+        count: [31]u16,
+        offset: [31]u16,
+        syms: [256]u8,
+    };
+
+    /// Comptime-built canonical Huffman lookup table (~450 bytes in `.rodata`).
+    /// Eliminates the O(256) linear scan per bit-length on long (9..30-bit) symbols,
+    /// turning every length probe into an O(1) range check + table lookup.
+    const canonical: CanonicalTable = blk: {
+        @setEvalBranchQuota(20_000);
+        var tbl: CanonicalTable = .{
+            .first_code = @splat(0),
+            .count = @splat(0),
+            .offset = @splat(0),
+            .syms = @splat(0),
+        };
+        var out_idx: u16 = 0;
+        var L: u8 = 5;
+        while (L <= 30) : (L += 1) {
+            tbl.offset[L] = out_idx;
+            var min_c: u32 = std.math.maxInt(u32);
+            var cnt: u16 = 0;
+            for (codes, 0..) |c, sym| {
+                if (lengths[sym] == L) {
+                    if (c < min_c) min_c = c;
+                    cnt += 1;
+                }
+            }
+            tbl.count[L] = cnt;
+            tbl.first_code[L] = if (cnt > 0) min_c else 0;
+            if (cnt > 0) {
+                var seen: [256]bool = @splat(false);
+                for (codes, 0..) |c, sym| {
+                    if (lengths[sym] == L) {
+                        const delta = c - min_c;
+                        if (delta >= cnt) @compileError("Huffman table is not canonical");
+                        if (seen[delta]) @compileError("Duplicate Huffman code");
+                        seen[delta] = true;
+                        tbl.syms[out_idx + @as(u16, @intCast(delta))] = @intCast(sym);
+                    }
+                }
+                out_idx += cnt;
+            }
+        }
+        break :blk tbl;
+    };
+
+    inline fn lookupCanonical(L: u5, cand: u64) ?u8 {
+        const cnt = canonical.count[L];
+        if (cnt == 0) return null;
+        const first: u64 = canonical.first_code[L];
+        if (cand >= first and cand < first + cnt) {
+            return canonical.syms[canonical.offset[L] + @as(u16, @intCast(cand - first))];
+        }
+        return null;
+    }
+
+    /// Decodes Huffman-encoded data. Common ≤8-bit codes resolve through a
+    /// comptime 256-entry table (O(1) per symbol); long codes (9..30 bits)
+    /// resolve in O(1) per bit-length via the canonical range table.
     pub fn decode(data: []const u8, allocator: Allocator) ![]u8 {
         var result = std.ArrayList(u8).empty;
         errdefer result.deinit(allocator);
@@ -735,22 +813,19 @@ pub const HuffmanCodec = struct {
                         continue;
                     }
                 }
-                // Slow path: long codes (9..30 bits), or the final <8-bit window.
+                // Canonical O(1)-per-length lookup for long codes (9..30 bits) or <8-bit tail.
                 var matched = false;
                 var L: u5 = if (bit_count >= 8) 9 else 5;
                 while (L <= 30 and L <= bit_count) : (L += 1) {
                     const shift: u6 = @intCast(bit_count - L);
                     const mask: u64 = (@as(u64, 1) << L) - 1;
                     const cand: u64 = (bit_buffer >> shift) & mask;
-                    for (codes, 0..) |code, sym| {
-                        if (lengths[sym] == L and @as(u64, code) == cand) {
-                            try result.append(allocator, @intCast(sym));
-                            bit_count -= L;
-                            matched = true;
-                            break;
-                        }
+                    if (lookupCanonical(L, cand)) |sym| {
+                        try result.append(allocator, sym);
+                        bit_count -= L;
+                        matched = true;
+                        break;
                     }
-                    if (matched) break;
                 }
                 if (!matched) {
                     // With a full longest-code window (30 bits, the max in the
@@ -803,15 +878,12 @@ pub const HuffmanCodec = struct {
                     const shift: u6 = @intCast(bit_count - L);
                     const mask: u64 = (@as(u64, 1) << L) - 1;
                     const cand: u64 = (bit_buffer >> shift) & mask;
-                    for (codes, 0..) |code, sym| {
-                        if (lengths[sym] == L and @as(u64, code) == cand) {
-                            decoded_len += 1;
-                            bit_count -= L;
-                            matched = true;
-                            break;
-                        }
+                    if (lookupCanonical(L, cand) != null) {
+                        decoded_len += 1;
+                        bit_count -= L;
+                        matched = true;
+                        break;
                     }
-                    if (matched) break;
                 }
                 if (!matched) {
                     if (bit_count >= 30) return error.InvalidHuffmanCode;
@@ -859,16 +931,13 @@ pub const HuffmanCodec = struct {
                     const shift: u6 = @intCast(bit_count - L);
                     const mask: u64 = (@as(u64, 1) << L) - 1;
                     const cand: u64 = (bit_buffer >> shift) & mask;
-                    for (codes, 0..) |code, sym| {
-                        if (lengths[sym] == L and @as(u64, code) == cand) {
-                            scratch[pos] = @intCast(sym);
-                            pos += 1;
-                            bit_count -= L;
-                            matched = true;
-                            break;
-                        }
+                    if (lookupCanonical(L, cand)) |sym| {
+                        scratch[pos] = sym;
+                        pos += 1;
+                        bit_count -= L;
+                        matched = true;
+                        break;
                     }
-                    if (matched) break;
                 }
                 if (!matched) break;
             }
@@ -886,4 +955,43 @@ pub fn huffmanLen(str: []const u8) usize {
     var bits: usize = 0;
     for (str) |b| bits += HuffmanCodec.lengths[b];
     return (bits + 7) / 8;
+}
+
+test "Batch 2: canonical Huffman 256-byte round-trip and DynamicTable OOM preserves live entries" {
+    const testing = std.testing;
+
+    // Encode and decode all 256 byte values (including 28- and 30-bit Huffman symbols).
+    var all_bytes: [256]u8 = undefined;
+    for (0..256) |i| all_bytes[i] = @intCast(i);
+
+    const enc_bytes = try HuffmanCodec.encode(&all_bytes, testing.allocator);
+    defer testing.allocator.free(enc_bytes);
+    try testing.expectEqual(huffmanLen(&all_bytes), enc_bytes.len);
+
+    const decoded = try HuffmanCodec.decode(enc_bytes, testing.allocator);
+    defer testing.allocator.free(decoded);
+    try testing.expectEqualSlices(u8, &all_bytes, decoded);
+
+    try testing.expectEqual(@as(usize, 256), try HuffmanCodec.decodeLengthOnly(enc_bytes));
+
+    var scratch: [256]u8 = undefined;
+    const dec_scratch = try HuffmanCodec.decodeIntoScratch(enc_bytes, &scratch, testing.allocator);
+    defer if (dec_scratch.owned) |o| testing.allocator.free(o);
+    try testing.expectEqual(@as(?[]u8, null), dec_scratch.owned);
+    try testing.expectEqualSlices(u8, &all_bytes, dec_scratch.slice);
+
+    // DynamicTable.addWithAllocator must preserve live entries if buffer growth OOMs.
+    var dt: DynamicTable = .{ .max_size = 256 };
+    defer dt.deinitWithAllocator(testing.allocator);
+    try dt.addWithAllocator(testing.allocator, "x-keep", "alive");
+    try testing.expectEqual(@as(usize, 1), dt.len());
+
+    dt.setMaxSize(4096);
+    var fail_alloc = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    const big_val: [4000]u8 = @splat('v');
+    try testing.expectError(error.OutOfMemory, dt.addWithAllocator(fail_alloc.allocator(), "x-huge", &big_val));
+    try testing.expectEqual(@as(usize, 1), dt.len());
+    const kept = dt.get(0).?;
+    try testing.expectEqualStrings("x-keep", kept.name);
+    try testing.expectEqualStrings("alive", kept.value);
 }
