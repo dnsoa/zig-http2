@@ -34,6 +34,10 @@ pub const FrameWriter = struct {
     /// Poisoned on any write/flush failure or timeout so concurrent writers
     /// never emit misaligned frames after a partial frame landed on the wire.
     broken: bool = false,
+    /// Set when `drainCtrlToBufferLocked` moves queued control frames into `w`
+    /// that have not yet been flushed via `flushLocked`, ensuring early stream
+    /// bailouts (`StreamReset` / `InvalidHeader`) never strand `GOAWAY` or `PING`.
+    ctrl_unflushed: bool = false,
     /// Outbound connection-stateful HPACK encoder & reusable scratch buffer,
     /// mutated strictly under `mu` in exact on-wire `HEADERS` emission order.
     enc: hpack.EncoderContext = .{},
@@ -88,6 +92,7 @@ pub const FrameWriter = struct {
 
     pub fn markBrokenLocked(self: *FrameWriter, fire_callback: bool) void {
         self.broken = true;
+        self.ctrl_unflushed = false;
         self.ctrl_mu.lockUncancelable(self.io);
         self.ctrl_broken = true;
         self.ctrl_buf.clearRetainingCapacity();
@@ -95,6 +100,12 @@ pub const FrameWriter = struct {
         self.ctrl_hts_last = null;
         self.ctrl_mu.unlock(self.io);
         self.notifyBroken(fire_callback);
+    }
+
+    /// Flushes `self.w` and clears `ctrl_unflushed`. Caller holds `mu`.
+    pub fn flushLocked(self: *FrameWriter) !void {
+        try self.w.flush();
+        self.ctrl_unflushed = false;
     }
 
     /// Marks the control queue broken on an OOM while `ctrl_mu` is held
@@ -273,15 +284,17 @@ pub const FrameWriter = struct {
             self.ctrl_mu.unlock(self.io);
             defer self.ctrl_drain.clearRetainingCapacity();
             try self.w.writeAll(self.ctrl_drain.items);
+            self.ctrl_unflushed = true;
         }
     }
 
-    fn writeAndFlushCtrlSliceThunk(w: *Io.Writer, bytes: []const u8) anyerror!void {
-        if (bytes.len > 0) try w.writeAll(bytes);
-        try w.flush();
+    fn writeAndFlushCtrlSliceThunk(self: *FrameWriter, bytes: []const u8) anyerror!void {
+        if (bytes.len > 0) try self.w.writeAll(bytes);
+        try self.flushLocked();
     }
 
-    /// Drains any control frames queued while `mu` was held, flushes them under
+    /// Drains any control frames queued while `mu` was held, flushes them (and
+    /// any bytes previously moved into `w` via `drainCtrlToBufferLocked`) under
     /// `write_timeout_ms`, and releases `mu` under `ctrl_mu` (hand-over-hand unlock).
     pub fn finishAndUnlockEx(self: *FrameWriter, write_err: ?anyerror, fire_callback: bool) !void {
         if (write_err) |err| {
@@ -298,9 +311,22 @@ pub const FrameWriter = struct {
                 return error.WriteFailed;
             }
             if (self.ctrl_buf.items.len == 0) {
-                self.unlock();
+                if (!self.ctrl_unflushed) {
+                    self.unlock();
+                    self.ctrl_mu.unlock(self.io);
+                    return;
+                }
                 self.ctrl_mu.unlock(self.io);
-                return;
+                const flush_err: ?anyerror = if (proto.runTimed(self.io, self.write_timeout_ms, writeAndFlushCtrlSliceThunk, .{ self, "" })) |_|
+                    null
+                else |e|
+                    e;
+                if (flush_err) |err| {
+                    self.markBrokenLocked(fire_callback);
+                    self.unlock();
+                    return err;
+                }
+                continue;
             }
             std.mem.swap(std.ArrayList(u8), &self.ctrl_buf, &self.ctrl_drain);
             if (self.ctrl_hts_last) |last_hts| {
@@ -309,7 +335,7 @@ pub const FrameWriter = struct {
                 self.ctrl_hts_last = null;
             }
             self.ctrl_mu.unlock(self.io);
-            const err_opt: ?anyerror = if (proto.runTimed(self.io, self.write_timeout_ms, writeAndFlushCtrlSliceThunk, .{ self.w, self.ctrl_drain.items })) |_|
+            const err_opt: ?anyerror = if (proto.runTimed(self.io, self.write_timeout_ms, writeAndFlushCtrlSliceThunk, .{ self, self.ctrl_drain.items })) |_|
                 null
             else |e|
                 e;
@@ -328,7 +354,7 @@ pub const FrameWriter = struct {
 
     fn flushOnlyThunk(self: *FrameWriter) anyerror!void {
         try self.drainCtrlToBufferLocked();
-        try self.w.flush();
+        try self.flushLocked();
     }
 
     pub fn flush(self: *FrameWriter, fire_callback: bool) !void {
@@ -354,7 +380,7 @@ pub const FrameWriter = struct {
         try self.drainCtrlToBufferLocked();
         try self.frameLocked(ftype, flags, sid, payload);
         try self.drainCtrlToBufferLocked();
-        try self.w.flush();
+        try self.flushLocked();
     }
 
     /// Non-blocking control-frame emission when `mu` is contended and `gpa` is
@@ -453,7 +479,7 @@ pub const FrameWriter = struct {
             try self.frameLocked(.window_update, 0, second_sid, &wu);
         }
         try self.drainCtrlToBufferLocked();
-        try self.w.flush();
+        try self.flushLocked();
     }
 
     /// Coalesces up to two `WINDOW_UPDATE` frames (`(first_sid, first_incr)` then
@@ -672,4 +698,85 @@ test "FrameWriter defers external task cancellation across mu so in-flight write
         try testing.expect(!fw.broken);
         try testing.expectEqual(@as(usize, 17), sink.bytes.items.len);
     }
+}
+
+test "FrameWriter.finishAndUnlock flushes control frames drained into w before early StreamReset bailout" {
+    const testing = std.testing;
+    const WireSink = struct {
+        bytes: std.ArrayList(u8) = .empty,
+        writer: Io.Writer,
+        fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
+            const self: *@This() = @fieldParentPtr("writer", w);
+            if (w.end > 0) {
+                self.bytes.appendSlice(testing.allocator, w.buffer[0..w.end]) catch return error.WriteFailed;
+                w.end = 0;
+            }
+            var total: usize = 0;
+            if (data.len > 0) {
+                for (data[0 .. data.len - 1]) |s| {
+                    self.bytes.appendSlice(testing.allocator, s) catch return error.WriteFailed;
+                    total += s.len;
+                }
+                const last = data[data.len - 1];
+                for (0..splat) |_| {
+                    self.bytes.appendSlice(testing.allocator, last) catch return error.WriteFailed;
+                    total += last.len;
+                }
+            }
+            return total;
+        }
+    };
+    var sink_buf: [256]u8 = undefined;
+    var sink: WireSink = .{ .writer = .{ .buffer = &sink_buf, .vtable = &.{ .drain = WireSink.drain } } };
+    defer sink.bytes.deinit(testing.allocator);
+
+    var fw: FrameWriter = .{
+        .io = testing.io,
+        .w = &sink.writer,
+        .gpa = testing.allocator,
+        .write_timeout_ms = 500,
+    };
+    defer fw.deinitWithAllocator(testing.allocator);
+
+    // 1. Worker holds `mu`; reader thread queues GOAWAY into `ctrl_buf`; worker calls
+    //    `drainCtrlToBufferLocked()` (moving 17 bytes into `w` buffer without flushing)
+    //    and then bails out via `finishAndUnlock(null)`. GOAWAY MUST be flushed to `sink`!
+    fw.lock();
+    const QueueCtrl = struct {
+        fn sendGoaway(writer: *FrameWriter) !void {
+            var p: [8]u8 = undefined;
+            std.mem.writeInt(u32, p[0..4], 0, .big);
+            std.mem.writeInt(u32, p[4..8], @backingInt(proto.ErrorCode.enhance_your_calm), .big);
+            try writer.frame(.goaway, 0, 0, &p);
+        }
+    };
+    const th = try std.Thread.spawn(.{}, QueueCtrl.sendGoaway, .{&fw});
+    th.join();
+    try testing.expectEqual(@as(usize, 0), sink.bytes.items.len);
+
+    try fw.drainCtrlToBufferLocked();
+    try testing.expect(fw.ctrl_unflushed);
+    try testing.expectEqual(@as(usize, 0), sink.bytes.items.len); // still buffered in `w`
+
+    try fw.finishAndUnlock(null);
+    try testing.expect(!fw.ctrl_unflushed);
+    try testing.expectEqual(@as(usize, 17), sink.bytes.items.len);
+    const fh = proto.parseHeader(sink.bytes.items[0..9]);
+    try testing.expectEqual(proto.FrameType.goaway, fh.ftype);
+
+    // 2. Also verify `Io.Writer.fixed` (`noopFlush`) never infinite-loops on `ctrl_unflushed`.
+    var fixed_buf: [64]u8 = undefined;
+    var fixed_w = Io.Writer.fixed(&fixed_buf);
+    var fw_fixed: FrameWriter = .{
+        .io = testing.io,
+        .w = &fixed_w,
+        .gpa = testing.allocator,
+    };
+    defer fw_fixed.deinitWithAllocator(testing.allocator);
+    fw_fixed.lock();
+    const th2 = try std.Thread.spawn(.{}, QueueCtrl.sendGoaway, .{&fw_fixed});
+    th2.join();
+    try fw_fixed.drainCtrlToBufferLocked();
+    try fw_fixed.finishAndUnlock(null);
+    try testing.expectEqual(@as(usize, 17), fixed_w.buffered().len);
 }
