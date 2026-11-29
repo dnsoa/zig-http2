@@ -241,16 +241,24 @@ pub const Decoder = struct {
                 saw_field = true;
                 const n = try decInt(block[i..], 4);
                 i += n.len;
+                var rem_budget: ?usize = null;
                 var name_len: usize = 0;
                 if (n.value != 0) {
                     const e = try self.lookup(n.value);
+                    rem_budget = try self.remainingFieldBudget(list_size);
                     name_len = e.name.len;
+                    if (rem_budget) |rb| {
+                        if (name_len > rb) return Error.HeaderListTooLarge;
+                        rem_budget = rb - name_len;
+                    }
                 } else {
-                    const ns = try decStrLenOnly(block[i..]);
+                    rem_budget = try self.remainingFieldBudget(list_size);
+                    const ns = try decStrLenOnlyBounded(block[i..], rem_budget);
                     name_len = ns.decoded_len;
                     i += ns.consumed;
+                    if (rem_budget) |rb| rem_budget = rb - name_len;
                 }
-                const vs = try decStrLenOnly(block[i..]);
+                const vs = try decStrLenOnlyBounded(block[i..], rem_budget);
                 i += vs.consumed;
                 list_size = list_size +| name_len +| vs.decoded_len +| 32;
                 if (self.max_list_size != 0 and list_size > self.max_list_size) return Error.HeaderListTooLarge;
@@ -1000,7 +1008,7 @@ fn decStrBounded(data: []const u8, arena: std.mem.Allocator, max_len: ?usize) Er
     return .{ .value = decoded, .len = total_len };
 }
 
-fn decStrLenOnly(data: []const u8) Error!StrLenOnly {
+fn decStrLenOnlyBounded(data: []const u8, max_len: ?usize) Error!StrLenOnly {
     if (data.len == 0) return Error.Truncated;
     const huffman = (data[0] & 0x80) != 0;
     const len_res = hp.decodeInteger(data, 7) catch return Error.Truncated;
@@ -1009,10 +1017,16 @@ fn decStrLenOnly(data: []const u8) Error!StrLenOnly {
     const str_len: usize = @intCast(len_res.value);
     const total_len = len_res.len + str_len;
     const str_data = data[len_res.len..total_len];
-    const dec_len = if (huffman)
-        (hp.HuffmanCodec.decodeLengthOnly(str_data) catch return Error.Truncated)
-    else
-        str_len;
+    if (!huffman) {
+        if (max_len) |cap| {
+            if (str_len > cap) return Error.HeaderListTooLarge;
+        }
+        return .{ .decoded_len = str_len, .consumed = total_len };
+    }
+    const dec_len = hp.HuffmanCodec.decodeLengthOnly(str_data) catch return Error.Truncated;
+    if (max_len) |cap| {
+        if (dec_len > cap) return Error.HeaderListTooLarge;
+    }
     return .{ .decoded_len = dec_len, .consumed = total_len };
 }
 
