@@ -298,14 +298,24 @@ pub const Response = struct {
         if (self.finished) return error.ResponseFinished;
         self.status(code);
         try self.header("content-type", content_type);
-        if (self.cork_buf.items.len == 0) self.setContentLength(body.len);
-        if (!self.head_sent and self.trailers.items.len == 0 and self.cork_buf.items.len == 0) {
-            if (self.sink.vtable.sendComplete) |send_complete| {
-                self.body_bytes += body.len;
-                try send_complete(self.sink.ctx, self, body);
-                self.head_sent = true;
-                self.finished = true;
-                return;
+        if (!self.head_sent) {
+            self.setContentLength(self.cork_buf.items.len + body.len);
+            if (self.trailers.items.len == 0) {
+                if (self.sink.vtable.sendComplete) |send_complete| {
+                    const full_body: []const u8 = if (self.cork_buf.items.len == 0)
+                        body
+                    else blk: {
+                        if (body.len > 0) try self.cork_buf.appendSlice(self.arena, body);
+                        const merged = self.cork_buf.items;
+                        self.cork_buf.items.len = 0;
+                        break :blk merged;
+                    };
+                    self.body_bytes += full_body.len;
+                    try send_complete(self.sink.ctx, self, full_body);
+                    self.head_sent = true;
+                    self.finished = true;
+                    return;
+                }
             }
         }
         try self.flushCorkBuf();
@@ -581,6 +591,19 @@ test "Response corking, writeVec, outbound InvalidHeader guard, and Request.getA
     try res.finish();
     try std.testing.expectEqual(@as(usize, 1), bs.complete_calls);
     try std.testing.expectEqual(@as(u64, 60), res.body_bytes);
+
+    // Corked writes followed by `send()` preserve exact `content_length = cork + body` and coalesce!
+    var res2: Response = .{
+        .arena = arena_state.allocator(),
+        .sink = .{ .ctx = &bs, .vtable = &vtable },
+    };
+    bs.out.clearRetainingCapacity();
+    try res2.setCork(true);
+    try res2.write("prefix-");
+    try res2.send(200, "text/plain", "suffix");
+    try std.testing.expectEqual(@as(?u64, 13), res2.content_length);
+    try std.testing.expectEqual(@as(usize, 2), bs.complete_calls);
+    try std.testing.expectEqualStrings("prefix-suffix", bs.out.items);
 
     // Request.getAll yields all matching headers case-insensitively.
     const hdrs = [_]Header{

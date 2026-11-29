@@ -59,10 +59,11 @@ pub const default_window: i64 = 65535;
 /// Inbound `WINDOW_UPDATE` increments smaller than this threshold are counted
 /// against `FloodGuard` to mitigate 1-byte silly-window amplification attacks.
 pub const small_window_update_threshold: i64 = 1024;
-/// Default capacity ceiling retained in `RxRing` once fully drained (`len == 0`);
-/// larger transient burst buffers are freed back to `gpa` so idle long-lived
-/// streams (e.g. WebSocket over H2) do not pin megabytes of empty memory.
-pub const rx_ring_retain_cap: usize = 16 * 1024;
+/// Default capacity ceiling retained in `RxRing` once fully drained (`len == 0`):
+/// `64 KiB` (`4 × 16 KiB` default frames, `>= 2 × our_max_frame_size`) avoids
+/// shrink/realloc churn across multi-frame bursts while still releasing large
+/// megabyte-scale window bursts back to `gpa` on idle streams.
+pub const rx_ring_retain_cap: usize = 64 * 1024;
 
 /// Clamps a configured connection-level receive window to the RFC 9113 range
 /// `[65535, 2^31-1]` (a connection window starts at 65535 and can only grow).
@@ -777,21 +778,26 @@ test "RFC 9218 Priority parser, formatter, PRIORITY_UPDATE validator, and Slidin
     try testing.expect(!isValidOutboundHeaderName(":status"));
     try testing.expect(!isValidOutboundHeaderName("bad\r\nname"));
 
-    // RxRing.readWithShrink retains <= retain_cap and frees oversized burst buffers on empty.
+    // RxRing.readWithShrink retains <= retain_cap (including 2x..4x 16 KiB frame bursts
+    // with zero reallocation churn) and frees oversized (> 64 KiB) bursts on empty.
     var ring: RxRing = .{};
     defer ring.deinit(testing.allocator);
-    const small_msg = "hello";
-    try ring.appendSlice(testing.allocator, small_msg);
-    var out_small: [16]u8 = undefined;
-    try testing.expectEqual(@as(usize, 5), ring.readWithShrink(&out_small, testing.allocator, rx_ring_retain_cap));
-    try testing.expect(ring.buf.len > 0 and ring.buf.len <= rx_ring_retain_cap);
-
-    const burst: [64 * 1024]u8 = @splat('B');
-    try ring.appendSlice(testing.allocator, &burst);
-    try testing.expect(ring.buf.len >= 64 * 1024);
+    const two_frames: [32 * 1024]u8 = @splat('A');
     var drain_buf: [32 * 1024]u8 = undefined;
+    try ring.appendSlice(testing.allocator, &two_frames);
+    const warm_ptr = ring.buf.ptr;
     try testing.expectEqual(@as(usize, 32 * 1024), ring.readWithShrink(&drain_buf, testing.allocator, rx_ring_retain_cap));
-    try testing.expect(ring.buf.len >= 64 * 1024); // still non-empty -> retained
+    try testing.expect(ring.buf.len >= 32 * 1024 and ring.buf.len <= rx_ring_retain_cap);
+    try ring.appendSlice(testing.allocator, &two_frames);
+    try testing.expectEqual(warm_ptr, ring.buf.ptr); // reused with 0 realloc!
     try testing.expectEqual(@as(usize, 32 * 1024), ring.readWithShrink(&drain_buf, testing.allocator, rx_ring_retain_cap));
-    try testing.expectEqual(@as(usize, 0), ring.buf.len); // drained -> shrunk back to 0!
+
+    const huge_burst: [96 * 1024]u8 = @splat('B');
+    try ring.appendSlice(testing.allocator, &huge_burst);
+    try testing.expect(ring.buf.len > rx_ring_retain_cap);
+    try testing.expectEqual(@as(usize, 32 * 1024), ring.readWithShrink(&drain_buf, testing.allocator, rx_ring_retain_cap));
+    try testing.expect(ring.buf.len > rx_ring_retain_cap); // still non-empty -> retained
+    try testing.expectEqual(@as(usize, 32 * 1024), ring.readWithShrink(&drain_buf, testing.allocator, rx_ring_retain_cap));
+    try testing.expectEqual(@as(usize, 32 * 1024), ring.readWithShrink(&drain_buf, testing.allocator, rx_ring_retain_cap));
+    try testing.expectEqual(@as(usize, 0), ring.buf.len); // drained > 64 KiB -> shrunk back to 0!
 }

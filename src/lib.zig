@@ -800,6 +800,7 @@ test "Phase 4 end-to-end: Response corking, scatter-gather writeVec & sendVec, R
             // Drain client connection while final stream is still open!
             try client.startDrain();
             try testing.expect(!client.canOpenStream());
+            try testing.expectError(error.GoingAway, client.openStream(.{ .path = "/while-draining" }, true));
         }
 
         const req_chunks = [_][]const u8{ "vec-", "payload" };
@@ -824,5 +825,10 @@ test "Phase 4 end-to-end: Response corking, scatter-gather writeVec & sendVec, R
         const exp = std.fmt.bufPrint(&exp_buf, "https://edge.cdn.example:443{s}|vec-payload", .{req_path}) catch unreachable;
         try testing.expectEqualStrings(exp, out[0..out_n]);
     }
-    try testing.expectError(error.GoingAway, client.openStream(.{ .path = "/after-drain" }, true));
+    if (client.openStream(.{ .path = "/after-drain" }, true)) |unexpected| {
+        unexpected.close();
+        return error.TestExpectedError;
+    } else |err| {
+        try testing.expect(err == error.GoingAway or err == error.ConnectionClosed);
+    }
 }

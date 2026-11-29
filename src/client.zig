@@ -501,7 +501,7 @@ pub const Stream = struct {
                     .data => |d| {
                         const data_len: usize = d.len;
                         const out = try arena.alloc(u8, data_len);
-                        const got = self.rx_buf.readWithShrink(out, c.gpa, p2.rx_ring_retain_cap);
+                        const got = self.rx_buf.readWithShrink(out, c.gpa, c.rxRetainCap());
                         std.debug.assert(got == data_len);
                         const fc = d.fc_cost;
                         self.advanceQueue();
@@ -592,7 +592,7 @@ pub const Stream = struct {
                         }
                         if (copied == dst.len) break;
                         const want: usize = @min(dst.len - copied, @as(usize, item.len));
-                        const got = self.rx_buf.readWithShrink(dst[copied .. copied + want], c.gpa, p2.rx_ring_retain_cap);
+                        const got = self.rx_buf.readWithShrink(dst[copied .. copied + want], c.gpa, c.rxRetainCap());
                         std.debug.assert(got == want);
                         copied += got;
                         const got_u32: u32 = @intCast(got);
@@ -866,6 +866,10 @@ pub const Client = struct {
 
     fn maxRecvFrame(self: *const Client) u32 {
         return p2.clampMaxFrameSize(self.cfg.max_frame_size);
+    }
+
+    inline fn rxRetainCap(self: *const Client) usize {
+        return @max(p2.rx_ring_retain_cap, @as(usize, self.maxRecvFrame()) * 2);
     }
 
     fn onWriterBroken(ctx: *anyopaque) void {
@@ -1458,6 +1462,9 @@ pub const Client = struct {
             if (huge_stateless.items.len > max_header_block - 20) return error.HeadersTooLarge;
         }
 
+        // Admission: block until a concurrency slot is free (peer
+        // MAX_CONCURRENT_STREAMS), return immediately when `non_blocking`,
+        // or bail if the connection is closing.
         self.admit_mu.lockUncancelable(self.io);
         while (true) {
             if (self.dead.load(.acquire)) {
@@ -1486,6 +1493,8 @@ pub const Client = struct {
             self.admitCancel();
             return error.ConnectionClosed;
         }
+        // Drain any queued control frames (including SETTINGS(ACK) carrying
+        // peer `SETTINGS_HEADER_TABLE_SIZE` updates) BEFORE encoding `HEADERS`!
         fw.drainCtrlToBufferLocked() catch |err| {
             self.admitCancel();
             fw.finishAndUnlockEx(err, true) catch {};
@@ -1614,7 +1623,7 @@ pub const Client = struct {
         else |e|
             e;
         fw.finishAndUnlockEx(open_err, true) catch {
-            self.removeStream(sid);
+            self.removeStream(sid); // releases the slot
             return error.ConnectionClosed;
         };
 
@@ -1653,11 +1662,17 @@ pub const Client = struct {
             self.send_mu.lockUncancelable(self.io);
             self.sched.leaveAndWake(self.io, kv.value, self.conn_send_window);
             self.send_mu.unlock(self.io);
+            // Return the connection window for any DATA the caller never
+            // consumed, so tearing streams down doesn't leak it (only while the
+            // connection is still live — a dead peer needs no credit). The
+            // ledger must grow with the credit granted, same as replenish.
             const owed = kv.value.unconsumedFcCost();
-            self.releaseSlot(kv.value);
+            self.releaseSlot(kv.value); // backstop: free the slot if not already
             kv.value.freeQueued(self.gpa);
             self.gpa.destroy(kv.value);
             if (!self.dead.load(.acquire)) {
+                // Flush both unconsumed DATA and any remaining sub-threshold
+                // conn_recv_pending so closing a stream never strands peer credit.
                 const conn_amt = self.creditConn(owed, true);
                 self.writeWindowUpdates(conn_amt, 0, 0);
             }
@@ -1900,6 +1915,8 @@ pub const Client = struct {
                 defer _ = self.hdr_decode_arena.?.reset(if (has_bg_reader) .{ .retain_with_limit = 8 * 1024 } else .free_all);
 
                 const raw_hs = self.dec.decode(self.hdr_decode_arena.?.allocator(), hdr_block) catch |err| {
+                    // RFC 9113 §4.3: HPACK decode failure is connection-fatal; map
+                    // `HeaderListTooLarge` to `ENHANCE_YOUR_CALM`.
                     const code: p2.ErrorCode = switch (err) {
                         error.OutOfMemory => .internal_error,
                         error.HeaderListTooLarge => .enhance_your_calm,
@@ -1998,6 +2015,10 @@ pub const Client = struct {
                 s.recv_mu.unlock(self.io);
                 self.streams_mu.unlock(self.io);
                 if (kind == .headers) kind.headers.deinit(self.gpa);
+                // Stream is already closed locally (e.g. reset by us on a
+                // WINDOW_UPDATE overflow or cancelled): ignore later inbound
+                // frames, but still return the connection-level window credit
+                // deducted on arrival (RFC 7540 §6.9).
                 if (fc_cost > 0) {
                     const conn_amt = self.creditConn(fc_cost, true);
                     self.writeWindowUpdates(conn_amt, 0, 0);
@@ -2006,6 +2027,9 @@ pub const Client = struct {
             }
             var rst: ?p2.ErrorCode = null;
             if (s.remote_closed) {
+                // RFC 9113 §5.1: DATA/HEADERS after END_STREAM is a connection
+                // STREAM_CLOSED error if the stream is fully closed, or a stream
+                // STREAM_CLOSED error if still half-closed (remote).
                 if (s.local_closed.load(.acquire)) {
                     s.recv_mu.unlock(self.io);
                     self.streams_mu.unlock(self.io);
@@ -2024,7 +2048,7 @@ pub const Client = struct {
                 } else {
                     s.recv_window -= @as(i64, fc_cost);
                     if (s.recv_window < 0) {
-                        s.recv_window += @as(i64, fc_cost);
+                        s.recv_window += @as(i64, fc_cost); // nothing delivered: no stream credit owed
                         rst = .flow_control_error;
                     } else {
                         if (std.math.add(u64, s.rx_body_bytes, bytes.len)) |new_total| {
@@ -2074,12 +2098,16 @@ pub const Client = struct {
                 s.reset = @backingInt(code);
                 s.recv_cond.broadcast(self.io);
                 s.recv_mu.unlock(self.io);
-                self.wakeStreamSender(s);
-                self.noteEnd(s, true, true);
+                self.wakeStreamSender(s); // release a sender blocked on this stream's window
+                self.noteEnd(s, true, true); // reset frees its slot
                 self.streams_mu.unlock(self.io);
                 var p: [4]u8 = undefined;
                 std.mem.writeInt(u32, &p, @backingInt(code), .big);
                 self.writeFrame(.rst_stream, 0, sid, &p) catch {};
+                // The frame is dropped: return the connection window we
+                // deducted on arrival, and keep our ledger in step with the
+                // credit we grant (RFC 7540 §6.9 — conn flow control spans
+                // reset/closed streams).
                 if (fc_cost > 0) {
                     const conn_amt = self.creditConn(fc_cost, true);
                     self.writeWindowUpdates(conn_amt, 0, 0);
@@ -2089,26 +2117,38 @@ pub const Client = struct {
             if (end_stream) s.remote_closed = true;
             s.recv_cond.broadcast(self.io);
             s.recv_mu.unlock(self.io);
-            if (end_stream) self.noteEnd(s, false, true);
+            if (end_stream) self.noteEnd(s, false, true); // remote half-closed
             self.streams_mu.unlock(self.io);
         } else {
             self.streams_mu.unlock(self.io);
             const idle = self.isIdleStream(sid);
             if (kind == .headers) {
                 kind.headers.deinit(self.gpa);
+                // RFC 9113 §5.1 / §5.1.1: HEADERS on an idle stream (even push
+                // id with ENABLE_PUSH=0, or client id never opened) is a
+                // connection PROTOCOL_ERROR. Frames for a stream we already
+                // closed/reset may still arrive in-flight and are ignored.
                 if (idle) {
                     self.sendGoaway(.protocol_error);
                     return error.ProtocolError;
                 }
             } else {
+                // DATA on an idle stream (even push id or >= next_id) is a
+                // connection PROTOCOL_ERROR (RFC 9113 §5.1).
                 if (idle) {
                     self.sendGoaway(.protocol_error);
                     return error.ProtocolError;
                 }
+                // An odd id below next_id that is no longer open was closed: a
+                // stream error — RST STREAM_CLOSED, keeping the connection.
                 var p: [4]u8 = undefined;
                 std.mem.writeInt(u32, &p, @backingInt(p2.ErrorCode.stream_closed), .big);
                 self.writeFrame(.rst_stream, 0, sid, &p) catch {};
             }
+            // Stream already gone, but the connection window must still be
+            // returned for its DATA (RFC 7540 §6.9 — conn flow control spans
+            // closed streams), or a hostile peer could leak it to zero. The
+            // ledger grows with the credit granted, same as replenish.
             if (fc_cost > 0) {
                 const conn_amt = self.creditConn(fc_cost, true);
                 self.writeWindowUpdates(conn_amt, 0, 0);
@@ -7698,20 +7738,20 @@ test "Phase 4 client: 4 MiB default window, max_decoder_table_size, InvalidHeade
         try testing.expect(saw_goaway);
         try testing.expectEqualStrings("part1-part2", got_req_body.items);
 
-        // Server responds on sid=1 with multi-header block + burst > 16 KiB body;
-        // exercises single-slab `QueuedHeaders` + `RxRing.readWithShrink`!
+        // Server responds on sid=1 with multi-header block + burst > 64 KiB body
+        // (5 × 16_000 B = 80_000 B > `rxRetainCap()` 64 KiB); exercises single-slab
+        // `QueuedHeaders` + `RxRing.readWithShrink` releasing oversized bursts!
         var resp_blk: std.ArrayList(u8) = .empty;
         defer resp_blk.deinit(testing.allocator);
         try hpack.Encoder.encodeResponse(testing.allocator, &resp_blk, 200, &.{
-            .{ .name = "content-length", .value = "20000" },
+            .{ .name = "content-length", .value = "80000" },
             .{ .name = "x-custom-a", .value = "alpha" },
             .{ .name = "x-custom-b", .value = "beta" },
         });
         try ctWrite(&asw.interface, .headers, p2.flag_end_headers, 1, resp_blk.items);
-        const d1: [16_000]u8 = @splat('m');
-        const d2: [4_000]u8 = @splat('n');
-        try ctWrite(&asw.interface, .data, 0, 1, &d1);
-        try ctWrite(&asw.interface, .data, p2.flag_end_stream, 1, &d2);
+        const d_chunk: [16_000]u8 = @splat('m');
+        for (0..4) |_| try ctWrite(&asw.interface, .data, 0, 1, &d_chunk);
+        try ctWrite(&asw.interface, .data, p2.flag_end_stream, 1, &d_chunk);
         Io.sleep(io, .{ .nanoseconds = 15 * std.time.ns_per_ms }, .awake) catch {};
 
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
@@ -7725,8 +7765,8 @@ test "Phase 4 client: 4 MiB default window, max_decoder_table_size, InvalidHeade
             if (n == 0) break;
             total_out += n;
         }
-        try testing.expectEqual(@as(usize, 20_000), total_out);
-        try testing.expectEqual(@as(usize, 0), s1.rx_buf.buf.len); // shrunk back to 0 after >16 KiB burst!
+        try testing.expectEqual(@as(usize, 80_000), total_out);
+        try testing.expectEqual(@as(usize, 0), s1.rx_buf.buf.len); // shrunk back to 0 after >64 KiB burst!
     }
 
     // 2. Client outbound RFC 9218 PriorityScheduler (`u=6` preempted by `u=0`) + early `ids_exhausted`.

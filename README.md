@@ -11,8 +11,14 @@ A dependency-free, transport-agnostic HTTP/2 (RFC 9113) and HPACK (RFC 7541) ser
   - Strict header/pseudo-header/content-length validation, `Request.getAll` multi-value iteration, `Request.scheme`/`Request.authority` exposure, and `cookie` joining.
   - Shared 11-slot sliding-window anti-flood protection on **both Server and Client** against Rapid Reset (CVE-2023-44487) & `REFUSED_STREAM` overload floods (`max_stream_resets_per_window`), CONTINUATION floods (CVE-2024-27316), control-frame / empty-DATA floods (CVE-2019-9512 / 9515 / 9518), and 1-byte `WINDOW_UPDATE` silly-window amplification.
   - Non-blocking high-priority control-frame piggybacking (`PING`/`SETTINGS` ACKs, `WINDOW_UPDATE`, `RST_STREAM`) and configurable outbound `write_timeout_ms` (anti-slow-read / TCP zero-window DoS).
-  - Elastic circular request & response body buffers (`RxRing` shrinks burst allocations `> 16 KiB` back to `gpa` once drained).
+  - Elastic circular request & response body buffers (`RxRing` retains up to `max(64 KiB, 2 × max_frame_size)` across multi-frame bursts and shrinks larger megabyte-scale bursts back to `gpa` once drained).
   - Per-RPC deadlines (`ctx.setDeadline` / `ctx.setDeadlineIn`), join-tracked fallback worker threads, O(1) leader-elected graceful shutdown (`Server.requestStop()` + `drain_timeout_ms`), and active server/client keepalive `PING`s.
+
+### Defaults & Behavioral Notes
+
+- **Client Connection Window**: `Client.Config.connection_window_size` defaults to **`4 MiB`** (paired with `initial_window_size = 1 MiB` so multiple concurrent streams do not stall on connection-level credit; configure explicitly via `initWithConfig` when tighter per-connection receive buffering is desired).
+- **Client Outbound RFC 9218 Scheduling**: `Stream.send`, `Stream.sendVec`, and body-carrying `openStreamWithBody` share the 8-bucket `PriorityScheduler`. Streams at the same `urgency` with `incremental = false` (RFC 9218 default) are served FIFO when contended; set `.priority = .{ .urgency = ..., .incremental = true }` for round-robin interleaving.
+- **Outbound Header Validation**: `Response.header`, `Response.trailer`, `Client.openStream*`, and stateful `hpack.EncoderContext` pre-validate header names, values, `:path`, and `:authority`, returning `error.InvalidHeader` locally without mutating connection HPACK tables.
 
 ## Requirements
 

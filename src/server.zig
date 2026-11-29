@@ -296,6 +296,10 @@ const H2Stream = struct {
     /// Atomic mirror of `rx_eof` so outbound `END_STREAM` writers can release
     /// the RFC 9113 §5.1.2 concurrency slot before `w.flush()` wakes the peer.
     rx_eof_atomic: std.atomic.Value(bool) = .init(false),
+    /// Set once the outbound `END_STREAM` frame is staged for flushing, used
+    /// strictly for RFC 9113 §5.1.2 concurrency-slot release (`releaseStreamSlot`)
+    /// so `response_finished` (Rapid Reset exemption) stays strictly post-write.
+    resp_end_stream_queued: std.atomic.Value(bool) = .init(false),
     slot_counted: bool = false,
     global_counted: bool = false,
     slot_released: std.atomic.Value(bool) = .init(false),
@@ -391,7 +395,7 @@ const H2Stream = struct {
                 return error.StreamReset;
             }
             if (self.rx_buf.len > 0) {
-                const n = self.rx_buf.readWithShrink(buf, conn.gpa, proto2.rx_ring_retain_cap);
+                const n = self.rx_buf.readWithShrink(buf, conn.gpa, conn.rxRetainCap());
                 // Credit the stream flow-control window for consumed bytes.
                 const d = if (n > 0) self.creditStreamLocked(@intCast(n)) else 0;
                 self.rx_mu.unlock(conn.io);
@@ -847,7 +851,10 @@ const Connection = struct {
     streams_reset: u32 = 0,
     // One-shot fixed-size ring (256 slots, 2x the default max_concurrent_streams)
     // of stream IDs whose response completed cleanly (END_STREAM sent) while the
-    // client's send half was still open (!rx_eof). Guarded by streams_mu.
+    // client's send half was still open (!rx_eof). A single trailing RST_STREAM
+    // from the client closing that half-closed stream is normal HTTP/2 cleanup
+    // rather than a rapid-reset attack. Entries evicted past the 256-stream
+    // backlog fall back to normal reset counting. Guarded by streams_mu.
     early_closed: [256]u31 = @splat(0),
     early_closed_pos: usize = 0,
 
@@ -862,7 +869,9 @@ const Connection = struct {
     fallback_threads: std.ArrayList(*FallbackThread) = .empty,
     /// Count of workers currently blocked on peer frames (rx DATA or send WINDOW_UPDATE).
     peer_waiters: u32 = 0,
-    /// Monotonic timestamp (ns, `.awake`) when `peer_waiters` rose from 0 to >0.
+    /// Monotonic timestamp (ns, `.awake`) when `peer_waiters` rose from 0 to >0;
+    /// cleared when `peer_waiters` returns to 0 so streams making real progress
+    /// reset the window while housekeeping frames (PING, SETTINGS) do not.
     peer_wait_since_ns: ?i96 = null,
     /// Monotonic timestamp (ns, `.awake`) when graceful drain started (`enterDraining`).
     drain_started_ns: ?i96 = null,
@@ -949,6 +958,10 @@ const Connection = struct {
         return st;
     }
 
+    inline fn rxRetainCap(self: *const Connection) usize {
+        return @max(proto2.rx_ring_retain_cap, @as(usize, effectiveMaxFrameSize(self.srv.config)) * 2);
+    }
+
     fn recycleStream(self: *Connection, st: *H2Stream) void {
         self.releaseStreamSlot(st);
         st.slot_counted = false;
@@ -959,11 +972,13 @@ const Connection = struct {
         }
         st.rx_buf.head = 0;
         st.rx_buf.len = 0;
-        if (st.rx_buf.buf.len > proto2.rx_ring_retain_cap) {
+        if (st.rx_buf.buf.len > self.rxRetainCap()) {
             st.rx_buf.deinit(self.gpa);
         }
         if (!self.closing.load(.acquire)) {
-            _ = st.arena_state.reset(.{ .retain_with_limit = 8 * 1024 });
+            // Retain up to 32 KiB (> 16 KiB `response_cork_watermark` + headers)
+            // so corked responses reuse the warm arena block without gpa churn.
+            _ = st.arena_state.reset(.{ .retain_with_limit = 32 * 1024 });
             self.streams_mu.lockUncancelable(self.io);
             if (self.stream_pool_len < stream_pool_cap) {
                 self.stream_pool[self.stream_pool_len] = st;
@@ -1139,7 +1154,7 @@ const Connection = struct {
             return error.StreamReset;
         }
         if (end_stream) {
-            st.response_finished.store(true, .release);
+            st.resp_end_stream_queued.store(true, .release);
             if (st.rx_eof_atomic.load(.acquire)) self.releaseStreamSlot(st);
         }
         const err_opt: ?anyerror = if (runTimed(self.io, self.cw.write_timeout_ms, writeStreamDataVecBatchThunk, .{ &self.cw, st.id, slices, start_idx, start_off, byte_count, end_stream, max_frame })) |_|
@@ -1163,7 +1178,7 @@ const Connection = struct {
             return error.StreamReset;
         }
         if (flags & flag_end_stream != 0) {
-            st.response_finished.store(true, .release);
+            st.resp_end_stream_queued.store(true, .release);
             if (st.rx_eof_atomic.load(.acquire)) self.releaseStreamSlot(st);
         }
         const err_opt: ?anyerror = if (runTimed(self.io, self.cw.write_timeout_ms, ConnWriter.writeSingleFrameThunk, .{ &self.cw, ftype, flags, st.id, payload })) |_|
@@ -1276,7 +1291,7 @@ const Connection = struct {
             return self.cw.finishAndUnlock(err);
         };
         if (end_stream) {
-            st.response_finished.store(true, .release);
+            st.resp_end_stream_queued.store(true, .release);
             if (st.rx_eof_atomic.load(.acquire)) self.releaseStreamSlot(st);
         }
         const err_opt: ?anyerror = if (runTimed(self.io, self.cw.write_timeout_ms, writeHeadersAndDataThunk, .{ &self.cw, sid, max, self.cw.hpack_buf.items, data, end_stream })) |_|
@@ -1314,7 +1329,7 @@ const Connection = struct {
             }
             return self.cw.finishAndUnlock(err);
         };
-        st.response_finished.store(true, .release);
+        st.resp_end_stream_queued.store(true, .release);
         if (st.rx_eof_atomic.load(.acquire)) self.releaseStreamSlot(st);
         const err_opt: ?anyerror = if (runTimed(self.io, self.cw.write_timeout_ms, writeHeadersAndDataThunk, .{ &self.cw, sid, max, self.cw.hpack_buf.items, "", true })) |_|
             null
@@ -1454,6 +1469,15 @@ fn idleWaitThunk(conn: *Connection, idle_timeout_ms: u64) IdleWait {
             } else {
                 const probe_dl = @as(i96, conn.last_rx_ns.load(.acquire)) + kt;
                 if (now0 >= probe_dl) {
+                    // Check cancellation first so a `.wait` task racing `.work`
+                    // frame arrival exits without emitting a redundant `PING`.
+                    // Once inside `conn.cw.frame(...)`, `FrameWriter` blocks task
+                    // cancellation across `mu` so `sel.cancel()` can never abort
+                    // a `PING` mid-write or poison `FrameWriter.broken`.
+                    srv.io.checkCancel() catch {
+                        forwardStopLeaderIfVacant(srv);
+                        return .canceled;
+                    };
                     conn.ka_ping_sent_ns.store(clampAwakeNs64(now0), .release);
                     conn.ka_ping_outstanding.store(true, .release);
                     conn.cw.frame(.ping, 0, 0, &keepalive_ping_payload) catch {
@@ -2348,7 +2372,7 @@ fn handleData(conn: *Connection, fh: ParsedHeader, payload: []const u8) bool {
     if (end_stream) {
         s.rx_eof = true;
         s.rx_eof_atomic.store(true, .release);
-        if (s.response_finished.load(.acquire)) conn.releaseStreamSlot(s);
+        if (s.resp_end_stream_queued.load(.acquire)) conn.releaseStreamSlot(s);
     }
     // Padding/framing overhead is "consumed" on arrival: credit it immediately.
     const overhead: i64 = fc_len - @as(i64, @intCast(data.len));
@@ -2596,6 +2620,8 @@ fn handleHeaders(conn: *Connection, r: *Io.Reader, fh: ParsedHeader, first: []co
     conn.last_stream_id = fh.sid;
     st.req = buildRequestEx(arena, decoded, conn.srv.config.enable_connect_protocol) catch |err| {
         conn.recycleStream(st);
+        // Either way the stream gets a reset: without one the peer waits for a
+        // response that will never come.
         rstStreamCode(conn, fh.sid, if (err == error.BadRequest) .protocol_error else .internal_error);
         return;
     };
@@ -2750,7 +2776,7 @@ fn handleTrailingHeaders(conn: *Connection, fh: ParsedHeader, block: []const u8)
     saved_trailers = &.{};
     s.rx_eof = true;
     s.rx_eof_atomic.store(true, .release);
-    if (s.response_finished.load(.acquire)) conn.releaseStreamSlot(s);
+    if (s.resp_end_stream_queued.load(.acquire)) conn.releaseStreamSlot(s);
     s.rx_cond.broadcast(conn.io);
     s.rx_mu.unlock(conn.io);
     conn.streams_mu.unlock(conn.io);
@@ -8406,7 +8432,7 @@ test "server sliding-window reset & REFUSED_STREAM flood protection and configur
         var srv: Server = .{
             .io = testing.io,
             .gpa = testing.allocator,
-            .handler = h2TestHandler,
+            .handler = h2EchoHandler,
             .config = .{
                 .max_stream_resets_per_window = 5,
                 .stream_reset_window_ms = 10_000,
@@ -8838,7 +8864,7 @@ test "Phase 4 server: fallback thread join safety under 50-stream stress, stream
     {
         const FallbackHandler = struct {
             fn handle(ctx: *types.Context) anyerror!void {
-                ctx.setDeadlineIn(500);
+                ctx.setDeadlineIn(500 * std.time.ns_per_ms);
                 try ctx.res.setCork(true);
                 try ctx.res.header("x-scheme", ctx.req.scheme);
                 try ctx.res.header("x-auth", ctx.req.authority);
@@ -8890,6 +8916,10 @@ test "Phase 4 server: fallback thread join safety under 50-stream stress, stream
             try writeFrame(&writer.interface, .headers, flag_end_headers | flag_end_stream, sid, hbuf.items);
             while (true) {
                 var f = try readFrameAlloc(testing.allocator, &reader.interface);
+                if (f.header.ftype == .rst_stream or f.header.ftype == .goaway) {
+                    f.deinit(testing.allocator);
+                    return error.UnexpectedStreamReset;
+                }
                 const done = f.header.sid == sid and (f.header.flags & flag_end_stream != 0);
                 f.deinit(testing.allocator);
                 if (done) break;
@@ -9121,5 +9151,97 @@ test "Phase 4 server: max_global_streams cap across connections, max_decoder_tab
         th.join();
         const elapsed_ms = @divFloor(Io.Timestamp.now(testing.io, .awake).nanoseconds - t0, std.time.ns_per_ms);
         try testing.expect(elapsed_ms < 1_000);
+    }
+
+    // 3. [P1-1 regression] Aggressive `keepalive_time_ms = 1` (+ `write_timeout_ms = 500`)
+    //    raced against 1,500 rapid 1-byte DATA frames must NEVER poison `FrameWriter`
+    //    when `readIdleHeader` cancels `.wait` while a keepalive PING is in flight.
+    {
+        const FullDrain = struct {
+            fn handle(ctx: *types.Context) anyerror!void {
+                var buf: [256]u8 = undefined;
+                var total: usize = 0;
+                if (ctx.body_reader) |br| {
+                    while (true) {
+                        const n = try br.read(&buf);
+                        if (n == 0) break;
+                        total += n;
+                    }
+                }
+                var out: [32]u8 = undefined;
+                const msg = std.fmt.bufPrint(&out, "{d}", .{total}) catch unreachable;
+                try ctx.res.send(200, "text/plain", msg);
+            }
+        };
+        const fds = try newSocketPair();
+        errdefer _ = c.close(fds[1]);
+        var srv: Server = .{
+            .io = testing.io,
+            .gpa = testing.allocator,
+            .handler = FullDrain.handle,
+            .config = .{
+                .idle_timeout_ms = 0,
+                .keepalive_time_ms = 1,
+                .keepalive_timeout_ms = 500,
+                .write_timeout_ms = 500,
+            },
+        };
+        const th = try std.Thread.spawn(.{}, serveRawH2OnFd, .{ &srv, fds[0] });
+        var closed_peer = false;
+        defer {
+            if (!closed_peer) _ = c.close(fds[1]);
+            th.join();
+        }
+
+        var rbuf: [8192]u8 = undefined;
+        var wbuf: [4096]u8 = undefined;
+        var reader = peerStream(fds[1]).reader(testing.io, &rbuf);
+        var writer = peerStream(fds[1]).writer(testing.io, &wbuf);
+        try rawHandshake(&reader.interface, &writer.interface);
+
+        const post_block = [_]u8{ 0x83, 0x87, 0x84 };
+        try writeFrame(&writer.interface, .headers, flag_end_headers, 1, &post_block);
+
+        // Drain server PINGs / WINDOW_UPDATEs concurrently while sending 1,500 1-byte DATA frames.
+        const ReaderDrainer = struct {
+            r: *Io.Reader,
+            body_buf: [32]u8 = undefined,
+            body_len: usize = 0,
+            err: ?anyerror = null,
+            fn run(self: *@This()) void {
+                while (true) {
+                    var f = readFrameAlloc(testing.allocator, self.r) catch |e| {
+                        self.err = e;
+                        return;
+                    };
+                    defer f.deinit(testing.allocator);
+                    if (f.header.ftype == .goaway or f.header.ftype == .rst_stream) {
+                        self.err = error.UnexpectedAbort;
+                        return;
+                    }
+                    if (f.header.ftype == .data and f.header.sid == 1) {
+                        const copy_n = @min(f.payload.len, self.body_buf.len - self.body_len);
+                        @memcpy(self.body_buf[self.body_len .. self.body_len + copy_n], f.payload[0..copy_n]);
+                        self.body_len += copy_n;
+                        if (f.header.flags & flag_end_stream != 0) return;
+                    }
+                }
+            }
+        };
+        var drainer: ReaderDrainer = .{ .r = &reader.interface };
+        const drainer_th = try std.Thread.spawn(.{}, ReaderDrainer.run, .{&drainer});
+
+        for (0..1500) |i| {
+            const b = [1]u8{@truncate(i)};
+            try writeFrame(&writer.interface, .data, if (i == 1499) flag_end_stream else 0, 1, &b);
+            if (i % 5 == 0) {
+                Io.sleep(testing.io, .{ .nanoseconds = 700 * std.time.ns_per_us }, .awake) catch {};
+            }
+        }
+        drainer_th.join();
+        try testing.expectEqual(@as(?anyerror, null), drainer.err);
+        try testing.expectEqualStrings("1500", drainer.body_buf[0..drainer.body_len]);
+        _ = c.close(fds[1]);
+        closed_peer = true;
     }
 }

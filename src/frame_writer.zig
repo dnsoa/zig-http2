@@ -26,6 +26,11 @@ pub const FrameWriter = struct {
     on_broken_fn: ?*const fn (ctx: *anyopaque) void = null,
 
     mu: Io.Mutex = .init,
+    /// Caller's `Io.CancelProtection` saved while `mu` is held so external task
+    /// cancellation (`Io.Select.cancel` / `Io.Group.cancel`) never aborts an
+    /// in-flight frame write or poisons `broken = true` on a shared connection.
+    /// Actual socket stalls remain bounded by `write_timeout_ms` (`runTimed`).
+    saved_cancel_prot: Io.CancelProtection = .unblocked,
     /// Poisoned on any write/flush failure or timeout so concurrent writers
     /// never emit misaligned frames after a partial frame landed on the wire.
     broken: bool = false,
@@ -59,10 +64,20 @@ pub const FrameWriter = struct {
 
     pub fn lock(self: *FrameWriter) void {
         self.mu.lockUncancelable(self.io);
+        self.saved_cancel_prot = self.io.swapCancelProtection(.blocked);
+    }
+
+    fn tryLock(self: *FrameWriter) bool {
+        if (!self.mu.tryLock()) return false;
+        self.saved_cancel_prot = self.io.swapCancelProtection(.blocked);
+        return true;
     }
 
     pub fn unlock(self: *FrameWriter) void {
+        const prev_prot = self.saved_cancel_prot;
+        self.saved_cancel_prot = .unblocked;
         self.mu.unlock(self.io);
+        _ = self.io.swapCancelProtection(prev_prot);
     }
 
     inline fn notifyBroken(self: *FrameWriter, fire_callback: bool) void {
@@ -92,7 +107,7 @@ pub const FrameWriter = struct {
         self.ctrl_hts_last = null;
         self.ctrl_mu.unlock(self.io);
         self.notifyBroken(fire_callback);
-        if (self.mu.tryLock()) {
+        if (self.tryLock()) {
             self.broken = true;
             self.unlock();
         }
@@ -353,7 +368,7 @@ pub const FrameWriter = struct {
         hts_update: ?HtsUpdate,
         fire_callback: bool,
     ) !void {
-        if (self.mu.tryLock()) {
+        if (self.tryLock()) {
             if (self.broken) {
                 self.unlock();
                 return error.WriteFailed;
@@ -387,7 +402,7 @@ pub const FrameWriter = struct {
             }
             self.ctrl_mu.unlock(self.io);
 
-            if (self.mu.tryLock()) {
+            if (self.tryLock()) {
                 if (self.broken) {
                     self.unlock();
                     return error.WriteFailed;
@@ -452,7 +467,7 @@ pub const FrameWriter = struct {
         fire_callback: bool,
     ) void {
         if (first_incr == 0 and second_incr == 0) return;
-        if (self.mu.tryLock()) {
+        if (self.tryLock()) {
             if (self.broken) {
                 self.unlock();
                 return;
@@ -492,7 +507,7 @@ pub const FrameWriter = struct {
                 self.ctrl_buf.appendSliceAssumeCapacity(&wu);
             }
             self.ctrl_mu.unlock(self.io);
-            if (self.mu.tryLock()) {
+            if (self.tryLock()) {
                 if (self.broken) {
                     self.unlock();
                     return;
@@ -588,4 +603,73 @@ test "FrameWriter.writeDataVecLocked packs irregular scatter-gather slices into 
     try testing.expectEqual(@as(usize, 3), fidx);
     try testing.expectEqual([3]u32{ 8, 8, 5 }, frame_lengths);
     try testing.expectEqualStrings("abc0123456789ABCDEFxy", assembled.items);
+}
+
+test "FrameWriter defers external task cancellation across mu so in-flight writes never poison broken" {
+    const testing = std.testing;
+    const SlowCancelSink = struct {
+        io: Io,
+        entered: Io.Event = .unset,
+        bytes: std.ArrayList(u8) = .empty,
+        writer: Io.Writer,
+
+        fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
+            const self: *@This() = @fieldParentPtr("writer", w);
+            self.entered.set(self.io);
+            // cancellable sleep inside drain: would return `error.Canceled` if
+            // `FrameWriter` did not guard `mu` with `CancelProtection.blocked`!
+            Io.sleep(self.io, .{ .nanoseconds = 15 * std.time.ns_per_ms }, .awake) catch return error.WriteFailed;
+            if (w.end > 0) {
+                self.bytes.appendSlice(testing.allocator, w.buffer[0..w.end]) catch return error.WriteFailed;
+                w.end = 0;
+            }
+            var total: usize = 0;
+            if (data.len > 0) {
+                for (data[0 .. data.len - 1]) |s| {
+                    self.bytes.appendSlice(testing.allocator, s) catch return error.WriteFailed;
+                    total += s.len;
+                }
+                const last = data[data.len - 1];
+                for (0..splat) |_| {
+                    self.bytes.appendSlice(testing.allocator, last) catch return error.WriteFailed;
+                    total += last.len;
+                }
+            }
+            return total;
+        }
+    };
+
+    for ([_]u64{ 0, 500 }) |wto_ms| {
+        var sink_buf: [128]u8 = undefined;
+        var sink: SlowCancelSink = .{
+            .io = testing.io,
+            .writer = .{ .buffer = &sink_buf, .vtable = &.{ .drain = SlowCancelSink.drain } },
+        };
+        defer sink.bytes.deinit(testing.allocator);
+
+        var fw: FrameWriter = .{
+            .io = testing.io,
+            .w = &sink.writer,
+            .gpa = testing.allocator,
+            .write_timeout_ms = wto_ms,
+        };
+        defer fw.deinitWithAllocator(testing.allocator);
+
+        const Runner = struct {
+            fn run(io: Io, writer: *FrameWriter) struct { write_ok: bool, saw_cancel_after: bool } {
+                const payload = [8]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+                const write_ok = if (writer.frame(.ping, 0, 0, &payload)) |_| true else |_| false;
+                const saw_cancel_after = if (io.checkCancel()) |_| false else |_| true;
+                return .{ .write_ok = write_ok, .saw_cancel_after = saw_cancel_after };
+            }
+        };
+
+        var fut = try testing.io.concurrent(Runner.run, .{ testing.io, &fw });
+        try sink.entered.wait(testing.io);
+        const res = fut.cancel(testing.io);
+        try testing.expect(res.write_ok);
+        try testing.expect(res.saw_cancel_after);
+        try testing.expect(!fw.broken);
+        try testing.expectEqual(@as(usize, 17), sink.bytes.items.len);
+    }
 }
