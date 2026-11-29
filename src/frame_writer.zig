@@ -15,6 +15,10 @@ const hpack = @import("hpack.zig");
 pub const HtsUpdate = struct {
     min: u32,
     last: u32,
+    /// True when an intermediate reduction occurred (e.g. peer raised then lowered
+    /// `SETTINGS_HEADER_TABLE_SIZE` within one SETTINGS frame) so RFC 7541 §4.2
+    /// emits a Dynamic Table Size Update even if `min == prev_peer`.
+    reduced: bool = false,
 };
 
 pub const FrameWriter = struct {
@@ -53,7 +57,11 @@ pub const FrameWriter = struct {
     ctrl_drain: std.ArrayList(u8) = .empty,
     ctrl_hts_min: ?u32 = null,
     ctrl_hts_last: ?u32 = null,
+    ctrl_hts_reduced: bool = false,
     ctrl_broken: bool = false,
+    /// Guarantees `on_broken_fn` fires at most once across `markBrokenAndUnlock`
+    /// and `failCtrlAllocAndUnlock`.
+    broken_notified: std.atomic.Value(bool) = .init(false),
 
     const ctrl_drain_retain_cap: usize = 16 * 1024;
 
@@ -90,7 +98,7 @@ pub const FrameWriter = struct {
     }
 
     inline fn notifyBroken(self: *FrameWriter, fire_callback: bool) void {
-        if (fire_callback) {
+        if (fire_callback and !self.broken_notified.swap(true, .acq_rel)) {
             if (self.on_broken_fn) |cb| cb(self.on_broken_ctx.?);
         }
     }
@@ -103,6 +111,7 @@ pub const FrameWriter = struct {
         self.ctrl_buf.clearRetainingCapacity();
         self.ctrl_hts_min = null;
         self.ctrl_hts_last = null;
+        self.ctrl_hts_reduced = false;
         self.ctrl_mu.unlock(self.io);
     }
 
@@ -131,20 +140,22 @@ pub const FrameWriter = struct {
         self.ctrl_unflushed = false;
     }
 
-    /// Marks the control queue broken on an OOM while `ctrl_mu` is held
-    /// (without `mu`), invokes `on_broken_fn` if `fire_callback`, and syncs
-    /// `self.broken = true` if `mu` is already free.
+    /// Marks the control queue broken on an OOM/cap overflow while `ctrl_mu` is
+    /// held (without `mu`), syncs `self.broken = true` if `mu` is already free,
+    /// and ONLY THEN invokes `on_broken_fn` (at most once) so `self` is never
+    /// touched after the callback fires.
     pub fn failCtrlAllocAndUnlock(self: *FrameWriter, fire_callback: bool) void {
         self.ctrl_broken = true;
         self.ctrl_buf.clearRetainingCapacity();
         self.ctrl_hts_min = null;
         self.ctrl_hts_last = null;
+        self.ctrl_hts_reduced = false;
         self.ctrl_mu.unlock(self.io);
-        self.notifyBroken(fire_callback);
         if (self.tryLock()) {
             self.broken = true;
             self.unlock();
         }
+        self.notifyBroken(fire_callback);
     }
 
     /// Writes one frame; assumes `mu` is held. Uses `writeVecAll` to submit the
@@ -304,9 +315,10 @@ pub const FrameWriter = struct {
             }
             std.mem.swap(std.ArrayList(u8), &self.ctrl_buf, &self.ctrl_drain);
             if (self.ctrl_hts_last) |last_hts| {
-                self.enc.notePeerHeaderTableSize(self.ctrl_hts_min orelse last_hts, last_hts);
+                self.enc.notePeerHeaderTableSizeEx(self.ctrl_hts_min orelse last_hts, last_hts, self.ctrl_hts_reduced);
                 self.ctrl_hts_min = null;
                 self.ctrl_hts_last = null;
+                self.ctrl_hts_reduced = false;
             }
             self.ctrl_mu.unlock(self.io);
             defer self.resetCtrlDrain();
@@ -362,9 +374,10 @@ pub const FrameWriter = struct {
             }
             std.mem.swap(std.ArrayList(u8), &self.ctrl_buf, &self.ctrl_drain);
             if (self.ctrl_hts_last) |last_hts| {
-                self.enc.notePeerHeaderTableSize(self.ctrl_hts_min orelse last_hts, last_hts);
+                self.enc.notePeerHeaderTableSizeEx(self.ctrl_hts_min orelse last_hts, last_hts, self.ctrl_hts_reduced);
                 self.ctrl_hts_min = null;
                 self.ctrl_hts_last = null;
+                self.ctrl_hts_reduced = false;
             }
             self.ctrl_mu.unlock(self.io);
             const err_opt: ?anyerror = if (proto.runTimed(self.io, self.write_timeout_ms, writeAndFlushCtrlSliceThunk, .{ self, self.ctrl_drain.items })) |_|
@@ -427,7 +440,7 @@ pub const FrameWriter = struct {
         // Apply `hts_update` immediately after `frameLocked` and BEFORE the
         // second `drainCtrlToBufferLocked()` so concurrent `SETTINGS(ACK)` frames
         // update `self.enc` in exact on-wire order (RFC 7541 §4.2).
-        if (hts_update) |u| self.enc.notePeerHeaderTableSize(u.min, u.last);
+        if (hts_update) |u| self.enc.notePeerHeaderTableSizeEx(u.min, u.last, u.reduced);
         try self.drainCtrlToBufferLocked();
         try self.flushLocked();
     }
@@ -475,6 +488,9 @@ pub const FrameWriter = struct {
             self.ctrl_buf.appendSliceAssumeCapacity(&hdr);
             if (payload.len > 0) self.ctrl_buf.appendSliceAssumeCapacity(payload);
             if (hts_update) |u| {
+                if (u.reduced or (self.ctrl_hts_last != null and u.min < self.ctrl_hts_last.?)) {
+                    self.ctrl_hts_reduced = true;
+                }
                 self.ctrl_hts_min = if (self.ctrl_hts_min) |prev| @min(prev, u.min) else u.min;
                 self.ctrl_hts_last = u.last;
             }
@@ -952,5 +968,105 @@ test "R2 Batch 2: FrameWriter oversized control payload rejection and hts_update
         try testing.expectEqual(proto.FrameType.ping, f1.ftype);
         try testing.expectEqual(proto.FrameType.settings, f2.ftype);
         try testing.expectEqual(proto.flag_ack, f2.flags);
+    }
+}
+
+test "R3 Batch 2: failCtrlAllocAndUnlock single callback after broken sync, and contended hts raise-then-lower TSU" {
+    const testing = std.testing;
+
+    // 1. `failCtrlAllocAndUnlock` fires `on_broken_fn` strictly once (even when `finishAndUnlockEx`
+    //    later sees `ctrl_broken`), and sets `fw.broken = true` BEFORE firing when `mu` is free.
+    {
+        const CounterHook = struct {
+            fw: *FrameWriter,
+            calls: std.atomic.Value(usize) = .init(0),
+            saw_broken: std.atomic.Value(bool) = .init(false),
+            fn onBroken(ctx: *anyopaque) void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                _ = self.calls.fetchAdd(1, .acq_rel);
+                if (self.fw.mu.tryLock()) {
+                    self.saw_broken.store(self.fw.broken, .release);
+                    self.fw.mu.unlock(self.fw.io);
+                }
+            }
+        };
+
+        // 1a. Under contention: `failCtrlAllocAndUnlock` + `finishAndUnlockEx` must fire callback only once.
+        {
+            var fixed_buf: [64]u8 = undefined;
+            var fixed_w = Io.Writer.fixed(&fixed_buf);
+            var fw: FrameWriter = .{
+                .io = testing.io,
+                .w = &fixed_w,
+                .gpa = testing.allocator,
+                .max_ctrl_buf_bytes = 8,
+            };
+            defer fw.deinitWithAllocator(testing.allocator);
+            var hook: CounterHook = .{ .fw = &fw };
+            fw.on_broken_ctx = &hook;
+            fw.on_broken_fn = CounterHook.onBroken;
+
+            fw.lock();
+            const Pusher = struct {
+                fn run(writer: *FrameWriter) bool {
+                    const p = [8]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+                    return if (writer.frame(.ping, 0, 0, &p)) |_| false else |_| true;
+                }
+            };
+            var fut = try testing.io.concurrent(Pusher.run, .{&fw});
+            try testing.expect(fut.await(testing.io));
+            try testing.expectError(error.WriteFailed, fw.finishAndUnlock(null));
+            try testing.expectEqual(@as(usize, 1), hook.calls.load(.acquire));
+        }
+
+        // 1b. When `mu` is free during `failCtrlAllocAndUnlock`, `fw.broken` is already true inside callback.
+        {
+            var fixed_buf: [64]u8 = undefined;
+            var fixed_w = Io.Writer.fixed(&fixed_buf);
+            var fw: FrameWriter = .{
+                .io = testing.io,
+                .w = &fixed_w,
+                .gpa = testing.allocator,
+            };
+            defer fw.deinitWithAllocator(testing.allocator);
+            var hook: CounterHook = .{ .fw = &fw };
+            fw.on_broken_ctx = &hook;
+            fw.on_broken_fn = CounterHook.onBroken;
+
+            fw.ctrl_mu.lockUncancelable(testing.io);
+            fw.failCtrlAllocAndUnlock(true);
+            try testing.expectEqual(@as(usize, 1), hook.calls.load(.acquire));
+            try testing.expect(hook.saw_broken.load(.acquire));
+        }
+    }
+
+    // 2. Contended `ctrl_buf` coalescing of SETTINGS_HEADER_TABLE_SIZE raise (8192) then lower (4096)
+    //    preserves `ctrl_hts_reduced` and triggers RFC 7541 §4.2 Dynamic Table Size Update.
+    {
+        var fixed_buf: [128]u8 = undefined;
+        var fixed_w = Io.Writer.fixed(&fixed_buf);
+        var fw: FrameWriter = .{
+            .io = testing.io,
+            .w = &fixed_w,
+            .gpa = testing.allocator,
+        };
+        defer fw.deinitWithAllocator(testing.allocator);
+
+        fw.lock();
+        const Queuer = struct {
+            fn run(writer: *FrameWriter) anyerror!void {
+                try writer.ackSettings(.{ .min = 8192, .last = 8192 });
+                try writer.ackSettings(.{ .min = 4096, .last = 4096 });
+            }
+        };
+        var fut = try testing.io.concurrent(Queuer.run, .{&fw});
+        try fut.await(testing.io);
+        try fw.finishAndUnlock(null);
+
+        try testing.expectEqual(@as(?usize, 4096), fw.enc.pending_target_size);
+        var hbuf: std.ArrayList(u8) = .empty;
+        defer hbuf.deinit(testing.allocator);
+        try fw.enc.encodeResponse(testing.allocator, &hbuf, 200, &.{}, null);
+        try testing.expect((hbuf.items[0] & 0xe0) == 0x20); // TSU emitted
     }
 }

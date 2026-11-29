@@ -558,8 +558,8 @@ pub const Stream = struct {
                 }
                 return error.EndOfStream;
             }
-            if (c.dead.load(.acquire)) return error.ConnectionClosed;
             if (self.remote_closed) return error.EndOfStream;
+            if (c.dead.load(.acquire)) return error.ConnectionClosed;
             self.recv_cond.waitUncancelable(c.io, &self.recv_mu);
         }
     }
@@ -658,7 +658,6 @@ pub const Stream = struct {
             }
             if (self.reset != null) return error.StreamReset;
             if (self.goaway_refused) return error.GoingAway;
-            if (c.dead.load(.acquire)) return error.ConnectionClosed;
             if (self.remote_closed) {
                 if (credit > 0) {
                     const sw = self.consumeStreamWindowLocked(credit);
@@ -667,6 +666,7 @@ pub const Stream = struct {
                 }
                 return 0;
             }
+            if (c.dead.load(.acquire)) return error.ConnectionClosed;
             // Flush accumulated credit from padded empty DATA frames before sleeping
             // so a peer that exhausted our receive window with padding never deadlocks.
             if (credit > 0) {
@@ -921,6 +921,10 @@ pub const Client = struct {
     /// frames (`PRIORITY`, unknown, unsolicited ACKs) cannot reset keepalive timers.
     last_rx_ns: std.atomic.Value(i64) = .init(0),
     ping_sent_ns: std.atomic.Value(i64) = .init(0),
+    /// Timestamp (ns clamped to `i64`) when keepalive last transitioned `0 -> >0`,
+    /// clamped into mid-frame stall anchors so enabling keepalive mid-header/block
+    /// does not immediately kill the connection on a stale pre-enable timestamp.
+    ka_enabled_ns: std.atomic.Value(i64) = .init(0),
     /// Count of client-initiated keepalive PINGs awaiting matching `PING(ACK)`.
     unacked_ka_pings: std.atomic.Value(u32) = .init(0),
     /// Unacknowledged client `SETTINGS` frames sent (initialized to 1 for initial
@@ -1082,15 +1086,25 @@ pub const Client = struct {
     /// threads (the reader thread may already be running). `time_ms == 0`
     /// disables keepalive; `timeout_ms == 0` falls back to `time_ms`.
     pub fn setKeepalive(self: *Client, time_ms: u64, timeout_ms: u64) void {
+        self.wake_mu.lockUncancelable(self.io);
+        const prev_time = self.keepalive_time_ms.load(.acquire);
         self.keepalive_timeout_ms.store(timeout_ms, .release);
         if (time_ms == 0) {
             self.ping_outstanding.store(false, .release);
             self.unacked_ka_pings.store(0, .release);
-        } else if (!self.ping_outstanding.load(.acquire)) {
-            self.last_rx_ns.store(clampAwakeNs64(Io.Timestamp.now(self.io, .awake).nanoseconds), .release);
+        } else {
+            const now64 = clampAwakeNs64(Io.Timestamp.now(self.io, .awake).nanoseconds);
+            if (prev_time == 0) {
+                self.ka_enabled_ns.store(now64, .release);
+            }
+            if (!self.ping_outstanding.load(.acquire)) {
+                self.last_rx_ns.store(now64, .release);
+            }
         }
         self.keepalive_time_ms.store(time_ms, .release);
-        self.wakeReader(true);
+        self.ka_gen +%= 1;
+        self.wake_cond.broadcast(self.io);
+        self.wake_mu.unlock(self.io);
     }
 
     fn noteSubstantiveRx(self: *Client) void {
@@ -1619,13 +1633,33 @@ pub const Client = struct {
             for (head.path) |ch| {
                 if (ch <= 0x20 or ch >= 0x7f) return error.InvalidHeader;
             }
+            const is_http_like = std.ascii.eqlIgnoreCase(head.scheme, "http") or
+                std.ascii.eqlIgnoreCase(head.scheme, "https") or
+                std.ascii.eqlIgnoreCase(head.scheme, "ws") or
+                std.ascii.eqlIgnoreCase(head.scheme, "wss");
+            if (is_http_like and head.path[0] != '/' and !(std.mem.eql(u8, head.method, "OPTIONS") and std.mem.eql(u8, head.path, "*"))) {
+                return error.InvalidHeader;
+            }
             if (head.authority.len > 0 and !p2.isValidAuthority(head.authority)) {
                 return error.InvalidHeader;
             }
         }
+        var saw_host = false;
         for (head.headers) |h| {
             if (!p2.isValidOutboundHeaderName(h.name) or !p2.isValidFieldValue(h.value)) {
                 return error.InvalidHeader;
+            }
+            if (std.ascii.eqlIgnoreCase(h.name, "host")) {
+                if (saw_host) return error.InvalidHeader;
+                saw_host = true;
+                const valid_host = if (is_plain_connect)
+                    p2.isValidConnectAuthority(h.value)
+                else
+                    p2.isValidAuthority(h.value);
+                if (!valid_host) return error.InvalidHeader;
+                if (head.authority.len > 0 and !std.ascii.eqlIgnoreCase(h.value, head.authority)) {
+                    return error.InvalidHeader;
+                }
             }
         }
 
@@ -2728,24 +2762,28 @@ pub const Client = struct {
         var i: usize = 0;
         var min_hts: ?u32 = null;
         var last_hts: ?u32 = null;
+        var hts_reduced = false;
+        var last_mfs: ?u32 = null;
         while (i + 6 <= payload.len) : (i += 6) {
             const id = std.mem.readInt(u16, payload[i..][0..2], .big);
             const val = std.mem.readInt(u32, payload[i + 2 ..][0..4], .big);
             switch (id) {
                 p2.set_header_table_size => {
+                    if (last_hts) |prev| {
+                        if (val < prev) hts_reduced = true;
+                    }
                     min_hts = if (min_hts) |m| @min(m, val) else val;
                     last_hts = val;
                 },
                 p2.set_max_frame_size => {
                     // Outside [2^14, 2^24-1] is a connection PROTOCOL_ERROR
-                    // (RFC 7540 §6.5.2); ignoring the value would keep the
-                    // connection alive against an oversized frame we may then
-                    // read (or a tiny frame size wedging our sender).
+                    // (RFC 7540 §6.5.2). Buffer `last_mfs` until the full SETTINGS
+                    // frame validates so concurrent senders never see intermediate values.
                     if (val < 16384 or val > 16777215) {
                         self.sendGoaway(.protocol_error);
                         return error.ProtocolError;
                     }
-                    self.peer_max_frame.store(val, .release);
+                    last_mfs = val;
                 },
                 p2.set_initial_window_size => {
                     // Apply immediately in wire order (RFC 9113 §6.5) so an
@@ -2790,9 +2828,12 @@ pub const Client = struct {
                 else => {},
             }
         }
+        if (last_mfs) |mfs| {
+            self.peer_max_frame.store(mfs, .release);
+        }
         if (min_hts) |m| {
             self.peer_header_table_size = last_hts.?;
-            return .{ .min = m, .last = last_hts.? };
+            return .{ .min = m, .last = last_hts.?, .reduced = hts_reduced };
         }
         return null;
     }
@@ -2891,6 +2932,7 @@ pub const Client = struct {
         var mid_start_ns = initial_start_ns;
         var prev_ka_time: u64 = self.keepalive_time_ms.load(.acquire);
         while (true) {
+            self.io.checkCancel() catch return .canceled;
             var should_send_ping = false;
             var should_kill = false;
             {
@@ -2928,9 +2970,13 @@ pub const Client = struct {
                 const waiting_reply = mid_frame or ping_out;
                 const target_ms: u64 = if (waiting_reply) stall_ms else ka_time;
                 const limit_ns: i96 = @as(i96, target_ms) * std.time.ns_per_ms;
-                const anchor_ns: i96 = if (mid_frame)
-                    mid_start_ns
-                else if (ping_out) blk: {
+                const anchor_ns: i96 = if (mid_frame) blk: {
+                    // Clamp to `ka_enabled_ns` so enabling keepalive (`0 -> >0`)
+                    // mid-header/block does not falsely kill on a stale local
+                    // `mid_start_ns` after the next partial chunk arrives.
+                    const en = self.ka_enabled_ns.load(.acquire);
+                    break :blk if (en > 0) @max(mid_start_ns, @as(i96, en)) else mid_start_ns;
+                } else if (ping_out) blk: {
                     const ps = self.ping_sent_ns.load(.acquire);
                     break :blk if (ps > 0) @as(i96, ps) else mid_start_ns;
                 } else blk: {
@@ -2955,6 +3001,10 @@ pub const Client = struct {
                     continue;
                 }
 
+                // Re-check pending `Io.Select` cancellation right before committing
+                // a keepalive kill or PING so `.work` winning `sel.await()` cannot
+                // be followed by a stale kill/PING from a cancelled watcher.
+                self.io.checkCancel() catch return .canceled;
                 if (waiting_reply) {
                     should_kill = true;
                 } else {
@@ -2970,11 +3020,24 @@ pub const Client = struct {
             }
 
             if (should_kill) {
+                self.io.checkCancel() catch return .canceled;
                 self.kill();
                 return .dead;
             }
             if (should_send_ping) {
                 if (self.dead.load(.acquire)) return .dead;
+                self.io.checkCancel() catch {
+                    self.ping_outstanding.store(false, .release);
+                    var cur = self.unacked_ka_pings.load(.acquire);
+                    while (cur > 0) {
+                        if (self.unacked_ka_pings.cmpxchgWeak(cur, cur - 1, .acq_rel, .acquire)) |actual| {
+                            cur = actual;
+                            continue;
+                        }
+                        break;
+                    }
+                    return .canceled;
+                };
                 self.writeFrame(.ping, 0, 0, &keepalive_ping_payload) catch {
                     self.kill();
                     return .dead;
@@ -9537,5 +9600,179 @@ test "R3 Batch 1 client regressions (part 2): receive-window deadlock, SETTINGS 
                 saw_calm = true;
             }
         }
+    }
+}
+
+test "R3 Batch 2 client regressions: remote_closed EOF after peer close, host/:path checks, SETTINGS deferral, and mid-header keepalive enable" {
+    const io = testing.io;
+
+    // 1. P2-4: Completed response (END_STREAM) followed immediately by peer TCP close must yield
+    //    clean `0` in `readBody` and `error.EndOfStream` in `readEvent` (not `error.ConnectionClosed`).
+    {
+        const addr = try net.IpAddress.parse("127.0.0.1", 0);
+        var srv = try addr.listen(io, .{ .mode = .stream, .reuse_address = true });
+        defer srv.deinit(io);
+        const port = srv.socket.address.ip4.port;
+        const caddr = try net.IpAddress.parse("127.0.0.1", port);
+        const cstream = try caddr.connect(io, .{ .mode = .stream });
+        defer cstream.close(io);
+        var accepted = try srv.accept(io);
+        var accepted_closed = false;
+        defer if (!accepted_closed) accepted.close(io);
+
+        var crbuf: [8192]u8 = undefined;
+        var cwbuf: [8192]u8 = undefined;
+        var csr = cstream.reader(io, &crbuf);
+        var csw = cstream.writer(io, &cwbuf);
+        var client: Client = undefined;
+        try client.init(io, testing.allocator, &csr.interface, &csw.interface);
+        defer client.deinit();
+
+        var arbuf: [8192]u8 = undefined;
+        var awbuf: [4096]u8 = undefined;
+        var asr = accepted.reader(io, &arbuf);
+        var asw = accepted.writer(io, &awbuf);
+        try ctHandshake(&asr.interface, &asw.interface);
+
+        // P2-9 outbound host/:path validation on Client.openStream.
+        try testing.expectError(error.InvalidHeader, client.openStream(.{
+            .method = "GET",
+            .path = "*",
+            .authority = "example.com",
+        }, true));
+        try testing.expectError(error.InvalidHeader, client.openStream(.{
+            .method = "GET",
+            .path = "/",
+            .authority = "good.example",
+            .headers = &.{.{ .name = "Host", .value = "evil.example" }},
+        }, true));
+
+        const s1 = try client.openStream(.{ .method = "OPTIONS", .path = "*", .authority = "example.com" }, true);
+        defer s1.close();
+        const s2 = try client.openStream(.{ .path = "/body-eof" }, true);
+        defer s2.close();
+
+        // Drain the 2 client request HEADERS so `accepted.close()` sends a clean TCP FIN (not RST).
+        var req_seen: usize = 0;
+        while (req_seen < 2) {
+            var rf = try ctRead(testing.allocator, &asr.interface);
+            if (rf.hdr.ftype == .headers) req_seen += 1;
+            rf.deinit(testing.allocator);
+        }
+
+        const h200 = [_]u8{0x88};
+        try ctWrite(&asw.interface, .headers, p2.flag_end_headers | p2.flag_end_stream, 1, &h200);
+        try ctWrite(&asw.interface, .headers, p2.flag_end_headers, 3, &h200);
+        try ctWrite(&asw.interface, .data, p2.flag_end_stream, 3, "hello");
+        // Immediately close TCP so client reader hits EOF and sets `client.dead = true`.
+        accepted.close(io);
+        accepted_closed = true;
+        try waitDead(io, &client, 1_500);
+
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const ev1 = try s1.readEvent(arena.allocator());
+        try testing.expect(ev1 == .headers);
+        try testing.expectError(error.EndOfStream, s1.readEvent(arena.allocator()));
+
+        const ev2 = try s2.readEvent(arena.allocator());
+        try testing.expect(ev2 == .headers);
+        var buf: [32]u8 = undefined;
+        const n1 = try s2.readBody(&buf);
+        try testing.expectEqualStrings("hello", buf[0..n1]);
+        try testing.expectEqual(@as(usize, 0), try s2.readBody(&buf));
+    }
+
+    // 2. P3-2: Enabling keepalive (`0 -> >0`) mid-header after a pre-enable stall must NOT
+    //    falsely kill the connection across subsequent partial header chunks.
+    {
+        const addr = try net.IpAddress.parse("127.0.0.1", 0);
+        var srv = try addr.listen(io, .{ .mode = .stream, .reuse_address = true });
+        defer srv.deinit(io);
+        const port = srv.socket.address.ip4.port;
+        const caddr = try net.IpAddress.parse("127.0.0.1", port);
+        const cstream = try caddr.connect(io, .{ .mode = .stream });
+        defer cstream.close(io);
+        var accepted = try srv.accept(io);
+        defer accepted.close(io);
+
+        var crbuf: [8192]u8 = undefined;
+        var cwbuf: [8192]u8 = undefined;
+        var csr = cstream.reader(io, &crbuf);
+        var csw = cstream.writer(io, &cwbuf);
+        var client: Client = undefined;
+        try client.init(io, testing.allocator, &csr.interface, &csw.interface); // keepalive initially disabled (0)
+        defer client.deinit();
+
+        var arbuf: [8192]u8 = undefined;
+        var awbuf: [4096]u8 = undefined;
+        var asr = accepted.reader(io, &arbuf);
+        var asw = accepted.writer(io, &awbuf);
+        try ctHandshake(&asr.interface, &asw.interface);
+
+        const s1 = try client.openStream(.{ .path = "/ka-enable" }, true);
+        defer s1.close();
+
+        const h200 = [_]u8{0x88};
+        var frame: [10]u8 = undefined;
+        p2.putHeader(frame[0..9], 1, .headers, p2.flag_end_headers | p2.flag_end_stream, 1);
+        frame[9] = h200[0];
+
+        // Send first 4 header bytes with keepalive disabled, wait 180ms (> upcoming 120ms timeout).
+        try asw.interface.writeAll(frame[0..4]);
+        try asw.interface.flush();
+        Io.sleep(io, .{ .nanoseconds = 180 * std.time.ns_per_ms }, .awake) catch {};
+
+        // Enable keepalive mid-header, then send 2 more bytes + final 4 bytes within 120ms.
+        client.setKeepalive(100, 120);
+        Io.sleep(io, .{ .nanoseconds = 20 * std.time.ns_per_ms }, .awake) catch {};
+        try asw.interface.writeAll(frame[4..6]);
+        try asw.interface.flush();
+        Io.sleep(io, .{ .nanoseconds = 20 * std.time.ns_per_ms }, .awake) catch {};
+        try asw.interface.writeAll(frame[6..10]);
+        try asw.interface.flush();
+
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const ev = try s1.readEvent(arena.allocator());
+        try testing.expect(ev == .headers);
+        try testing.expect(ev.headers.end_stream);
+        try testing.expect(!client.dead.load(.acquire));
+    }
+
+    // 3. P2-7 / P3-1: `applyPeerSettings` preserves `reduced` on raise-then-lower HTS and
+    //    defers `peer_max_frame` until the entire SETTINGS frame validates.
+    {
+        var wire_buf: [256]u8 = undefined;
+        var fixed_w = Io.Writer.fixed(&wire_buf);
+        var dummy_r_buf: [16]u8 = undefined;
+        var dummy_r = Io.Reader.fixed(&dummy_r_buf);
+        var client: Client = .{
+            .io = io,
+            .gpa = testing.allocator,
+            .r = &dummy_r,
+            .w = &fixed_w,
+            .dec = hpack.Decoder.init(testing.allocator, 4096),
+            .fw = .{ .io = io, .w = &fixed_w, .gpa = testing.allocator },
+            .fw_bound = true,
+        };
+        defer {
+            client.fw.deinitWithAllocator(testing.allocator);
+            client.dec.deinit();
+        }
+
+        var s_hts: [12]u8 = undefined;
+        p2.putSetting(s_hts[0..6], p2.set_header_table_size, 8192);
+        p2.putSetting(s_hts[6..12], p2.set_header_table_size, 4096);
+        const hts = (try client.applyPeerSettings(&s_hts)).?;
+        try testing.expect(hts.reduced);
+        try testing.expectEqual(@as(u32, 4096), hts.min);
+        try testing.expectEqual(@as(u32, 4096), hts.last);
+
+        var s_bad: [12]u8 = undefined;
+        p2.putSetting(s_bad[0..6], p2.set_max_frame_size, 65536);
+        p2.putSetting(s_bad[6..12], p2.set_enable_push, 1);
+        try testing.expectError(error.ProtocolError, client.applyPeerSettings(&s_bad));
+        try testing.expectEqual(@as(u32, 16384), client.peer_max_frame.load(.acquire));
     }
 }

@@ -911,6 +911,20 @@ const Connection = struct {
     /// Control-frame and empty-DATA flood accounting (reader-thread-only, #36).
     flood: FloodGuard = .{},
 
+    inline fn noteOutboundActivity(self: *Connection) void {
+        if (self.srv.config.idle_timeout_ms > 0) {
+            self.last_activity_ns.store(clampAwakeNs64(Io.Timestamp.now(self.io, .awake).nanoseconds), .release);
+        }
+    }
+
+    fn hasActiveNonPeerBlockedWork(self: *Connection) bool {
+        if (self.active_stream_slots.load(.acquire) == 0) return false;
+        self.workers_mu.lockUncancelable(self.io);
+        const pw = self.peer_waiters;
+        self.workers_mu.unlock(self.io);
+        return pw == 0;
+    }
+
     fn bindWriter(self: *Connection) void {
         self.cw.on_broken_ctx = self;
         self.cw.on_broken_fn = onWriterBroken;
@@ -1227,6 +1241,7 @@ const Connection = struct {
         else |e|
             e;
         try self.cw.finishAndUnlock(err_opt);
+        self.noteOutboundActivity();
         return true;
     }
 
@@ -1248,6 +1263,7 @@ const Connection = struct {
         else |e|
             e;
         try self.cw.finishAndUnlock(err_opt);
+        self.noteOutboundActivity();
     }
 
     fn putPendingPriority(self: *Connection, sid: u31, prio: StreamPriority) void {
@@ -1394,6 +1410,7 @@ const Connection = struct {
         else |e|
             e;
         try self.cw.finishAndUnlock(err_opt);
+        self.noteOutboundActivity();
         return data_slice.len;
     }
 
@@ -1433,6 +1450,7 @@ const Connection = struct {
         else |e|
             e;
         try self.cw.finishAndUnlock(err_opt);
+        self.noteOutboundActivity();
     }
 
     /// Wakes every streaming worker blocked in `streamRead` (after teardown so
@@ -1535,7 +1553,7 @@ inline fn clampAwakeNs64(ns: i96) i64 {
     return @intCast(std.math.clamp(ns, 0, std.math.maxInt(i64)));
 }
 
-fn idleWaitThunk(conn: *Connection, idle_timeout_ms: u64) IdleWait {
+fn idleWaitThunk(conn: *Connection, idle_timeout_ms: u64, allow_keepalive: bool) IdleWait {
     const srv = conn.srv;
     const cfg = srv.config;
     const start_ns = Io.Timestamp.now(srv.io, .awake).nanoseconds;
@@ -1544,7 +1562,7 @@ fn idleWaitThunk(conn: *Connection, idle_timeout_ms: u64) IdleWait {
     else
         null;
 
-    const ka_time_ns: ?i96 = if (cfg.keepalive_time_ms > 0)
+    const ka_time_ns: ?i96 = if (allow_keepalive and cfg.keepalive_time_ms > 0)
         @as(i96, cfg.keepalive_time_ms) * std.time.ns_per_ms
     else
         null;
@@ -1561,18 +1579,25 @@ fn idleWaitThunk(conn: *Connection, idle_timeout_ms: u64) IdleWait {
         if (conn.closing.load(.acquire)) return .aborted;
 
         // Re-read `last_activity_ns` on every iteration so stream completions
-        // (`recycleStream`) while parked in `readIdleHeader` extend the idle
-        // deadline instead of closing the connection prematurely.
+        // (`recycleStream`) and outbound stream writes extend the idle deadline.
+        // Do not fire `idle_timeout_ms` while handlers are actively computing or
+        // streaming (`active_stream_slots > 0` and `peer_waiters == 0`); instead
+        // re-check after a bounded slice so truly idle or peer-stalled connections
+        // still time out cleanly.
         const now0 = Io.Timestamp.now(srv.io, .awake).nanoseconds;
-        const deadline_ns: ?i96 = if (idle_ns) |ins| blk: {
+        var deadline_ns: ?i96 = if (idle_ns) |ins| blk: {
             const act_raw = conn.last_activity_ns.load(.acquire);
             const anchor_ns: i96 = if (act_raw > 0) @as(i96, act_raw) else start_ns;
             break :blk anchor_ns + ins;
         } else null;
         if (deadline_ns) |dl| {
             if (now0 >= dl) {
-                forwardStopLeaderIfVacant(srv);
-                return .timeout;
+                if (conn.hasActiveNonPeerBlockedWork()) {
+                    deadline_ns = now0 + @min(idle_ns.?, stop_poll_ns);
+                } else {
+                    forwardStopLeaderIfVacant(srv);
+                    return .timeout;
+                }
             }
         }
 
@@ -1666,7 +1691,7 @@ fn idleWaitThunk(conn: *Connection, idle_timeout_ms: u64) IdleWait {
 /// wake idle connections promptly instead of waiting for `idle_timeout_ms` (#42).
 /// Preserves partial header bytes via `readVec` so an in-flight header is never
 /// silently truncated across a stop wakeup.
-fn readIdleHeader(conn: *Connection, r: *Io.Reader, hb: *[9]u8) !IdleHeaderResult {
+fn readIdleHeader(conn: *Connection, r: *Io.Reader, hb: *[9]u8, timeout_ms: u64, allow_keepalive: bool) !IdleHeaderResult {
     if (broadcastIfStopped(conn.srv)) return .stopped;
     if (conn.closing.load(.acquire)) return error.WriteFailed;
     const buffered = r.buffered();
@@ -1687,7 +1712,7 @@ fn readIdleHeader(conn: *Connection, r: *Io.Reader, hb: *[9]u8) !IdleHeaderResul
     errdefer while (sel.cancel()) |_| {};
     // Spawn the stop/timeout waiter first so `.work` is never cancelled
     // mid-flight if concurrency is unavailable.
-    sel.concurrent(.wait, idleWaitThunk, .{ conn, conn.srv.config.idle_timeout_ms }) catch {
+    sel.concurrent(.wait, idleWaitThunk, .{ conn, timeout_ms, allow_keepalive }) catch {
         try r.readSliceAll(hb);
         return .frame;
     };
@@ -1953,7 +1978,19 @@ fn readLoop(conn: *Connection, r: *Io.Reader) bool {
             const has_frame = readDrainHeader(conn, r, &hb) catch return false;
             if (!has_frame) return true;
         } else {
-            const res = readIdleHeader(conn, r, &hb) catch return false; // EOF / error / idle -> done
+            // RFC 9113 §3.4: bound the mandatory initial client SETTINGS frame by
+            // `head_timeout_ms` (and suppress keepalive PING probes) until the
+            // client connection preface completes.
+            const cfg = conn.srv.config;
+            const wait_ms: u64 = if (peer_settings_seen)
+                cfg.idle_timeout_ms
+            else if (cfg.head_timeout_ms > 0 and cfg.idle_timeout_ms > 0)
+                @min(cfg.head_timeout_ms, cfg.idle_timeout_ms)
+            else if (cfg.head_timeout_ms > 0)
+                cfg.head_timeout_ms
+            else
+                cfg.idle_timeout_ms;
+            const res = readIdleHeader(conn, r, &hb, wait_ms, peer_settings_seen) catch return false; // EOF / error / idle -> done
             if (res == .stopped) {
                 if (!goaway_sent) {
                     conn.enterDraining();
@@ -2132,11 +2169,16 @@ fn handleSettings(conn: *Connection, fh: ParsedHeader, payload: []const u8) bool
     var i: usize = 0;
     var min_hts: ?u32 = null;
     var last_hts: ?u32 = null;
+    var hts_reduced = false;
+    var last_mfs: ?u32 = null;
     while (i + 6 <= payload.len) : (i += 6) {
         const id = std.mem.readInt(u16, payload[i..][0..2], .big);
         const val = std.mem.readInt(u32, payload[i + 2 ..][0..4], .big);
         switch (id) {
             set_header_table_size => {
+                if (last_hts) |prev| {
+                    if (val < prev) hts_reduced = true;
+                }
                 min_hts = if (min_hts) |m| @min(m, val) else val;
                 last_hts = val;
             },
@@ -2152,14 +2194,14 @@ fn handleSettings(conn: *Connection, fh: ParsedHeader, payload: []const u8) bool
             },
             set_max_frame_size => {
                 // RFC 7540 §6.5.2: a value outside [2^14, 2^24-1] MUST be a
-                // connection error of type PROTOCOL_ERROR. Left unchecked, a 0
-                // (or any tiny value) also drove sendBody/writeHeaders into a
-                // zero-length-frame busy loop.
+                // connection error of type PROTOCOL_ERROR. Buffer `last_mfs` until
+                // the full SETTINGS frame validates so concurrent workers never
+                // observe a transient intermediate value.
                 if (val < our_max_frame_size or val > 16777215) {
                     sendGoaway(conn, .protocol_error);
                     return false;
                 }
-                conn.peer.max_frame_size.store(val, .release);
+                last_mfs = val;
             },
             set_enable_push => {
                 // RFC 9113 §6.5.2: SETTINGS_ENABLE_PUSH must be 0 or 1.
@@ -2187,10 +2229,13 @@ fn handleSettings(conn: *Connection, fh: ParsedHeader, payload: []const u8) bool
             else => {}, // max_concurrent_streams: we do not initiate streams
         }
     }
+    if (last_mfs) |mfs| {
+        conn.peer.max_frame_size.store(mfs, .release);
+    }
     var hts_update: ?HtsUpdate = null;
     if (min_hts) |m| {
         conn.peer.header_table_size = last_hts.?;
-        hts_update = .{ .min = m, .last = last_hts.? };
+        hts_update = .{ .min = m, .last = last_hts.?, .reduced = hts_reduced };
     }
     conn.cw.ackSettings(hts_update) catch return false;
     return true;
@@ -2254,6 +2299,7 @@ fn handleWindowUpdate(conn: *Connection, fh: ParsedHeader, payload: []const u8) 
         conn.streams_mu.lockUncancelable(conn.io);
         if (conn.streams.get(fh.sid)) |st| {
             st.reset.store(true, .release);
+            conn.releaseStreamSlot(st);
             st.rx_mu.lockUncancelable(conn.io);
             st.rx_cond.broadcast(conn.io);
             st.rx_mu.unlock(conn.io);
@@ -2317,6 +2363,7 @@ fn handleWindowUpdate(conn: *Connection, fh: ParsedHeader, payload: []const u8) 
         }
         // Wake any worker blocked in streamRead (lock order: streams_mu -> rx_mu).
         if (overflow_st) |st| {
+            conn.releaseStreamSlot(st);
             st.rx_mu.lockUncancelable(conn.io);
             st.rx_cond.broadcast(conn.io);
             st.rx_mu.unlock(conn.io);
@@ -2555,6 +2602,7 @@ fn handleData(conn: *Connection, fh: ParsedHeader, payload: []const u8) bool {
         // RST_STREAM(STREAM_CLOSED) rather than buffering unread DATA. Return
         // the connection-window credit deducted above and wake the worker.
         s.reset.store(true, .release);
+        conn.releaseStreamSlot(s);
         s.rx_cond.broadcast(conn.io);
         s.rx_mu.unlock(conn.io);
         conn.wakeStreamSender(s);
@@ -2572,6 +2620,7 @@ fn handleData(conn: *Connection, fh: ParsedHeader, payload: []const u8) bool {
     if (s.recv_window < 0) {
         // Peer exceeded the window we advertised: reset just this stream.
         s.reset.store(true, .release);
+        conn.releaseStreamSlot(s);
         s.rx_cond.broadcast(conn.io);
         s.rx_mu.unlock(conn.io);
         conn.wakeStreamSender(s);
@@ -2595,6 +2644,7 @@ fn handleData(conn: *Connection, fh: ParsedHeader, payload: []const u8) bool {
     };
     if (cl_mismatch) {
         s.reset.store(true, .release);
+        conn.releaseStreamSlot(s);
         s.rx_cond.broadcast(conn.io);
         s.rx_mu.unlock(conn.io);
         conn.wakeStreamSender(s);
@@ -2613,6 +2663,7 @@ fn handleData(conn: *Connection, fh: ParsedHeader, payload: []const u8) bool {
     };
     if (append_failed) {
         s.reset.store(true, .release);
+        conn.releaseStreamSlot(s);
         s.rx_cond.broadcast(conn.io);
         s.rx_mu.unlock(conn.io);
         conn.wakeStreamSender(s);
@@ -2660,8 +2711,11 @@ fn resetStream(conn: *Connection, sid: u31) bool {
     var excused = false;
     conn.streams_mu.lockUncancelable(conn.io);
     if (conn.streams.get(sid)) |st| {
-        st.peer_reset.store(true, .release);
         const prev_reset = st.reset.swap(true, .acq_rel);
+        // RFC 9113 §6.4: only classify as peer-initiated reset when we had not
+        // already reset this stream locally, so a late peer RST_STREAM cannot
+        // cause subsequent in-flight frames to emit a second RST_STREAM.
+        if (!prev_reset) st.peer_reset.store(true, .release);
         // Wake a streaming worker blocked reading request DATA.
         st.rx_mu.lockUncancelable(conn.io);
         if (!prev_reset and st.response_finished.load(.acquire) and !st.rx_eof) {
@@ -3124,6 +3178,7 @@ fn handleTrailingHeaders(conn: *Connection, fh: ParsedHeader, block: []const u8)
     const rst_code: ?ErrorCode = if (s.rx_eof) .stream_closed else (invalid_code orelse (if (cl_bad) .protocol_error else null));
     if (rst_code) |code| {
         s.reset.store(true, .release);
+        conn.releaseStreamSlot(s);
         s.rx_cond.broadcast(conn.io);
         s.rx_mu.unlock(conn.io);
         conn.wakeStreamSender(s); // rx_cond can't wake a worker blocked on the send window
@@ -10883,5 +10938,227 @@ test "R3 Batch 1 server regressions: drainWorkers cancel safety, receive-window 
                 }
             }
         }
+    }
+}
+
+test "R3 Batch 2 server regressions: idle_timeout vs active streams, preface head_timeout, reset slot release, and SETTINGS/peer_reset" {
+    // 1. P2-1: `idle_timeout_ms` must NOT kill an active slow handler or active SSE stream,
+    //    and still closes once the connection becomes idle afterwards.
+    {
+        const StreamHandler = struct {
+            fn handle(ctx: *types.Context) anyerror!void {
+                if (std.mem.eql(u8, ctx.req.path(), "/slow")) {
+                    Io.sleep(testing.io, .{ .nanoseconds = 180 * std.time.ns_per_ms }, .awake) catch {};
+                    try ctx.res.send(200, "text/plain", "slow-ok");
+                    return;
+                }
+                for (0..4) |_| {
+                    Io.sleep(testing.io, .{ .nanoseconds = 55 * std.time.ns_per_ms }, .awake) catch {};
+                    try ctx.res.write("ev\n");
+                    try ctx.res.flush();
+                }
+                try ctx.res.finish();
+            }
+        };
+        const fds = try newSocketPair();
+        defer _ = c.close(fds[1]);
+        var srv: Server = .{
+            .io = testing.io,
+            .gpa = testing.allocator,
+            .handler = StreamHandler.handle,
+            .config = .{ .idle_timeout_ms = 90 },
+        };
+        const th = try std.Thread.spawn(.{}, serveRawH2OnFd, .{ &srv, fds[0] });
+        defer {
+            srv.requestStop();
+            th.join();
+        }
+        var rbuf: [4096]u8 = undefined;
+        var wbuf: [4096]u8 = undefined;
+        var reader = peerStream(fds[1]).reader(testing.io, &rbuf);
+        var writer = peerStream(fds[1]).writer(testing.io, &wbuf);
+        try rawHandshake(&reader.interface, &writer.interface);
+
+        // 1a. Slow handler (180ms > 90ms idle_timeout_ms) finishes cleanly.
+        var req1: std.ArrayList(u8) = .empty;
+        defer req1.deinit(testing.allocator);
+        try hpack.Encoder.encodeRequest(testing.allocator, &req1, "GET", "https", "/slow", "example.com", &.{});
+        try writeFrame(&writer.interface, .headers, flag_end_headers | flag_end_stream, 1, req1.items);
+        var body1: std.ArrayList(u8) = .empty;
+        defer body1.deinit(testing.allocator);
+        while (true) {
+            var f = try readFrameAlloc(testing.allocator, &reader.interface);
+            defer f.deinit(testing.allocator);
+            try testing.expect(f.header.ftype != .goaway);
+            if (f.header.sid == 1 and f.header.ftype == .data) try body1.appendSlice(testing.allocator, f.payload);
+            if (f.header.sid == 1 and (f.header.flags & flag_end_stream != 0)) break;
+        }
+        try testing.expectEqualStrings("slow-ok", body1.items);
+
+        // 1b. Active streaming handler (~220ms > 90ms idle_timeout_ms) finishes cleanly.
+        var req2: std.ArrayList(u8) = .empty;
+        defer req2.deinit(testing.allocator);
+        try hpack.Encoder.encodeRequest(testing.allocator, &req2, "GET", "https", "/sse", "example.com", &.{});
+        try writeFrame(&writer.interface, .headers, flag_end_headers | flag_end_stream, 3, req2.items);
+        var body2: std.ArrayList(u8) = .empty;
+        defer body2.deinit(testing.allocator);
+        while (true) {
+            var f = try readFrameAlloc(testing.allocator, &reader.interface);
+            defer f.deinit(testing.allocator);
+            try testing.expect(f.header.ftype != .goaway);
+            if (f.header.sid == 3 and f.header.ftype == .data) try body2.appendSlice(testing.allocator, f.payload);
+            if (f.header.sid == 3 and (f.header.flags & flag_end_stream != 0)) break;
+        }
+        try testing.expectEqualStrings("ev\nev\nev\nev\n", body2.items);
+    }
+
+    // 2. P2-2: Client preface SETTINGS stall is bounded by `head_timeout_ms` even when
+    //    `idle_timeout_ms == 0`, and emits 0 pre-preface keepalive PING frames.
+    {
+        const fds = try newSocketPair();
+        defer _ = c.close(fds[1]);
+        var srv: Server = .{
+            .io = testing.io,
+            .gpa = testing.allocator,
+            .handler = h2TestHandler,
+            .config = .{
+                .head_timeout_ms = 90,
+                .idle_timeout_ms = 0,
+                .keepalive_time_ms = 25,
+                .keepalive_timeout_ms = 500,
+            },
+        };
+        const th = try std.Thread.spawn(.{}, serveRawH2OnFd, .{ &srv, fds[0] });
+        defer {
+            srv.requestStop();
+            th.join();
+        }
+        var rbuf: [4096]u8 = undefined;
+        var wbuf: [4096]u8 = undefined;
+        var reader = peerStream(fds[1]).reader(testing.io, &rbuf);
+        var writer = peerStream(fds[1]).writer(testing.io, &wbuf);
+        // Send ONLY the 24-byte preface magic, then stall without sending client SETTINGS.
+        try writer.interface.writeAll(preface);
+        try writer.interface.flush();
+
+        var saw_ping = false;
+        while (true) {
+            var f = readFrameAlloc(testing.allocator, &reader.interface) catch break;
+            defer f.deinit(testing.allocator);
+            if (f.header.ftype == .ping) saw_ping = true;
+        }
+        try testing.expect(!saw_ping);
+    }
+
+    // 3. P2-3: Server-initiated RST_STREAM immediately releases the concurrency slot
+    //    so a replacement stream opens cleanly even while the reset handler unwinds.
+    {
+        const SlowBody = struct {
+            var entered: Io.Event = .unset;
+            var release: Io.Event = .unset;
+            fn handle(ctx: *types.Context) anyerror!void {
+                if (std.mem.eql(u8, ctx.req.path(), "/rst")) {
+                    entered.set(testing.io);
+                    release.waitUncancelable(testing.io);
+                    return;
+                }
+                try ctx.res.send(200, "text/plain", "replaced");
+            }
+        };
+        SlowBody.entered = .unset;
+        SlowBody.release = .unset;
+
+        const fds = try newSocketPair();
+        defer _ = c.close(fds[1]);
+        var srv: Server = .{
+            .io = testing.io,
+            .gpa = testing.allocator,
+            .handler = SlowBody.handle,
+            .config = .{
+                .max_concurrent_streams = 1,
+                .initial_window_size = 16,
+            },
+        };
+        const th = try std.Thread.spawn(.{}, serveRawH2OnFd, .{ &srv, fds[0] });
+        defer {
+            SlowBody.release.set(testing.io);
+            srv.requestStop();
+            th.join();
+        }
+        var rbuf: [4096]u8 = undefined;
+        var wbuf: [4096]u8 = undefined;
+        var reader = peerStream(fds[1]).reader(testing.io, &rbuf);
+        var writer = peerStream(fds[1]).writer(testing.io, &wbuf);
+        try rawHandshake(&reader.interface, &writer.interface);
+
+        var r1: std.ArrayList(u8) = .empty;
+        defer r1.deinit(testing.allocator);
+        try hpack.Encoder.encodeRequest(testing.allocator, &r1, "POST", "https", "/rst", "example.com", &.{});
+        try writeFrame(&writer.interface, .headers, flag_end_headers, 1, r1.items);
+        try SlowBody.entered.wait(testing.io);
+
+        // Overflow stream 1's 16B window -> server emits RST_STREAM(FLOW_CONTROL_ERROR) and releases slot.
+        const over: [32]u8 = @splat('x');
+        try writeFrame(&writer.interface, .data, 0, 1, &over);
+        var rst1 = try readFrameOfType(testing.allocator, &reader.interface, .rst_stream);
+        defer rst1.deinit(testing.allocator);
+        try testing.expectEqual(@as(u31, 1), rst1.header.sid);
+        try testing.expectEqual(@backingInt(ErrorCode.flow_control_error), std.mem.readInt(u32, rst1.payload[0..4], .big));
+
+        // Immediately open stream 3 while stream 1's handler is still blocked -> MUST succeed (not REFUSED_STREAM).
+        var r3: std.ArrayList(u8) = .empty;
+        defer r3.deinit(testing.allocator);
+        try hpack.Encoder.encodeRequest(testing.allocator, &r3, "GET", "https", "/ok", "example.com", &.{});
+        try writeFrame(&writer.interface, .headers, flag_end_headers | flag_end_stream, 3, r3.items);
+        var b3: std.ArrayList(u8) = .empty;
+        defer b3.deinit(testing.allocator);
+        while (true) {
+            var f = try readFrameAlloc(testing.allocator, &reader.interface);
+            defer f.deinit(testing.allocator);
+            try testing.expect(!(f.header.ftype == .rst_stream and f.header.sid == 3));
+            if (f.header.sid == 3 and f.header.ftype == .data) try b3.appendSlice(testing.allocator, f.payload);
+            if (f.header.sid == 3 and (f.header.flags & flag_end_stream != 0)) break;
+        }
+        try testing.expectEqualStrings("replaced", b3.items);
+    }
+
+    // 4. P2-7 / P3-1 / #60 P3: single-frame HTS raise-then-lower sets pending TSU, invalid SETTINGS
+    //    does not publish intermediate max_frame_size, and late peer RST on server-reset stream preserves peer_reset=false.
+    {
+        var wire_buf: [256]u8 = undefined;
+        var fixed_w = Io.Writer.fixed(&wire_buf);
+        var srv: Server = .{ .io = testing.io, .gpa = testing.allocator, .handler = h2TestHandler };
+        var conn: Connection = .{
+            .srv = &srv,
+            .gpa = testing.allocator,
+            .io = testing.io,
+            .cw = .{ .io = testing.io, .w = &fixed_w, .gpa = testing.allocator },
+            .decoder = hpack.Decoder.init(testing.allocator, 4096),
+            .highest_stream_id = 1,
+        };
+        defer conn.deinit();
+
+        // 4a. Single-frame raise (8192) then lower (4096) triggers pending TSU.
+        var s_hts: [12]u8 = undefined;
+        proto2.putSetting(s_hts[0..6], set_header_table_size, 8192);
+        proto2.putSetting(s_hts[6..12], set_header_table_size, 4096);
+        try testing.expect(handleSettings(&conn, .{ .length = 12, .ftype = .settings, .flags = 0, .sid = 0 }, &s_hts));
+        try testing.expectEqual(@as(?usize, 4096), conn.cw.enc.pending_target_size);
+
+        // 4b. Late peer RST on already server-reset stream must NOT flip `st.peer_reset = true`.
+        const st = conn.acquireStream(1, false).?;
+        defer conn.recycleStream(st);
+        st.reset.store(true, .release);
+        try conn.streams.put(testing.allocator, 1, st);
+        try testing.expect(resetStream(&conn, 1));
+        try testing.expect(!st.peer_reset.load(.acquire));
+        _ = conn.streams.remove(1);
+
+        // 4c. Invalid SETTINGS entry after MAX_FRAME_SIZE=65536 must NOT publish intermediate 65536.
+        var s_bad: [12]u8 = undefined;
+        proto2.putSetting(s_bad[0..6], set_max_frame_size, 65536);
+        proto2.putSetting(s_bad[6..12], set_enable_push, 2);
+        try testing.expect(!handleSettings(&conn, .{ .length = 12, .ftype = .settings, .flags = 0, .sid = 0 }, &s_bad));
+        try testing.expectEqual(@as(u32, 16384), conn.peer.max_frame_size.load(.acquire));
     }
 }
