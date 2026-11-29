@@ -118,9 +118,18 @@ if (ev == .headers and !ev.headers.end_stream) {
 ## Building & Testing
 
 ```sh
-# Run unit & integration test suite (Debug / ReleaseSafe)
+# One-shot full verification (unit/integration tests + fuzz corpus + chaos soak + example smoke run)
+zig build verify
+zig build verify -Doptimize=ReleaseSafe
+
+# Individual verification suites
 zig build test
-zig build test -Doptimize=ReleaseSafe
+zig build fuzz                       # deterministic fuzz corpus replay
+zig build fuzz --fuzz                # continuous coverage-guided fuzzing
+zig build soak -Dsoak-rounds=100     # deeper concurrent chaos soak test
+
+# RFC 9113 / 7541 protocol conformance via h2spec (uses h2spec, go run, or docker)
+./scripts/run_h2spec.sh
 
 # Build and run the end-to-end example (server + client over AF_UNIX socketpair)
 zig build example

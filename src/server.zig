@@ -812,6 +812,11 @@ const EarlyClosedSlot = struct {
     recv_window: i64 = 0,
 };
 
+const OpenedRange = struct {
+    lo: u31 = 0,
+    hi: u31 = 0,
+};
+
 const PendingPriority = struct {
     sid: u31 = 0,
     prio: StreamPriority = .{},
@@ -861,6 +866,14 @@ const Connection = struct {
     /// Highest client-initiated stream ID seen on inbound HEADERS (including
     /// refused streams), used to distinguish idle vs closed stream IDs.
     highest_stream_id: u31 = 0,
+    /// Fixed-size ring of contiguous odd client stream-ID ranges actually opened
+    /// (`[lo, hi]` inclusive, step 2). A normal sequential client (`1, 3, 5, ...`)
+    /// occupies one slot; skipping an ID (e.g. opening 5 without 1 or 3) starts a
+    /// new range so subsequent `HEADERS` on never-opened smaller IDs are rejected
+    /// with `GOAWAY(PROTOCOL_ERROR)` per RFC 9113 §5.1.1. Reader-thread only.
+    opened_ranges: [64]OpenedRange = @splat(.{}),
+    opened_range_last: usize = 0,
+    opened_range_count: usize = 0,
     /// Highest client-initiated stream ID accepted for processing (for GOAWAY).
     last_stream_id: u31 = 0,
     /// Last stream ID emitted in any prior GOAWAY, keeping subsequent GOAWAY
@@ -999,6 +1012,31 @@ const Connection = struct {
             ft.thread.join();
             self.gpa.destroy(ft);
         }
+    }
+
+    fn recordOpenedStreamId(self: *Connection, sid: u31) void {
+        if (self.opened_range_count > 0) {
+            const last = &self.opened_ranges[self.opened_range_last];
+            if (@as(u32, last.hi) + 2 == @as(u32, sid)) {
+                last.hi = sid;
+                return;
+            }
+            self.opened_range_last = (self.opened_range_last + 1) % self.opened_ranges.len;
+        } else {
+            self.opened_range_last = 0;
+        }
+        self.opened_ranges[self.opened_range_last] = .{ .lo = sid, .hi = sid };
+        if (self.opened_range_count < self.opened_ranges.len) {
+            self.opened_range_count += 1;
+        }
+    }
+
+    fn wasStreamOpened(self: *const Connection, sid: u31) bool {
+        if (sid % 2 == 0) return false;
+        for (self.opened_ranges[0..self.opened_range_count]) |r| {
+            if (sid >= r.lo and sid <= r.hi) return true;
+        }
+        return false;
     }
 
     inline fn markStreamHalfClosed(self: *Connection, st: *H2Stream, bit: u8) void {
@@ -3094,11 +3132,14 @@ fn handleHeaders(conn: *Connection, r: *Io.Reader, fh: ParsedHeader, first: []co
         sendGoaway(conn, .protocol_error);
         return error.ProtocolError;
     }
-    // An odd id at or below the highest we've opened but not currently open is a
-    // closed stream (e.g. in-flight trailers arriving after an early response):
-    // RFC 9113 §5.1 requires minimally processing the header block to keep HPACK
-    // in sync without tearing down the connection; we decode and discard via
-    // `refuseStream` (sending RST_STREAM(STREAM_CLOSED)).
+    // An odd id at or below the highest we've opened but not currently open is
+    // either:
+    //  1) a previously opened, now-closed stream (e.g. in-flight trailers after
+    //     an early response): keep HPACK in sync via `refuseStream` sending
+    //     `RST_STREAM(STREAM_CLOSED)` (or accept one valid `early_closed`
+    //     trailing HEADERS); or
+    //  2) a skipped, never-opened smaller stream ID (e.g. client opened 5 then
+    //     sent HEADERS on 3): RFC 9113 §5.1.1 mandates `GOAWAY(PROTOCOL_ERROR)`.
     if (fh.sid <= conn.highest_stream_id) {
         var was_early_closed = false;
         conn.streams_mu.lockUncancelable(conn.io);
@@ -3135,6 +3176,10 @@ fn handleHeaders(conn: *Connection, r: *Io.Reader, fh: ParsedHeader, first: []co
             }
             return;
         }
+        if (!conn.wasStreamOpened(fh.sid)) {
+            sendGoaway(conn, .protocol_error);
+            return error.ProtocolError;
+        }
         const now_ns = Io.Timestamp.now(conn.io, .awake).nanoseconds;
         if (conn.flood.recordReset(now_ns, conn.srv.config)) {
             sendGoaway(conn, .enhance_your_calm);
@@ -3143,6 +3188,7 @@ fn handleHeaders(conn: *Connection, r: *Io.Reader, fh: ParsedHeader, first: []co
         return refuseStream(conn, fh.sid, hdr_block, .stream_closed);
     }
     conn.highest_stream_id = fh.sid;
+    conn.recordOpenedStreamId(fh.sid);
 
     // Graceful shutdown: stop accepting new streams once the server is stopping
     // or the peer sent a graceful GOAWAY. Still charge `recordReset` so a peer
@@ -11981,5 +12027,100 @@ test "R5: drain write-abort, keepalive PING(ACK) race, idle no-op guard, mux idl
         }
         try testing.expectEqual(@as(?anyerror, error.DeadlineExceeded), hd_state.write_err);
         try testing.expectEqual(@as(?anyerror, error.DeadlineExceeded), hd_state.vec_err);
+    }
+}
+
+test "RFC 9113 §5.1.1: HEADERS on never-opened smaller stream ID is GOAWAY(PROTOCOL_ERROR)" {
+    // 1. Unit test OpenedRange ring: contiguous compaction, gaps, ring wrap-around, u31 max.
+    {
+        var wire_buf: [64]u8 = undefined;
+        var fixed_w = Io.Writer.fixed(&wire_buf);
+        var srv: Server = .{ .io = testing.io, .gpa = testing.allocator, .handler = h2TestHandler };
+        var conn: Connection = .{
+            .srv = &srv,
+            .gpa = testing.allocator,
+            .io = testing.io,
+            .cw = .{ .io = testing.io, .w = &fixed_w, .gpa = testing.allocator },
+            .decoder = hpack.Decoder.init(testing.allocator, 4096),
+        };
+        defer conn.deinit();
+
+        conn.recordOpenedStreamId(1);
+        conn.recordOpenedStreamId(3);
+        conn.recordOpenedStreamId(5);
+        try testing.expectEqual(@as(usize, 1), conn.opened_range_count);
+        try testing.expect(conn.wasStreamOpened(1));
+        try testing.expect(conn.wasStreamOpened(3));
+        try testing.expect(conn.wasStreamOpened(5));
+        try testing.expect(!conn.wasStreamOpened(0));
+        try testing.expect(!conn.wasStreamOpened(2));
+        try testing.expect(!conn.wasStreamOpened(7));
+
+        // Introduce a gap: skip 7, open 9 and 11.
+        conn.recordOpenedStreamId(9);
+        conn.recordOpenedStreamId(11);
+        try testing.expectEqual(@as(usize, 2), conn.opened_range_count);
+        try testing.expect(!conn.wasStreamOpened(7));
+        try testing.expect(conn.wasStreamOpened(9));
+        try testing.expect(conn.wasStreamOpened(11));
+
+        // Wrap past all 64 disjoint slots and verify maxInt(u31) does not overflow.
+        var sid: u31 = 15;
+        for (0..70) |_| {
+            conn.recordOpenedStreamId(sid);
+            sid += 4;
+        }
+        try testing.expectEqual(conn.opened_ranges.len, conn.opened_range_count);
+        try testing.expect(!conn.wasStreamOpened(1)); // evicted oldest slot
+        try testing.expect(conn.wasStreamOpened(sid - 4));
+        try testing.expect(!conn.wasStreamOpened(sid - 6));
+
+        conn.recordOpenedStreamId(std.math.maxInt(u31));
+        try testing.expect(conn.wasStreamOpened(std.math.maxInt(u31)));
+        try testing.expect(!conn.wasStreamOpened(std.math.maxInt(u31) - 2));
+    }
+
+    // 2. Wire-level test (h2spec 5.1.1 #2): open stream 5 (skipping 1, 3), verify
+    //    closed stream 5 still yields RST_STREAM(STREAM_CLOSED), then HEADERS on
+    //    never-opened stream 3 yields GOAWAY(PROTOCOL_ERROR).
+    {
+        const fds = try newSocketPair();
+        defer _ = c.close(fds[1]);
+        var srv: Server = .{ .io = testing.io, .gpa = testing.allocator, .handler = h2TestHandler };
+        const th = try std.Thread.spawn(.{}, serveRawH2OnFd, .{ &srv, fds[0] });
+        defer {
+            srv.requestStop();
+            th.join();
+        }
+        var rbuf: [4096]u8 = undefined;
+        var wbuf: [4096]u8 = undefined;
+        var reader = peerStream(fds[1]).reader(testing.io, &rbuf);
+        var writer = peerStream(fds[1]).writer(testing.io, &wbuf);
+        try rawHandshake(&reader.interface, &writer.interface);
+
+        // Open stream 5 (skipping 1 and 3) and drain its response to END_STREAM.
+        try writeFrame(&writer.interface, .headers, flag_end_headers | flag_end_stream, 5, &trailers_req_block);
+        while (true) {
+            var f = try readFrameAlloc(testing.allocator, &reader.interface);
+            const es = f.header.sid == 5 and (f.header.flags & flag_end_stream) != 0 and
+                (f.header.ftype == .data or f.header.ftype == .headers);
+            f.deinit(testing.allocator);
+            if (es) break;
+        }
+
+        // Re-using previously-opened, now-closed stream 5 -> RST_STREAM(STREAM_CLOSED), conn stays alive.
+        try writeFrame(&writer.interface, .headers, flag_end_headers | flag_end_stream, 5, &trailers_req_block);
+        var rst = try readFrameOfType(testing.allocator, &reader.interface, .rst_stream);
+        defer rst.deinit(testing.allocator);
+        try testing.expectEqual(@as(u31, 5), rst.header.sid);
+        try testing.expectEqual(@backingInt(ErrorCode.stream_closed), std.mem.readInt(u32, rst.payload[0..4], .big));
+
+        // Sending HEADERS on never-opened smaller odd stream 3 -> GOAWAY(PROTOCOL_ERROR).
+        try writeFrame(&writer.interface, .headers, flag_end_headers | flag_end_stream, 3, &trailers_req_block);
+        var goaway = try readFrameOfType(testing.allocator, &reader.interface, .goaway);
+        defer goaway.deinit(testing.allocator);
+        try testing.expectEqual(@as(u31, 0), goaway.header.sid);
+        try testing.expectEqual(@as(u31, 5), @as(u31, @truncate(std.mem.readInt(u32, goaway.payload[0..4], .big))));
+        try testing.expectEqual(@backingInt(ErrorCode.protocol_error), std.mem.readInt(u32, goaway.payload[4..8], .big));
     }
 }
