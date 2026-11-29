@@ -461,18 +461,27 @@ pub const EncoderContext = struct {
         headers: []const Header,
     ) Error!void {
         if (!proto.isValidToken(method)) return Error.InvalidHeader;
-        const is_plain_connect = std.mem.eql(u8, method, "CONNECT") and protocol == null;
+        const is_connect = std.mem.eql(u8, method, "CONNECT");
+        const is_plain_connect = is_connect and protocol == null;
         if (is_plain_connect) {
-            // RFC 9113 §8.5: plain CONNECT MUST include `:authority` and omit `:scheme`/`:path`.
-            if (!proto.isValidAuthority(authority)) return Error.InvalidHeader;
+            // RFC 9113 §8.5 / RFC 9110 §9.3.6: plain CONNECT MUST include `host:port` `:authority` and omit `:scheme`/`:path`.
+            if (!proto.isValidConnectAuthority(authority)) return Error.InvalidHeader;
         } else {
-            if (!proto.isValidScheme(scheme) or path.len == 0 or !proto.isValidFieldValue(path)) {
+            if (protocol) |pr| {
+                // RFC 8441 §4: `:protocol` is only valid on Extended CONNECT with non-empty valid `:authority`.
+                if (!is_connect or !proto.isValidToken(pr) or !proto.isValidAuthority(authority)) {
+                    return Error.InvalidHeader;
+                }
+            }
+            if (!proto.isValidScheme(scheme) or path.len == 0) {
                 return Error.InvalidHeader;
+            }
+            for (path) |ch| {
+                if (ch <= 0x20 or ch >= 0x7f) return Error.InvalidHeader;
             }
             if (authority.len > 0 and !proto.isValidAuthority(authority)) {
                 return Error.InvalidHeader;
             }
-            if (protocol) |pr| if (!proto.isValidToken(pr)) return Error.InvalidHeader;
         }
         for (headers) |h| {
             if (!proto.isValidOutboundHeaderName(h.name) or !proto.isValidFieldValue(h.value)) {
@@ -562,7 +571,7 @@ pub const EncoderContext = struct {
         //    per-object fields or entries > 3/4 of `dyn.max_size`.
         const entry_size = (lname.len +| value.len) +| 32;
         const can_index = self.dyn.max_size >= 64 and
-            entry_size <= (self.dyn.max_size * 3) / 4 and
+            entry_size <= (self.dyn.max_size / 4) * 3 and
             !shouldSkipIndexingLower(lname);
 
         if (!can_index) {
@@ -1680,4 +1689,42 @@ test "R2 Batch 1: stateless Encoder long uppercase header leak-free and encodeRe
         try testing.expectEqualStrings("ok", findHeader(hs, "x-connect").?);
         try testing.expectEqual(@as(?[]const u8, null), findHeader(hs, "content-length"));
     }
+}
+
+test "R2 Batch 2: EncoderContext.encodeRequestEx strict CONNECT/protocol/path checks" {
+    var enc = EncoderContext.initWithMaxSize(4096);
+    defer enc.deinit(testing.allocator);
+    var dec = Decoder.init(testing.allocator, 4096);
+    defer dec.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+
+    // Non-CONNECT must reject `:protocol`.
+    try testing.expectError(error.InvalidHeader, enc.encodeRequestEx(testing.allocator, &out, "GET", "https", "/ws", "example.com", "websocket", &.{}));
+    // Extended CONNECT requires valid token `:protocol` and non-empty valid `:authority`.
+    try testing.expectError(error.InvalidHeader, enc.encodeRequestEx(testing.allocator, &out, "CONNECT", "https", "/ws", "example.com", "bad proto", &.{}));
+    try testing.expectError(error.InvalidHeader, enc.encodeRequestEx(testing.allocator, &out, "CONNECT", "https", "/ws", "", "websocket", &.{}));
+    // Plain CONNECT requires `host:port` `:authority`.
+    try testing.expectError(error.InvalidHeader, enc.encodeRequestEx(testing.allocator, &out, "CONNECT", "", "", "example.com", null, &.{}));
+    // `:path` must reject SP / HTAB / CTLs.
+    try testing.expectError(error.InvalidHeader, enc.encodeRequestEx(testing.allocator, &out, "GET", "https", "/a b", "example.com", null, &.{}));
+    try testing.expectError(error.InvalidHeader, enc.encodeRequestEx(testing.allocator, &out, "GET", "https", "/a\tb", "example.com", null, &.{}));
+    try testing.expectError(error.InvalidHeader, enc.encodeRequestEx(testing.allocator, &out, "GET", "https", "/a\x7fb", "example.com", null, &.{}));
+
+    // Valid Extended CONNECT succeeds and round-trips all 5 pseudo-headers.
+    try enc.encodeRequestEx(testing.allocator, &out, "CONNECT", "https", "/ws", "example.com", "websocket", &.{});
+    const hs1 = try dec.decode(testing.allocator, out.items);
+    defer freeHeaders(testing.allocator, hs1);
+    try testing.expectEqualStrings("CONNECT", findHeader(hs1, ":method").?);
+    try testing.expectEqualStrings("websocket", findHeader(hs1, ":protocol").?);
+    try testing.expectEqualStrings("https", findHeader(hs1, ":scheme").?);
+    try testing.expectEqualStrings("/ws", findHeader(hs1, ":path").?);
+    try testing.expectEqualStrings("example.com", findHeader(hs1, ":authority").?);
+
+    // Valid IPv6 plain CONNECT with port succeeds.
+    out.clearRetainingCapacity();
+    try enc.encodeRequestEx(testing.allocator, &out, "CONNECT", "", "", "[::1]:443", null, &.{});
+    const hs2 = try dec.decode(testing.allocator, out.items);
+    defer freeHeaders(testing.allocator, hs2);
+    try testing.expectEqualStrings("[::1]:443", findHeader(hs2, ":authority").?);
 }

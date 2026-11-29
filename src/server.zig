@@ -450,7 +450,9 @@ const H2Stream = struct {
 
     fn sendBodyVecImpl(self: *H2Stream, slices: []const []const u8, end_stream: bool) !void {
         var total_len: usize = 0;
-        for (slices) |s| total_len += s.len;
+        for (slices) |s| {
+            total_len = std.math.add(usize, total_len, s.len) catch return error.WriteFailed;
+        }
         if (total_len == 0) {
             if (end_stream) try self.endStream();
             return;
@@ -1494,10 +1496,8 @@ fn idleWaitThunk(conn: *Connection, idle_timeout_ms: u64) IdleWait {
     const srv = conn.srv;
     const cfg = srv.config;
     const start_ns = Io.Timestamp.now(srv.io, .awake).nanoseconds;
-    const act_raw = conn.last_activity_ns.load(.acquire);
-    const idle_anchor_ns: i96 = if (act_raw > 0) @as(i96, act_raw) else start_ns;
-    const deadline_ns: ?i96 = if (idle_timeout_ms > 0)
-        idle_anchor_ns + @as(i96, idle_timeout_ms) * std.time.ns_per_ms
+    const idle_ns: ?i96 = if (idle_timeout_ms > 0)
+        @as(i96, idle_timeout_ms) * std.time.ns_per_ms
     else
         null;
 
@@ -1517,7 +1517,15 @@ fn idleWaitThunk(conn: *Connection, idle_timeout_ms: u64) IdleWait {
         if (broadcastIfStopped(srv)) return .stopped;
         if (conn.closing.load(.acquire)) return .aborted;
 
+        // Re-read `last_activity_ns` on every iteration so stream completions
+        // (`recycleStream`) while parked in `readIdleHeader` extend the idle
+        // deadline instead of closing the connection prematurely.
         const now0 = Io.Timestamp.now(srv.io, .awake).nanoseconds;
+        const deadline_ns: ?i96 = if (idle_ns) |ins| blk: {
+            const act_raw = conn.last_activity_ns.load(.acquire);
+            const anchor_ns: i96 = if (act_raw > 0) @as(i96, act_raw) else start_ns;
+            break :blk anchor_ns + ins;
+        } else null;
         if (deadline_ns) |dl| {
             if (now0 >= dl) {
                 forwardStopLeaderIfVacant(srv);
@@ -2735,8 +2743,14 @@ fn handleHeaders(conn: *Connection, r: *Io.Reader, fh: ParsedHeader, first: []co
         // RFC 9113 §5.1 / §8.1: if we sent an early response (half-closed local)
         // without reading the request body, a single valid trailing
         // HEADERS(END_STREAM) closes the stream cleanly after HPACK decoding;
-        // malformed trailer fields still trigger a stream PROTOCOL_ERROR.
-        if (was_early_closed and (fh.flags & flag_end_stream != 0)) {
+        // missing END_STREAM or malformed trailer fields trigger PROTOCOL_ERROR
+        // and count against `recordServerResetFlood`.
+        if (was_early_closed) {
+            if (fh.flags & flag_end_stream == 0) {
+                try refuseStream(conn, fh.sid, hdr_block, .protocol_error);
+                if (recordServerResetFlood(conn)) return error.ProtocolError;
+                return;
+            }
             var tmp = std.heap.ArenaAllocator.init(conn.gpa);
             defer tmp.deinit();
             const decoded = conn.decoder.decode(tmp.allocator(), hdr_block) catch |err| {
@@ -2749,12 +2763,10 @@ fn handleHeaders(conn: *Connection, r: *Io.Reader, fh: ParsedHeader, first: []co
             }
             return;
         }
-        if (!was_early_closed) {
-            const now_ns = Io.Timestamp.now(conn.io, .awake).nanoseconds;
-            if (conn.flood.recordReset(now_ns, conn.srv.config)) {
-                sendGoaway(conn, .enhance_your_calm);
-                return error.ProtocolError;
-            }
+        const now_ns = Io.Timestamp.now(conn.io, .awake).nanoseconds;
+        if (conn.flood.recordReset(now_ns, conn.srv.config)) {
+            sendGoaway(conn, .enhance_your_calm);
+            return error.ProtocolError;
         }
         return refuseStream(conn, fh.sid, hdr_block, .stream_closed);
     }
@@ -2947,17 +2959,18 @@ fn handleTrailingHeaders(conn: *Connection, fh: ParsedHeader, block: []const u8)
         }
         conn.streams_mu.unlock(conn.io);
         // RFC 9113 §5.1 / §8.1: worker finished early while peer sent trailing
-        // HEADERS(END_STREAM). HPACK is already decoded above; close cleanly if
-        // valid, or emit RST_STREAM(PROTOCOL_ERROR) if trailer fields were invalid.
-        if (was_early_closed and (fh.flags & flag_end_stream != 0)) {
-            if (invalid_code) |code| {
+        // HEADERS. HPACK is already decoded above; close cleanly if END_STREAM
+        // and fields are valid, else emit RST_STREAM(PROTOCOL_ERROR) + charge flood.
+        if (was_early_closed) {
+            const code_opt: ?ErrorCode = if (fh.flags & flag_end_stream == 0) .protocol_error else invalid_code;
+            if (code_opt) |code| {
                 rstStreamCode(conn, fh.sid, code);
                 if (recordServerResetFlood(conn)) return error.ProtocolError;
             }
             return;
         }
         rstStreamCode(conn, fh.sid, .stream_closed); // worker already finished/removed
-        if (!was_early_closed and recordServerResetFlood(conn)) return error.ProtocolError;
+        if (recordServerResetFlood(conn)) return error.ProtocolError;
         return;
     };
     s.rx_mu.lockUncancelable(conn.io);
@@ -3234,10 +3247,10 @@ fn buildRequestEx(arena: std.mem.Allocator, decoded: []const hpack.Header, allow
         if (!proto2.isValidToken(protocol.?)) return error.BadRequest;
         if (!seen_authority or !proto2.isValidAuthority(authority)) return error.BadRequest;
     } else if (is_plain_connect) {
-        // RFC 9113 §8.5: standard `CONNECT` MUST omit `:scheme` and `:path` and
-        // MUST carry a valid `:authority`.
+        // RFC 9113 §8.5 / RFC 9110 §9.3.6: standard `CONNECT` MUST omit `:scheme`
+        // and `:path` and MUST carry a `host:port` `:authority` with numeric port.
         if (seen_scheme or seen_path) return error.BadRequest;
-        if (!seen_authority or !proto2.isValidAuthority(authority)) return error.BadRequest;
+        if (!seen_authority or !proto2.isValidConnectAuthority(authority)) return error.BadRequest;
     }
     if (!is_plain_connect) {
         if (!seen_scheme or !proto2.isValidScheme(scheme)) return error.BadRequest;
@@ -10206,5 +10219,155 @@ test "R2 Batch 1 server regressions: 2xx CONNECT omits CL, early_closed enforces
         const written2 = fixed_w.buffered();
         try testing.expectEqual(@as(usize, 13), written2.len);
         try testing.expectEqual(FrameType.rst_stream, parseHeader(written2[0..9]).ftype);
+    }
+}
+
+test "R2 Batch 2: idleWaitThunk reloads last_activity_ns, early_closed trailing HEADERS flood, and plain CONNECT port" {
+    // 1. `idleWaitThunk` reloads updated `last_activity_ns` from `recycleStream`
+    //    so a handler completing while parked in `readIdleHeader` extends idle_timeout_ms.
+    {
+        const SlowHandler = struct {
+            fn handle(ctx: *types.Context) anyerror!void {
+                if (std.mem.eql(u8, ctx.req.path(), "/slow")) {
+                    Io.sleep(testing.io, .{ .nanoseconds = 150 * std.time.ns_per_ms }, .awake) catch {};
+                }
+                try ctx.res.send(200, "text/plain", "ok");
+            }
+        };
+        const fds = try newSocketPair();
+        defer _ = c.close(fds[1]);
+        var srv: Server = .{
+            .io = testing.io,
+            .gpa = testing.allocator,
+            .handler = SlowHandler.handle,
+            .config = .{ .idle_timeout_ms = 220 },
+        };
+        const th = try std.Thread.spawn(.{}, serveRawH2OnFd, .{ &srv, fds[0] });
+        defer {
+            srv.requestStop();
+            th.join();
+        }
+        var rbuf: [4096]u8 = undefined;
+        var wbuf: [4096]u8 = undefined;
+        var reader = peerStream(fds[1]).reader(testing.io, &rbuf);
+        var writer = peerStream(fds[1]).writer(testing.io, &wbuf);
+        try rawHandshake(&reader.interface, &writer.interface);
+
+        var req1: std.ArrayList(u8) = .empty;
+        defer req1.deinit(testing.allocator);
+        try hpack.Encoder.encodeRequest(testing.allocator, &req1, "GET", "https", "/slow", "example.com", &.{});
+        try writeFrame(&writer.interface, .headers, flag_end_headers | flag_end_stream, 1, req1.items);
+
+        // Wait for stream 1 response (~150ms -> recycleStream refreshes last_activity_ns).
+        while (true) {
+            var f = try readFrameAlloc(testing.allocator, &reader.interface);
+            const done = f.header.sid == 1 and (f.header.flags & flag_end_stream != 0);
+            f.deinit(testing.allocator);
+            if (done) break;
+        }
+        // Sleep 120ms (~270ms since t=0, well past original 220ms deadline, but only
+        // ~120ms since recycleStream < 220ms). Connection must still be alive.
+        Io.sleep(testing.io, .{ .nanoseconds = 120 * std.time.ns_per_ms }, .awake) catch {};
+        var req2: std.ArrayList(u8) = .empty;
+        defer req2.deinit(testing.allocator);
+        try hpack.Encoder.encodeRequest(testing.allocator, &req2, "GET", "https", "/fast", "example.com", &.{});
+        try writeFrame(&writer.interface, .headers, flag_end_headers | flag_end_stream, 3, req2.items);
+
+        var saw_s3_end = false;
+        while (!saw_s3_end) {
+            var f = try readFrameAlloc(testing.allocator, &reader.interface);
+            defer f.deinit(testing.allocator);
+            try testing.expect(f.header.ftype != .goaway);
+            if (f.header.sid == 3 and (f.header.flags & flag_end_stream != 0)) saw_s3_end = true;
+        }
+    }
+
+    // 2. `early_closed` trailing HEADERS without END_STREAM returns PROTOCOL_ERROR and charges reset flood.
+    {
+        const EarlyHandler = struct {
+            fn handle(ctx: *types.Context) anyerror!void {
+                try ctx.res.send(200, "text/plain", "done");
+            }
+        };
+        const fds = try newSocketPair();
+        defer _ = c.close(fds[1]);
+        var srv: Server = .{
+            .io = testing.io,
+            .gpa = testing.allocator,
+            .handler = EarlyHandler.handle,
+            .config = .{
+                .max_stream_resets_per_window = 2,
+                .stream_reset_window_ms = 10_000,
+                .max_control_frames_per_window = 50,
+            },
+        };
+        const th = try std.Thread.spawn(.{}, serveRawH2OnFd, .{ &srv, fds[0] });
+        defer {
+            srv.requestStop();
+            th.join();
+        }
+        var rbuf: [4096]u8 = undefined;
+        var wbuf: [4096]u8 = undefined;
+        var reader = peerStream(fds[1]).reader(testing.io, &rbuf);
+        var writer = peerStream(fds[1]).writer(testing.io, &wbuf);
+        try rawHandshake(&reader.interface, &writer.interface);
+
+        var req_blk: std.ArrayList(u8) = .empty;
+        defer req_blk.deinit(testing.allocator);
+        try hpack.Encoder.encodeRequest(testing.allocator, &req_blk, "POST", "https", "/early", "example.com", &.{});
+        var tr_blk: std.ArrayList(u8) = .empty;
+        defer tr_blk.deinit(testing.allocator);
+        try hpack.Encoder.encodeTrailers(testing.allocator, &tr_blk, &.{.{ .name = "x-tr", .value = "1" }});
+
+        // Open 3 early-closed streams (1, 3, 5) and send one non-END_STREAM trailing
+        // HEADERS on each: every one must hit `was_early_closed`, emit RST_STREAM(PROTOCOL_ERROR),
+        // and charge `recordServerResetFlood` until the 3rd trips GOAWAY(ENHANCE_YOUR_CALM).
+        var proto_rst_count: usize = 0;
+        var saw_calm = false;
+        for ([_]u31{ 1, 3, 5 }) |sid| {
+            try writeFrame(&writer.interface, .headers, flag_end_headers, sid, req_blk.items);
+            while (true) {
+                var f = try readFrameAlloc(testing.allocator, &reader.interface);
+                const done = f.header.sid == sid and (f.header.flags & flag_end_stream != 0);
+                f.deinit(testing.allocator);
+                if (done) break;
+            }
+            Io.sleep(testing.io, .{ .nanoseconds = 15 * std.time.ns_per_ms }, .awake) catch {};
+            try writeFrame(&writer.interface, .headers, flag_end_headers, sid, tr_blk.items);
+            while (true) {
+                var f = try readFrameAlloc(testing.allocator, &reader.interface);
+                defer f.deinit(testing.allocator);
+                if (f.header.ftype == .rst_stream and f.header.sid == sid) {
+                    try testing.expectEqual(@backingInt(ErrorCode.protocol_error), std.mem.readInt(u32, f.payload[0..4], .big));
+                    proto_rst_count += 1;
+                    if (sid < 5) break;
+                }
+                if (f.header.ftype == .goaway) {
+                    try testing.expectEqual(@backingInt(ErrorCode.enhance_your_calm), std.mem.readInt(u32, f.payload[4..8], .big));
+                    saw_calm = true;
+                    break;
+                }
+            }
+        }
+        try testing.expectEqual(@as(usize, 3), proto_rst_count);
+        try testing.expect(saw_calm);
+    }
+
+    // 3. Plain CONNECT requires `host:port` `:authority` in `buildRequestEx`.
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const no_port = [_]hpack.Header{
+            .{ .name = ":method", .value = "CONNECT" },
+            .{ .name = ":authority", .value = "proxy.example" },
+        };
+        try testing.expectError(error.BadRequest, buildRequestEx(arena.allocator(), &no_port, true));
+
+        const with_port = [_]hpack.Header{
+            .{ .name = ":method", .value = "CONNECT" },
+            .{ .name = ":authority", .value = "proxy.example:443" },
+        };
+        const req = try buildRequestEx(arena.allocator(), &with_port, true);
+        try testing.expectEqualStrings("proxy.example:443", req.authority);
     }
 }

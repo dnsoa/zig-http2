@@ -313,7 +313,9 @@ pub const Stream = struct {
         if (self.local_closed.load(.acquire)) return error.StreamClosed;
 
         var total_len: usize = 0;
-        for (slices) |s| total_len += s.len;
+        for (slices) |s| {
+            total_len = std.math.add(usize, total_len, s.len) catch return error.WriteFailed;
+        }
         if (total_len == 0) {
             if (end_stream) {
                 var idx0: usize = 0;
@@ -695,33 +697,39 @@ pub const Stream = struct {
         // Wake local waiters and immediately reclaim unread buffers/flow-control
         // credit before writing RST_STREAM(CANCEL) so slow callers calling
         // cancel() do not pin connection receive window or memory until close().
-        const owed = self.abortLocal();
+        const res = self.abortLocal();
         c.noteEnd(self, true, true); // reset closes both directions
         if (c.dead.load(.acquire)) return error.ConnectionClosed;
-        if (owed > 0) {
-            const conn_amt = c.creditConn(owed, true);
+        if (res.owed > 0) {
+            const conn_amt = c.creditConn(res.owed, true);
             c.writeWindowUpdates(conn_amt, 0, 0);
         }
-        var p: [4]u8 = undefined;
-        std.mem.writeInt(u32, &p, @backingInt(p2.ErrorCode.cancel), .big);
-        try c.writeFrame(.rst_stream, 0, self.id, &p);
+        if (res.send_rst) {
+            var p: [4]u8 = undefined;
+            std.mem.writeInt(u32, &p, @backingInt(p2.ErrorCode.cancel), .big);
+            try c.writeFrame(.rst_stream, 0, self.id, &p);
+        }
     }
 
     /// Marks the stream locally cancelled, releases any unread queued items/rx_buf,
     /// and wakes blocked readers (`recv_cond`) and senders (`aborted` + `send_cond`).
-    /// Returns the unconsumed flow-control cost owed back to `conn_recv_window`.
+    /// Returns the unconsumed flow-control cost owed back to `conn_recv_window` and
+    /// whether a wire `RST_STREAM(CANCEL)` still needs to be emitted (false if
+    /// already cancelled, reset, GOAWAY-refused, or fully closed).
     /// Touches no wire; idempotent and callable from any thread.
-    fn abortLocal(self: *Stream) u32 {
+    fn abortLocal(self: *Stream) struct { owed: u32, send_rst: bool } {
         const c = self.client;
         self.aborted.store(true, .release);
         self.recv_mu.lockUncancelable(c.io);
+        const already_closed = self.cancelled or self.reset != null or self.goaway_refused or
+            (self.remote_closed and self.local_closed.load(.acquire));
         self.cancelled = true;
         const owed = self.unconsumedFcCost();
         self.freeQueued(c.gpa);
         self.recv_cond.broadcast(c.io);
         self.recv_mu.unlock(c.io);
         c.wakeStreamSender(self);
-        return owed;
+        return .{ .owed = owed, .send_rst = !already_closed };
     }
 
     /// Releases the stream: deregisters it from the client and frees it.
@@ -794,9 +802,14 @@ pub const Stream = struct {
 };
 
 const HtsUpdate = frame_writer.HtsUpdate;
+const CancelledSlot = struct { sid: u31 = 0, recv_window: i64 = 0 };
 const op_wait_bit: u32 = 1 << 30;
 const op_sealed_bit: u32 = 1 << 31;
 const op_count_mask: u32 = ~(op_wait_bit | op_sealed_bit);
+
+fn clampAwakeNs64(ns: i96) i64 {
+    return @intCast(std.math.clamp(ns, 0, std.math.maxInt(i64)));
+}
 
 pub const Client = struct {
     pub const Config = ClientConfig;
@@ -851,6 +864,13 @@ pub const Client = struct {
 
     streams_mu: Io.Mutex = .init,
     streams: std.AutoHashMapUnmanaged(u31, *Stream) = .empty,
+    /// Bounded ring of recently closed locally-cancelled streams whose remote
+    /// half had not ended yet, retaining their remaining `recv_window` so
+    /// in-flight `DATA` after `s.cancel(); s.close();` is silently ignored
+    /// within window (RFC 9113 §5.1) instead of emitting `RST_STREAM(STREAM_CLOSED)`
+    /// or charging `FloodGuard`. Guarded by `streams_mu`.
+    recently_cancelled: [64]CancelledSlot = @splat(.{}),
+    recently_cancelled_pos: usize = 0,
 
     /// Lock-free active user op counter + `deinit` wait/seal state (#46):
     ///   bits 0..29 : active in-flight op count
@@ -873,6 +893,12 @@ pub const Client = struct {
     keepalive_time_ms: std.atomic.Value(u64) = .init(0),
     keepalive_timeout_ms: std.atomic.Value(u64) = .init(0),
     ping_outstanding: std.atomic.Value(bool) = .init(false),
+    /// Monotonic awake timestamps (ns clamped to `i64`) anchoring keepalive idle
+    /// (`last_rx_ns`, advanced only on substantive RX / matched ACKs) and active
+    /// keepalive probe reply timeout (`ping_sent_ns`) so low-frequency non-substantive
+    /// frames (`PRIORITY`, unknown, unsolicited ACKs) cannot reset keepalive timers.
+    last_rx_ns: std.atomic.Value(i64) = .init(0),
+    ping_sent_ns: std.atomic.Value(i64) = .init(0),
     /// Count of client-initiated keepalive PINGs awaiting matching `PING(ACK)`.
     unacked_ka_pings: std.atomic.Value(u32) = .init(0),
     /// Unacknowledged client `SETTINGS` frames sent (initialized to 1 for initial
@@ -961,6 +987,7 @@ pub const Client = struct {
         const mfs = p2.clampMaxFrameSize(cfg.max_frame_size);
         var dec = hpack.Decoder.init(gpa, cfg.max_decoder_table_size);
         dec.max_list_size = cfg.max_header_list_size;
+        const init_now_ns = clampAwakeNs64(Io.Timestamp.now(io, .awake).nanoseconds);
         self.* = .{
             .io = io,
             .gpa = gpa,
@@ -979,6 +1006,7 @@ pub const Client = struct {
             .conn_recv_window = cwnd,
             .keepalive_time_ms = .init(cfg.keepalive_time_ms),
             .keepalive_timeout_ms = .init(cfg.keepalive_timeout_ms),
+            .last_rx_ns = .init(init_now_ns),
         };
         const fw = self.writer();
         errdefer {
@@ -1033,8 +1061,19 @@ pub const Client = struct {
     /// disables keepalive; `timeout_ms == 0` falls back to `time_ms`.
     pub fn setKeepalive(self: *Client, time_ms: u64, timeout_ms: u64) void {
         self.keepalive_timeout_ms.store(timeout_ms, .release);
+        if (time_ms == 0) {
+            self.ping_outstanding.store(false, .release);
+            self.unacked_ka_pings.store(0, .release);
+        } else if (!self.ping_outstanding.load(.acquire)) {
+            self.last_rx_ns.store(clampAwakeNs64(Io.Timestamp.now(self.io, .awake).nanoseconds), .release);
+        }
         self.keepalive_time_ms.store(time_ms, .release);
         self.wakeReader(true);
+    }
+
+    fn noteSubstantiveRx(self: *Client) void {
+        self.last_rx_ns.store(clampAwakeNs64(Io.Timestamp.now(self.io, .awake).nanoseconds), .release);
+        self.ping_outstanding.store(false, .release);
     }
 
     fn hasGoaway(self: *const Client) bool {
@@ -1491,8 +1530,8 @@ pub const Client = struct {
             }
             if (!self.peerSupportsExtendedConnect()) return error.ExtendedConnectUnsupported;
         } else if (is_plain_connect) {
-            // RFC 9113 §8.5: standard CONNECT requires valid `:authority` and omits `:scheme`/`:path`.
-            if (!p2.isValidAuthority(head.authority) or head.path.len != 0) {
+            // RFC 9113 §8.5: standard CONNECT requires `host:port` `:authority` and omits `:scheme`/`:path`.
+            if (!p2.isValidConnectAuthority(head.authority) or head.path.len != 0) {
                 return error.InvalidConnectRequest;
             }
         }
@@ -1738,6 +1777,15 @@ pub const Client = struct {
             return;
         }
         if (self.streams.fetchRemove(sid)) |kv| {
+            kv.value.recv_mu.lockUncancelable(self.io);
+            const record_cancel = kv.value.cancelled and !kv.value.remote_closed and
+                kv.value.reset == null and !kv.value.goaway_refused and kv.value.recv_window > 0;
+            const rem_win = kv.value.recv_window;
+            kv.value.recv_mu.unlock(self.io);
+            if (record_cancel) {
+                self.recently_cancelled[self.recently_cancelled_pos] = .{ .sid = sid, .recv_window = rem_win };
+                self.recently_cancelled_pos = (self.recently_cancelled_pos + 1) % self.recently_cancelled.len;
+            }
             self.streams_mu.unlock(self.io);
             self.send_mu.lockUncancelable(self.io);
             self.sched.leaveAndWake(self.io, kv.value, self.conn_send_window);
@@ -1917,16 +1965,16 @@ pub const Client = struct {
         switch (fh.ftype) {
             .settings => {
                 if (fh.flags & p2.flag_ack == 0) {
-                    self.ping_outstanding.store(false, .release);
                     if (!is_initial_settings and self.recordControlFlood()) {
                         self.sendGoaway(.enhance_your_calm);
                         return error.ProtocolError;
                     }
+                    self.noteSubstantiveRx();
                     const hts_update = try self.applyPeerSettings(payload);
                     try self.ackPeerSettings(hts_update);
                 } else if (self.unacked_settings_sent > 0) {
                     self.unacked_settings_sent -= 1;
-                    self.ping_outstanding.store(false, .release);
+                    self.noteSubstantiveRx();
                 } else if (self.recordControlFlood()) {
                     self.sendGoaway(.enhance_your_calm);
                     return error.ProtocolError;
@@ -1934,25 +1982,23 @@ pub const Client = struct {
             },
             .ping => {
                 if (fh.flags & p2.flag_ack == 0) {
-                    self.ping_outstanding.store(false, .release);
                     if (self.recordControlFlood()) {
                         self.sendGoaway(.enhance_your_calm);
                         return error.ProtocolError;
                     }
+                    self.noteSubstantiveRx();
                     try self.writeFrame(.ping, p2.flag_ack, 0, payload);
                 } else if (self.consumeKaPingAck(payload)) {
-                    self.ping_outstanding.store(false, .release);
+                    self.noteSubstantiveRx();
                 } else if (self.recordControlFlood()) {
                     self.sendGoaway(.enhance_your_calm);
                     return error.ProtocolError;
                 }
             },
             .window_update => {
-                self.ping_outstanding.store(false, .release);
                 try self.handleWindowUpdate(fh.sid, payload);
             },
             .goaway => {
-                self.ping_outstanding.store(false, .release);
                 if (payload.len < 8) {
                     self.sendGoaway(.protocol_error);
                     self.kill();
@@ -1964,56 +2010,72 @@ pub const Client = struct {
                 // (RFC 9113 §6.8) and publish atomically so concurrent goAway()
                 // calls never race with a second GOAWAY frame.
                 const prev = self.goaway_state.load(.monotonic);
-                const last_id: u31 = if ((prev >> 63) != 0)
-                    @min(@as(u31, @intCast((prev >> 32) & 0x7fff_ffff)), raw_last_id)
-                else
-                    raw_last_id;
+                const had_prev = (prev >> 63) != 0;
+                const prev_last_id: u31 = @intCast((prev >> 32) & 0x7fff_ffff);
+                const last_id: u31 = if (had_prev) @min(prev_last_id, raw_last_id) else raw_last_id;
+                if (had_prev and self.recordControlFlood()) {
+                    self.sendGoaway(.enhance_your_calm);
+                    return error.ProtocolError;
+                }
                 const packed_state: u64 = (@as(u64, 1) << 63) | (@as(u64, last_id) << 32) | @as(u64, code);
                 self.goaway_state.store(packed_state, .release);
-                // Refuse only streams the peer will not process (id > last_id):
-                // one Event.goaway, then the stream ends — safe to retry. Streams
-                // <= last_id keep receiving. Do NOT kill: teardown happens when
-                // the transport actually closes (reader hits EOF -> kill).
-                self.streams_mu.lockUncancelable(self.io);
-                var it = self.streams.valueIterator();
-                while (it.next()) |sp| {
-                    const s = sp.*;
-                    if (s.id > last_id) {
-                        s.aborted.store(true, .release);
-                        s.recv_mu.lockUncancelable(self.io);
-                        s.goaway_refused = true;
-                        s.recv_cond.broadcast(self.io);
-                        s.recv_mu.unlock(self.io);
-                        self.wakeStreamSender(s); // release refused sender (`streams_mu -> send_mu`)
-                        self.noteEnd(s, true, true); // refused: frees its slot
+                if (!had_prev or last_id < prev_last_id) {
+                    self.noteSubstantiveRx();
+                    // Refuse only streams the peer will not process (id > last_id):
+                    // one Event.goaway, then the stream ends — safe to retry. Streams
+                    // <= last_id keep receiving. Do NOT kill: teardown happens when
+                    // the transport actually closes (reader hits EOF -> kill).
+                    self.streams_mu.lockUncancelable(self.io);
+                    var it = self.streams.valueIterator();
+                    while (it.next()) |sp| {
+                        const s = sp.*;
+                        if (s.id > last_id) {
+                            s.aborted.store(true, .release);
+                            s.recv_mu.lockUncancelable(self.io);
+                            s.goaway_refused = true;
+                            s.recv_cond.broadcast(self.io);
+                            s.recv_mu.unlock(self.io);
+                            self.wakeStreamSender(s); // release refused sender (`streams_mu -> send_mu`)
+                            self.noteEnd(s, true, true); // refused: frees its slot
+                        }
                     }
+                    self.streams_mu.unlock(self.io);
+                    self.wakeAdmit(); // and a blocked openStream
                 }
-                self.streams_mu.unlock(self.io);
-                self.wakeAdmit(); // and a blocked openStream
             },
             .rst_stream => {
-                self.ping_outstanding.store(false, .release);
                 // RFC 9113 §6.4: RST_STREAM on an idle stream is a connection PROTOCOL_ERROR.
                 if (self.isIdleStream(fh.sid)) {
                     self.sendGoaway(.protocol_error);
                     return error.ProtocolError;
                 }
                 const code: u32 = if (payload.len >= 4) std.mem.readInt(u32, payload[0..4], .big) else 0;
+                var transitioned = false;
                 self.streams_mu.lockUncancelable(self.io);
                 if (self.streams.get(fh.sid)) |st| {
-                    st.aborted.store(true, .release);
                     st.recv_mu.lockUncancelable(self.io);
-                    st.reset = code;
-                    st.recv_cond.broadcast(self.io);
-                    st.recv_mu.unlock(self.io);
-                    self.wakeStreamSender(st); // wake only this stream's sender (`O(1)`)
-                    self.noteEnd(st, true, true); // reset frees its slot
+                    if (st.reset == null and !st.cancelled and !st.goaway_refused and !(st.remote_closed and st.local_closed.load(.acquire))) {
+                        st.aborted.store(true, .release);
+                        st.reset = code;
+                        st.recv_cond.broadcast(self.io);
+                        st.recv_mu.unlock(self.io);
+                        self.wakeStreamSender(st); // wake only this stream's sender (`O(1)`)
+                        self.noteEnd(st, true, true); // reset frees its slot
+                        transitioned = true;
+                    } else {
+                        st.recv_mu.unlock(self.io);
+                    }
                 }
                 self.streams_mu.unlock(self.io);
-                self.wakeAdmit();
+                if (transitioned) {
+                    self.noteSubstantiveRx();
+                    self.wakeAdmit();
+                } else if (self.recordControlFlood()) {
+                    self.sendGoaway(.enhance_your_calm);
+                    return error.ProtocolError;
+                }
             },
             .headers => {
-                self.ping_outstanding.store(false, .release);
                 const frag = stripHeaderPadding(fh, payload) orelse {
                     self.sendGoaway(.protocol_error);
                     self.kill();
@@ -2059,7 +2121,6 @@ pub const Client = struct {
                 try self.deliver(fh.sid, .{ .headers = qh }, &[_]u8{}, fh.flags & p2.flag_end_stream != 0);
             },
             .data => {
-                self.ping_outstanding.store(false, .release);
                 // Flow control counts the whole frame (pad octet + data + pad).
                 // We credit it only when the caller consumes the DATA (see
                 // readEvent / readBody) so an unread stream backpressures the peer.
@@ -2155,24 +2216,19 @@ pub const Client = struct {
             s.recv_mu.lockUncancelable(self.io);
             if (s.reset != null or s.cancelled or s.goaway_refused) {
                 var flood_charge = false;
-                var send_fc_rst = false;
                 if (kind == .headers) {
                     flood_charge = true;
                 } else {
-                    // RFC 9113 §5.1 / §6.9: in-flight DATA sent before the peer
+                    // RFC 9113 §5.1 / §6.4 / §6.9: in-flight DATA sent before the peer
                     // processes our RST_STREAM is valid up to the stream's
                     // advertised `recv_window` (and before remote `END_STREAM`).
-                    // Only charge FloodGuard for post-EOF or over-window DATA so
-                    // cancelling concurrent downloads never tears down healthy streams.
+                    // Only charge FloodGuard for post-EOF or over-window DATA without
+                    // emitting a redundant second RST_STREAM on an already-reset stream.
                     if (s.remote_closed) {
                         flood_charge = true;
                     } else {
-                        const was_nonneg = s.recv_window >= 0;
                         s.recv_window -= @as(i64, fc_cost);
-                        if (s.recv_window < 0) {
-                            flood_charge = true;
-                            if (was_nonneg) send_fc_rst = true;
-                        }
+                        if (s.recv_window < 0) flood_charge = true;
                         if (end_stream) s.remote_closed = true;
                     }
                 }
@@ -2182,11 +2238,6 @@ pub const Client = struct {
                 if (fc_cost > 0) {
                     const conn_amt = self.creditConn(fc_cost, false);
                     self.writeWindowUpdates(conn_amt, 0, 0);
-                }
-                if (send_fc_rst) {
-                    var p: [4]u8 = undefined;
-                    std.mem.writeInt(u32, &p, @backingInt(p2.ErrorCode.flow_control_error), .big);
-                    self.writeFrame(.rst_stream, 0, sid, &p) catch {};
                 }
                 if (flood_charge and self.recordControlFlood()) {
                     self.sendGoaway(.enhance_your_calm);
@@ -2314,7 +2365,27 @@ pub const Client = struct {
             s.recv_mu.unlock(self.io);
             if (end_stream) self.noteEnd(s, false, true); // remote half-closed
             self.streams_mu.unlock(self.io);
+            if (is_headers or bytes.len > 0 or end_stream) {
+                self.noteSubstantiveRx();
+            }
         } else {
+            var matched_cancel = false;
+            var cancel_over_window = false;
+            if (kind == .data) {
+                for (&self.recently_cancelled) |*slot| {
+                    if (slot.sid == sid) {
+                        matched_cancel = true;
+                        slot.recv_window -= @as(i64, fc_cost);
+                        if (slot.recv_window < 0) {
+                            cancel_over_window = true;
+                            slot.* = .{};
+                        } else if (end_stream) {
+                            slot.* = .{};
+                        }
+                        break;
+                    }
+                }
+            }
             self.streams_mu.unlock(self.io);
             const idle = self.isIdleStream(sid);
             if (kind == .headers) {
@@ -2331,6 +2402,20 @@ pub const Client = struct {
                     self.sendGoaway(.enhance_your_calm);
                     return error.ProtocolError;
                 }
+            } else if (matched_cancel) {
+                // RFC 9113 §5.1 / §6.9: silently discard in-flight DATA arriving
+                // within the cancelled stream's remaining recv_window without
+                // emitting RST_STREAM(STREAM_CLOSED) or charging FloodGuard;
+                // over-window DATA charges FloodGuard (no duplicate RST_STREAM).
+                if (fc_cost > 0) {
+                    const conn_amt = self.creditConn(fc_cost, false);
+                    self.writeWindowUpdates(conn_amt, 0, 0);
+                }
+                if (cancel_over_window and self.recordControlFlood()) {
+                    self.sendGoaway(.enhance_your_calm);
+                    return error.ProtocolError;
+                }
+                return;
             } else {
                 // DATA on an idle stream (even push id or >= next_id) is a
                 // connection PROTOCOL_ERROR (RFC 9113 §5.1).
@@ -2467,6 +2552,7 @@ pub const Client = struct {
         }
         var conn_overflow = false;
         var overflow_sid: ?u31 = null;
+        var updated_window = false;
         {
             self.streams_mu.lockUncancelable(self.io);
             defer self.streams_mu.unlock(self.io);
@@ -2479,6 +2565,7 @@ pub const Client = struct {
                         conn_overflow = true;
                     } else {
                         self.conn_send_window += incr;
+                        updated_window = true;
                         if (self.conn_send_window > 0) {
                             self.send_cond.broadcast(self.io);
                             self.sched.wakeNext(self.io, self.conn_send_window);
@@ -2497,6 +2584,7 @@ pub const Client = struct {
                             self.wakeStreamSenderLocked(st);
                         } else {
                             st.send_window += incr;
+                            updated_window = true;
                             if (st.send_window > 0) st.send_cond.broadcast(self.io);
                         }
                     }
@@ -2513,6 +2601,9 @@ pub const Client = struct {
         if (conn_overflow) {
             self.sendGoaway(.flow_control_error);
             return error.FlowControlError;
+        }
+        if (updated_window) {
+            self.noteSubstantiveRx();
         }
         // Send the reset outside streams_mu/send_mu: writeFrame takes write_mu,
         // and openStream takes write_mu -> streams_mu, so holding streams_mu
@@ -2642,9 +2733,10 @@ pub const Client = struct {
 
     fn readContinuations(self: *Client, sid: u31, block: *std.ArrayList(u8)) !void {
         var frames: usize = 0;
+        const block_start_ns: i96 = Io.Timestamp.now(self.io, .awake).nanoseconds;
         while (true) {
             var hb: [9]u8 = undefined;
-            try self.readBytesBounded(&hb);
+            try self.readBytesBoundedSince(&hb, block_start_ns);
             const cf = p2.parseHeader(&hb);
             if (cf.ftype != .continuation or cf.sid != sid) {
                 // A header block must not be interleaved with any other frame
@@ -2672,7 +2764,7 @@ pub const Client = struct {
                 try block.ensureUnusedCapacity(self.gpa, cf.length);
                 const prev_len = block.items.len;
                 const dst = block.addManyAsSliceAssumeCapacity(cf.length);
-                self.readBytesBounded(dst) catch |err| {
+                self.readBytesBoundedSince(dst, block_start_ns) catch |err| {
                     block.items.len = prev_len;
                     return err;
                 };
@@ -2688,7 +2780,7 @@ pub const Client = struct {
     /// #40). Only returns `.dead` once the connection is dead (`deinit`, `kill`,
     /// or keepalive timeout expiry), or `.canceled` when `readVec` completes.
     fn keepaliveAndStopWaiter(self: *Client, mid_frame: bool, initial_start_ns: i96) ReaderWake {
-        var wait_start_ns = initial_start_ns;
+        var mid_start_ns = initial_start_ns;
         var prev_ka_time: u64 = self.keepalive_time_ms.load(.acquire);
         while (true) {
             var should_send_ping = false;
@@ -2714,19 +2806,30 @@ pub const Client = struct {
                     continue;
                 }
 
+                const now_ns = Io.Timestamp.now(self.io, .awake).nanoseconds;
                 if (prev_ka_time == 0) {
                     // Keepalive was just enabled: anchor the window from now so a
                     // connection that sat idle with keepalive disabled is not killed.
-                    wait_start_ns = Io.Timestamp.now(self.io, .awake).nanoseconds;
+                    mid_start_ns = now_ns;
+                    self.last_rx_ns.store(clampAwakeNs64(now_ns), .release);
                 }
                 prev_ka_time = ka_time;
 
                 const stall_ms = if (ka_to != 0) ka_to else ka_time;
-                const waiting_reply = mid_frame or self.ping_outstanding.load(.acquire);
+                const ping_out = self.ping_outstanding.load(.acquire);
+                const waiting_reply = mid_frame or ping_out;
                 const target_ms: u64 = if (waiting_reply) stall_ms else ka_time;
                 const limit_ns: i96 = @as(i96, target_ms) * std.time.ns_per_ms;
-                const now_ns = Io.Timestamp.now(self.io, .awake).nanoseconds;
-                const elapsed_ns = now_ns - wait_start_ns;
+                const anchor_ns: i96 = if (mid_frame)
+                    mid_start_ns
+                else if (ping_out) blk: {
+                    const ps = self.ping_sent_ns.load(.acquire);
+                    break :blk if (ps > 0) @as(i96, ps) else mid_start_ns;
+                } else blk: {
+                    const rx = self.last_rx_ns.load(.acquire);
+                    break :blk if (rx > 0) @as(i96, rx) else mid_start_ns;
+                };
+                const elapsed_ns = now_ns - anchor_ns;
 
                 if (elapsed_ns < limit_ns) {
                     const rem_ns = limit_ns - elapsed_ns;
@@ -2739,7 +2842,7 @@ pub const Client = struct {
                     if (self.dead.load(.acquire)) return .dead;
                     // Reconfigured via setKeepalive: adjust timer in place without cancelling readVec.
                     if (self.ka_gen != seen_gen and !mid_frame and !self.ping_outstanding.load(.acquire)) {
-                        wait_start_ns = Io.Timestamp.now(self.io, .awake).nanoseconds;
+                        self.last_rx_ns.store(clampAwakeNs64(Io.Timestamp.now(self.io, .awake).nanoseconds), .release);
                     }
                     continue;
                 }
@@ -2747,10 +2850,11 @@ pub const Client = struct {
                 if (waiting_reply) {
                     should_kill = true;
                 } else {
-                    // Arm `ping_outstanding` BEFORE flushing the PING onto the
-                    // wire so neither an instant localhost PING(ACK) nor a
-                    // concurrent `setKeepalive(0, 0)` can be overwritten when
+                    // Arm `ping_outstanding` and `ping_sent_ns` BEFORE flushing the
+                    // PING onto the wire so neither an instant localhost PING(ACK)
+                    // nor a concurrent `setKeepalive(0, 0)` can be overwritten when
                     // `writeFrame` returns.
+                    self.ping_sent_ns.store(clampAwakeNs64(now_ns), .release);
                     self.ping_outstanding.store(true, .release);
                     _ = self.unacked_ka_pings.fetchAdd(1, .acq_rel);
                     should_send_ping = true;
@@ -2767,16 +2871,15 @@ pub const Client = struct {
                     self.kill();
                     return .dead;
                 };
-                wait_start_ns = Io.Timestamp.now(self.io, .awake).nanoseconds;
+                self.ping_sent_ns.store(clampAwakeNs64(Io.Timestamp.now(self.io, .awake).nanoseconds), .release);
             }
         }
     }
 
-    /// Reads `dst` incrementally while keepalive stall timeouts and teardown
-    /// are handled by `keepaliveAndStopWaiter` without cancelling live reads (#40).
-    fn readBytesBounded(self: *Client, dst: []u8) !void {
+    /// Reads `dst` under a cumulative keepalive stall deadline anchored at
+    /// `deadline_start_ns` (never reset per partial chunk, defeating 1-byte trickles).
+    fn readBytesBoundedSince(self: *Client, dst: []u8, deadline_start_ns: i96) !void {
         var got: usize = 0;
-        var last_progress_ns: i96 = Io.Timestamp.now(self.io, .awake).nanoseconds;
         while (got < dst.len) {
             const avail = self.r.buffered();
             if (avail.len > 0) {
@@ -2784,39 +2887,45 @@ pub const Client = struct {
                 @memcpy(dst[got..][0..take], avail[0..take]);
                 self.r.toss(take);
                 got += take;
-                last_progress_ns = Io.Timestamp.now(self.io, .awake).nanoseconds;
                 continue;
             }
             if (self.dead.load(.acquire)) return error.ConnectionClosed;
-            const n = try self.waitReadChunk(dst[got..], true, last_progress_ns);
+            const n = try self.waitReadChunk(dst[got..], true, deadline_start_ns);
             if (n == 0) return error.EndOfStream;
             got += n;
-            last_progress_ns = Io.Timestamp.now(self.io, .awake).nanoseconds;
         }
+    }
+
+    /// Reads `dst` incrementally while keepalive stall timeouts and teardown
+    /// are handled by `keepaliveAndStopWaiter` without cancelling live reads (#40).
+    fn readBytesBounded(self: *Client, dst: []u8) !void {
+        return self.readBytesBoundedSince(dst, Io.Timestamp.now(self.io, .awake).nanoseconds);
     }
 
     /// Reads the next 9-byte frame header without 50 ms polling or live-read
     /// cancellation (#40): `keepaliveAndStopWaiter` emits keepalive PINGs and
     /// tracks reconfiguration in place while `readVec` stays uninterrupted;
     /// `readVec` is only cancelled when the connection is already dead.
+    /// Once the first header byte arrives, the mid-header stall deadline is
+    /// anchored once and never reset on subsequent bytes.
     fn readFrameHeader(self: *Client, hb: *[9]u8) !void {
         var got: usize = 0;
-        var wait_start_ns: i96 = Io.Timestamp.now(self.io, .awake).nanoseconds;
+        var mid_start_ns: i96 = Io.Timestamp.now(self.io, .awake).nanoseconds;
         while (got < hb.len) {
             const avail = self.r.buffered();
             if (avail.len > 0) {
+                if (got == 0) mid_start_ns = Io.Timestamp.now(self.io, .awake).nanoseconds;
                 const take = @min(avail.len, hb.len - got);
                 @memcpy(hb[got..][0..take], avail[0..take]);
                 self.r.toss(take);
                 got += take;
-                wait_start_ns = Io.Timestamp.now(self.io, .awake).nanoseconds;
                 continue;
             }
             if (self.dead.load(.acquire)) return error.ConnectionClosed;
-            const n = try self.waitReadChunk(hb[got..], got > 0, wait_start_ns);
+            const n = try self.waitReadChunk(hb[got..], got > 0, mid_start_ns);
             if (n == 0) return error.EndOfStream;
+            if (got == 0) mid_start_ns = Io.Timestamp.now(self.io, .awake).nanoseconds;
             got += n;
-            wait_start_ns = Io.Timestamp.now(self.io, .awake).nanoseconds;
         }
     }
 
@@ -4672,8 +4781,18 @@ test "client RSTs DATA on a closed stream and keeps the connection" {
     var asw = accepted.writer(io, &awbuf);
     try ctHandshake(&asr.interface, &asw.interface);
 
-    const s = try client.openStream(.{ .path = "/x" }, false);
-    s.close(); // sends RST(CANCEL), deregisters the stream; next_id is now 3
+    const s = try client.openStream(.{ .path = "/x" }, true);
+    // Peer resets stream 1 first (so peer knows stream 1 is closed), then caller
+    // deregisters it via `s.close()`. Late DATA on a peer-reset closed stream
+    // must still elicit RST_STREAM(STREAM_CLOSED) without killing the connection.
+    var rst_payload: [4]u8 = undefined;
+    std.mem.writeInt(u32, &rst_payload, @backingInt(p2.ErrorCode.cancel), .big);
+    try ctWrite(&asw.interface, .rst_stream, 0, 1, &rst_payload);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const ev = try s.readEvent(arena.allocator());
+    try testing.expect(ev == .rst);
+    s.close();
 
     try ctWrite(&asw.interface, .data, 0, 1, "xxxx");
     while (true) {
@@ -8552,27 +8671,23 @@ test "R2 Batch 1 client regressions: DATA precedes queued SETTINGS(ACK), trailer
         try testing.expectEqual(@as(usize, 0), wu_count);
         try testing.expect(!client.dead.load(.acquire));
 
-        // Next 6 over-window 1-byte DATA frames MUST emit RST_STREAM(FLOW_CONTROL_ERROR)
-        // and trip GOAWAY(ENHANCE_YOUR_CALM) still with 0 per-frame WINDOW_UPDATEs.
+        // Next 6 over-window 1-byte DATA frames MUST trip GOAWAY(ENHANCE_YOUR_CALM)
+        // without emitting a redundant second RST_STREAM or per-frame WINDOW_UPDATEs.
         for (0..6) |_| ctWrite(&asw.interface, .data, 0, 1, &one_b) catch break;
 
-        var saw_fc_rst = false;
+        var extra_rst_count: usize = 0;
         var saw_calm = false;
         while (!saw_calm) {
             var f = try ctRead(testing.allocator, &asr.interface);
             defer f.deinit(testing.allocator);
             if (f.hdr.ftype == .window_update and f.hdr.sid == 0) wu_count += 1;
-            if (f.hdr.ftype == .rst_stream and f.hdr.sid == 1) {
-                if (std.mem.readInt(u32, f.payload[0..4], .big) == @backingInt(p2.ErrorCode.flow_control_error)) {
-                    saw_fc_rst = true;
-                }
-            }
+            if (f.hdr.ftype == .rst_stream and f.hdr.sid == 1) extra_rst_count += 1;
             if (f.hdr.ftype == .goaway) {
                 try testing.expectEqual(@backingInt(p2.ErrorCode.enhance_your_calm), std.mem.readInt(u32, f.payload[4..8], .big));
                 saw_calm = true;
             }
         }
-        try testing.expect(saw_fc_rst);
+        try testing.expectEqual(@as(usize, 0), extra_rst_count);
         try testing.expectEqual(@as(usize, 0), wu_count);
     }
 
@@ -8625,5 +8740,316 @@ test "R2 Batch 1 client regressions: DATA precedes queued SETTINGS(ACK), trailer
                 saw_calm = true;
             }
         }
+    }
+}
+
+test "R2 Batch 2 client regressions: idempotent cancel, cancel+close ring, RST/GOAWAY flood, CONNECT port, and keepalive anchors" {
+    const io = testing.io;
+
+    // 1. Duplicate `Stream.cancel()` emits at most one RST_STREAM(CANCEL) and plain CONNECT requires port.
+    {
+        const addr = try net.IpAddress.parse("127.0.0.1", 0);
+        var srv = try addr.listen(io, .{ .mode = .stream, .reuse_address = true });
+        defer srv.deinit(io);
+        const port = srv.socket.address.ip4.port;
+        const caddr = try net.IpAddress.parse("127.0.0.1", port);
+        const cstream = try caddr.connect(io, .{ .mode = .stream });
+        defer cstream.close(io);
+        var accepted = try srv.accept(io);
+        defer accepted.close(io);
+
+        var crbuf: [8192]u8 = undefined;
+        var cwbuf: [8192]u8 = undefined;
+        var csr = cstream.reader(io, &crbuf);
+        var csw = cstream.writer(io, &cwbuf);
+        var client: Client = undefined;
+        try client.init(io, testing.allocator, &csr.interface, &csw.interface);
+        defer client.deinit();
+
+        var arbuf: [8192]u8 = undefined;
+        var awbuf: [4096]u8 = undefined;
+        var asr = accepted.reader(io, &arbuf);
+        var asw = accepted.writer(io, &awbuf);
+        try ctHandshake(&asr.interface, &asw.interface);
+
+        // Plain CONNECT without port is rejected locally; with port succeeds.
+        try testing.expectError(error.InvalidConnectRequest, client.openStream(.{
+            .method = "CONNECT",
+            .authority = "proxy.example",
+            .path = "",
+        }, false));
+        const sc = try client.openStream(.{
+            .method = "CONNECT",
+            .authority = "proxy.example:443",
+            .path = "",
+        }, false);
+        defer sc.close();
+
+        // Duplicate cancel() must only emit 1 RST_STREAM(CANCEL) for stream 1.
+        try sc.cancel();
+        try sc.cancel();
+        const fence = [_]u8{ 'c', 'a', 'n', 'c', 'e', 'l', '2', 'x' };
+        try ctWrite(&asw.interface, .ping, 0, 0, &fence);
+        var rst_count: usize = 0;
+        while (true) {
+            var f = try ctRead(testing.allocator, &asr.interface);
+            defer f.deinit(testing.allocator);
+            if (f.hdr.ftype == .rst_stream and f.hdr.sid == 1) rst_count += 1;
+            if (f.hdr.ftype == .ping and (f.hdr.flags & p2.flag_ack) != 0 and std.mem.eql(u8, f.payload, &fence)) break;
+        }
+        try testing.expectEqual(@as(usize, 1), rst_count);
+    }
+
+    // 2. `s.cancel(); s.close();` ring silently ignores in-window DATA (0 STREAM_CLOSED RSTs,
+    //    0 FloodGuard charges) and trips GOAWAY(ENHANCE_YOUR_CALM) on over-window DATA flood.
+    {
+        const addr = try net.IpAddress.parse("127.0.0.1", 0);
+        var srv = try addr.listen(io, .{ .mode = .stream, .reuse_address = true });
+        defer srv.deinit(io);
+        const port = srv.socket.address.ip4.port;
+        const caddr = try net.IpAddress.parse("127.0.0.1", port);
+        const cstream = try caddr.connect(io, .{ .mode = .stream });
+        defer cstream.close(io);
+        var accepted = try srv.accept(io);
+        defer accepted.close(io);
+
+        var crbuf: [8192]u8 = undefined;
+        var cwbuf: [8192]u8 = undefined;
+        var csr = cstream.reader(io, &crbuf);
+        var csw = cstream.writer(io, &cwbuf);
+        var client: Client = undefined;
+        try client.initWithConfig(io, testing.allocator, &csr.interface, &csw.interface, .{
+            .initial_window_size = 6,
+            .connection_window_size = 65535,
+            .max_control_frames_per_window = 4,
+            .control_frame_window_ms = 10_000,
+        });
+        defer client.deinit();
+
+        var arbuf: [8192]u8 = undefined;
+        var awbuf: [4096]u8 = undefined;
+        var asr = accepted.reader(io, &arbuf);
+        var asw = accepted.writer(io, &awbuf);
+        var pf: [p2.preface.len]u8 = undefined;
+        try asr.interface.readSliceAll(&pf);
+        var cs = try ctRead(testing.allocator, &asr.interface);
+        cs.deinit(testing.allocator);
+        try ctWrite(&asw.interface, .settings, 0, 0, "");
+        try ctWrite(&asw.interface, .settings, p2.flag_ack, 0, "");
+
+        const s1 = try client.openStream(.{ .method = "GET", .path = "/cancel-close" }, true);
+        try s1.cancel();
+        s1.close();
+
+        // 6 in-window 1-byte DATA frames after close() -> 0 STREAM_CLOSED RSTs, 0 WUs, stays alive.
+        const one_b = [_]u8{'k'};
+        for (0..6) |_| try ctWrite(&asw.interface, .data, 0, 1, &one_b);
+        const ping_fence = [_]u8{ 'r', 'i', 'n', 'g', 'o', 'k', '0', '1' };
+        try ctWrite(&asw.interface, .ping, 0, 0, &ping_fence);
+
+        var rst_cancel_count: usize = 0;
+        var rst_other_count: usize = 0;
+        var wu_count: usize = 0;
+        while (true) {
+            var f = try ctRead(testing.allocator, &asr.interface);
+            defer f.deinit(testing.allocator);
+            if (f.hdr.ftype == .window_update and f.hdr.sid == 0) wu_count += 1;
+            if (f.hdr.ftype == .rst_stream and f.hdr.sid == 1) {
+                const code = std.mem.readInt(u32, f.payload[0..4], .big);
+                if (code == @backingInt(p2.ErrorCode.cancel)) rst_cancel_count += 1 else rst_other_count += 1;
+            }
+            if (f.hdr.ftype == .ping and (f.hdr.flags & p2.flag_ack) != 0 and std.mem.eql(u8, f.payload, &ping_fence)) break;
+        }
+        try testing.expectEqual(@as(usize, 1), rst_cancel_count);
+        try testing.expectEqual(@as(usize, 0), rst_other_count);
+        try testing.expectEqual(@as(usize, 0), wu_count);
+        try testing.expect(!client.dead.load(.acquire));
+
+        // 6 over-window DATA frames trip GOAWAY(ENHANCE_YOUR_CALM).
+        for (0..6) |_| ctWrite(&asw.interface, .data, 0, 1, &one_b) catch break;
+        var saw_calm = false;
+        while (!saw_calm) {
+            var f = try ctRead(testing.allocator, &asr.interface);
+            defer f.deinit(testing.allocator);
+            if (f.hdr.ftype == .goaway) {
+                try testing.expectEqual(@backingInt(p2.ErrorCode.enhance_your_calm), std.mem.readInt(u32, f.payload[4..8], .big));
+                saw_calm = true;
+            }
+        }
+    }
+
+    // 3. Duplicate RST_STREAM preserves first error code and floods trip ENHANCE_YOUR_CALM;
+    //    repeated GOAWAY floods also trip ENHANCE_YOUR_CALM.
+    for ([_]bool{ true, false }) |test_rst| {
+        const addr = try net.IpAddress.parse("127.0.0.1", 0);
+        var srv = try addr.listen(io, .{ .mode = .stream, .reuse_address = true });
+        defer srv.deinit(io);
+        const port = srv.socket.address.ip4.port;
+        const caddr = try net.IpAddress.parse("127.0.0.1", port);
+        const cstream = try caddr.connect(io, .{ .mode = .stream });
+        defer cstream.close(io);
+        var accepted = try srv.accept(io);
+        defer accepted.close(io);
+
+        var crbuf: [8192]u8 = undefined;
+        var cwbuf: [8192]u8 = undefined;
+        var csr = cstream.reader(io, &crbuf);
+        var csw = cstream.writer(io, &cwbuf);
+        var client: Client = undefined;
+        try client.initWithConfig(io, testing.allocator, &csr.interface, &csw.interface, .{
+            .max_control_frames_per_window = 4,
+            .control_frame_window_ms = 10_000,
+        });
+        defer client.deinit();
+
+        var arbuf: [8192]u8 = undefined;
+        var awbuf: [4096]u8 = undefined;
+        var asr = accepted.reader(io, &arbuf);
+        var asw = accepted.writer(io, &awbuf);
+        try ctHandshake(&asr.interface, &asw.interface);
+
+        if (test_rst) {
+            const s1 = try client.openStream(.{ .path = "/dup-rst" }, true);
+            defer s1.close();
+            var p_refused: [4]u8 = undefined;
+            std.mem.writeInt(u32, &p_refused, @backingInt(p2.ErrorCode.refused_stream), .big);
+            var p_noerr: [4]u8 = undefined;
+            std.mem.writeInt(u32, &p_noerr, @backingInt(p2.ErrorCode.no_error), .big);
+            try ctWrite(&asw.interface, .rst_stream, 0, 1, &p_refused);
+            for (0..6) |_| ctWrite(&asw.interface, .rst_stream, 0, 1, &p_noerr) catch break;
+
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const ev = try s1.readEvent(arena.allocator());
+            try testing.expect(ev == .rst);
+            try testing.expectEqual(@backingInt(p2.ErrorCode.refused_stream), ev.rst.code);
+        } else {
+            var ga_p: [8]u8 = @splat(0);
+            for (0..7) |_| ctWrite(&asw.interface, .goaway, 0, 0, &ga_p) catch break;
+        }
+
+        var saw_calm = false;
+        while (!saw_calm) {
+            var f = try ctRead(testing.allocator, &asr.interface);
+            defer f.deinit(testing.allocator);
+            if (f.hdr.ftype == .goaway) {
+                try testing.expectEqual(@backingInt(p2.ErrorCode.enhance_your_calm), std.mem.readInt(u32, f.payload[4..8], .big));
+                saw_calm = true;
+            }
+        }
+    }
+
+    // 4. Low-frequency PRIORITY frames cannot defeat keepalive idle PING or PING reply timeout.
+    {
+        const addr = try net.IpAddress.parse("127.0.0.1", 0);
+        var srv = try addr.listen(io, .{ .mode = .stream, .reuse_address = true });
+        defer srv.deinit(io);
+        const port = srv.socket.address.ip4.port;
+        const caddr = try net.IpAddress.parse("127.0.0.1", port);
+        const cstream = try caddr.connect(io, .{ .mode = .stream });
+        defer cstream.close(io);
+        var accepted = try srv.accept(io);
+        defer accepted.close(io);
+
+        var crbuf: [8192]u8 = undefined;
+        var cwbuf: [8192]u8 = undefined;
+        var csr = cstream.reader(io, &crbuf);
+        var csw = cstream.writer(io, &cwbuf);
+        var client: Client = undefined;
+        try client.initWithConfig(io, testing.allocator, &csr.interface, &csw.interface, .{
+            .keepalive_time_ms = 60,
+            .keepalive_timeout_ms = 80,
+        });
+        defer client.deinit();
+
+        var arbuf: [8192]u8 = undefined;
+        var awbuf: [4096]u8 = undefined;
+        var asr = accepted.reader(io, &arbuf);
+        var asw = accepted.writer(io, &awbuf);
+        try ctHandshake(&asr.interface, &asw.interface);
+
+        const Trickler = struct {
+            w: *Io.Writer,
+            stop: std.atomic.Value(bool) = .init(false),
+            fn run(self: *@This()) void {
+                const prio_p = [_]u8{ 0, 0, 0, 0, 15 };
+                while (!self.stop.load(.acquire)) {
+                    ctWrite(self.w, .priority, 0, 1, &prio_p) catch return;
+                    Io.sleep(testing.io, .{ .nanoseconds = 25 * std.time.ns_per_ms }, .awake) catch return;
+                }
+            }
+        };
+        var tr: Trickler = .{ .w = &asw.interface };
+        const th = try std.Thread.spawn(.{}, Trickler.run, .{&tr});
+        defer {
+            tr.stop.store(true, .release);
+            th.join();
+        }
+
+        // Client MUST still send its keepalive PING despite PRIORITY every 25ms...
+        while (true) {
+            var f = try ctRead(testing.allocator, &asr.interface);
+            const is_ping = f.hdr.ftype == .ping and (f.hdr.flags & p2.flag_ack) == 0;
+            f.deinit(testing.allocator);
+            if (is_ping) break;
+        }
+        // ...and MUST still declare peer dead after keepalive_timeout_ms (80ms).
+        try waitDead(io, &client, 1_500);
+    }
+
+    // 5. 1-byte trickled CONTINUATION sequence hits cumulative keepalive stall deadline.
+    {
+        const addr = try net.IpAddress.parse("127.0.0.1", 0);
+        var srv = try addr.listen(io, .{ .mode = .stream, .reuse_address = true });
+        defer srv.deinit(io);
+        const port = srv.socket.address.ip4.port;
+        const caddr = try net.IpAddress.parse("127.0.0.1", port);
+        const cstream = try caddr.connect(io, .{ .mode = .stream });
+        defer cstream.close(io);
+        var accepted = try srv.accept(io);
+        defer accepted.close(io);
+
+        var crbuf: [8192]u8 = undefined;
+        var cwbuf: [8192]u8 = undefined;
+        var csr = cstream.reader(io, &crbuf);
+        var csw = cstream.writer(io, &cwbuf);
+        var client: Client = undefined;
+        try client.initWithConfig(io, testing.allocator, &csr.interface, &csw.interface, .{
+            .keepalive_time_ms = 80,
+            .keepalive_timeout_ms = 100,
+        });
+        defer client.deinit();
+
+        var arbuf: [8192]u8 = undefined;
+        var awbuf: [4096]u8 = undefined;
+        var asr = accepted.reader(io, &arbuf);
+        var asw = accepted.writer(io, &awbuf);
+        try ctHandshake(&asr.interface, &asw.interface);
+
+        const s1 = try client.openStream(.{ .path = "/slow-cont" }, true);
+        defer s1.close();
+        // Send HEADERS without END_HEADERS, then trickle 1-byte CONTINUATIONs every 30ms
+        // (< 100ms per step, > 100ms cumulative).
+        const h200 = [_]u8{0x88};
+        try ctWrite(&asw.interface, .headers, 0, 1, &h200);
+        const ContTrickler = struct {
+            w: *Io.Writer,
+            stop: std.atomic.Value(bool) = .init(false),
+            fn run(self: *@This()) void {
+                const one = [_]u8{0x00};
+                for (0..25) |_| {
+                    if (self.stop.load(.acquire)) return;
+                    Io.sleep(testing.io, .{ .nanoseconds = 30 * std.time.ns_per_ms }, .awake) catch return;
+                    ctWrite(self.w, .continuation, 0, 1, &one) catch return;
+                }
+            }
+        };
+        var ctr: ContTrickler = .{ .w = &asw.interface };
+        const th = try std.Thread.spawn(.{}, ContTrickler.run, .{&ctr});
+        defer {
+            ctr.stop.store(true, .release);
+            th.join();
+        }
+        try waitDead(io, &client, 1_500);
     }
 }

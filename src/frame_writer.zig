@@ -95,7 +95,7 @@ pub const FrameWriter = struct {
         }
     }
 
-    pub fn markBrokenLocked(self: *FrameWriter, fire_callback: bool) void {
+    fn markBrokenLocked(self: *FrameWriter) void {
         self.broken = true;
         self.ctrl_unflushed = false;
         self.ctrl_mu.lockUncancelable(self.io);
@@ -104,14 +104,13 @@ pub const FrameWriter = struct {
         self.ctrl_hts_min = null;
         self.ctrl_hts_last = null;
         self.ctrl_mu.unlock(self.io);
-        self.notifyBroken(fire_callback);
     }
 
     /// Marks the writer broken, releases `mu` (restoring `CancelProtection`),
     /// and ONLY THEN invokes `on_broken_fn` so callbacks never run under `mu`
     /// or with cancellation blocked.
-    fn markBrokenAndUnlock(self: *FrameWriter, fire_callback: bool) void {
-        self.markBrokenLocked(false);
+    pub fn markBrokenAndUnlock(self: *FrameWriter, fire_callback: bool) void {
+        self.markBrokenLocked();
         self.unlock();
         self.notifyBroken(fire_callback);
     }
@@ -259,7 +258,9 @@ pub const FrameWriter = struct {
         max_frame: usize,
     ) !void {
         var total: usize = 0;
-        for (slices) |s| total += s.len;
+        for (slices) |s| {
+            total = std.math.add(usize, total, s.len) catch return error.WriteFailed;
+        }
         var idx: usize = 0;
         var off: usize = 0;
         return self.writeDataVecWindowLocked(sid, slices, &idx, &off, total, end_stream, max_frame);
@@ -280,7 +281,7 @@ pub const FrameWriter = struct {
             try self.frameLocked(.headers, es, sid, block[0..max_frame]);
             var off: usize = max_frame;
             while (off < block.len) {
-                const end = @min(off + max_frame, block.len);
+                const end = off + @min(block.len - off, max_frame);
                 const last = end == block.len;
                 try self.frameLocked(.continuation, if (last) proto.flag_end_headers else 0, sid, block[off..end]);
                 off = end;
@@ -413,6 +414,24 @@ pub const FrameWriter = struct {
         try self.flushLocked();
     }
 
+    fn writeControlFrameThunk(
+        self: *FrameWriter,
+        ftype: proto.FrameType,
+        flags: u8,
+        sid: u31,
+        payload: []const u8,
+        hts_update: ?HtsUpdate,
+    ) anyerror!void {
+        try self.drainCtrlToBufferLocked();
+        try self.frameLocked(ftype, flags, sid, payload);
+        // Apply `hts_update` immediately after `frameLocked` and BEFORE the
+        // second `drainCtrlToBufferLocked()` so concurrent `SETTINGS(ACK)` frames
+        // update `self.enc` in exact on-wire order (RFC 7541 §4.2).
+        if (hts_update) |u| self.enc.notePeerHeaderTableSize(u.min, u.last);
+        try self.drainCtrlToBufferLocked();
+        try self.flushLocked();
+    }
+
     /// Non-blocking control-frame emission when `mu` is contended and `gpa` is
     /// configured; synchronous write + flush when `mu` is free.
     pub fn writeControlFrame(
@@ -424,18 +443,16 @@ pub const FrameWriter = struct {
         hts_update: ?HtsUpdate,
         fire_callback: bool,
     ) !void {
+        if (payload.len > 0xff_ffff) return error.WriteFailed;
         if (self.tryLock()) {
             if (self.broken) {
                 self.unlock();
                 return error.WriteFailed;
             }
-            const err_opt: ?anyerror = if (proto.runTimed(self.io, self.write_timeout_ms, writeSingleFrameThunk, .{ self, ftype, flags, sid, payload })) |_|
+            const err_opt: ?anyerror = if (proto.runTimed(self.io, self.write_timeout_ms, writeControlFrameThunk, .{ self, ftype, flags, sid, payload, hts_update })) |_|
                 null
             else |e|
                 e;
-            if (err_opt == null) {
-                if (hts_update) |u| self.enc.notePeerHeaderTableSize(u.min, u.last);
-            }
             return self.finishAndUnlockEx(err_opt, fire_callback);
         }
         if (self.gpa) |gpa| {
@@ -445,7 +462,7 @@ pub const FrameWriter = struct {
                 return error.WriteFailed;
             }
             const needed = 9 + payload.len;
-            if (self.max_ctrl_buf_bytes > 0 and self.ctrl_buf.items.len + needed > self.max_ctrl_buf_bytes) {
+            if (self.max_ctrl_buf_bytes > 0 and (needed > self.max_ctrl_buf_bytes or self.ctrl_buf.items.len > self.max_ctrl_buf_bytes - needed)) {
                 self.failCtrlAllocAndUnlock(fire_callback);
                 return error.WriteFailed;
             }
@@ -477,13 +494,10 @@ pub const FrameWriter = struct {
             self.unlock();
             return error.WriteFailed;
         }
-        const err_opt: ?anyerror = if (proto.runTimed(self.io, self.write_timeout_ms, writeSingleFrameThunk, .{ self, ftype, flags, sid, payload })) |_|
+        const err_opt: ?anyerror = if (proto.runTimed(self.io, self.write_timeout_ms, writeControlFrameThunk, .{ self, ftype, flags, sid, payload, hts_update })) |_|
             null
         else |e|
             e;
-        if (err_opt == null) {
-            if (hts_update) |u| self.enc.notePeerHeaderTableSize(u.min, u.last);
-        }
         return self.finishAndUnlockEx(err_opt, fire_callback);
     }
 
@@ -548,7 +562,7 @@ pub const FrameWriter = struct {
                 return;
             }
             const count: usize = @as(usize, if (first_incr > 0) 13 else 0) + @as(usize, if (second_incr > 0) 13 else 0);
-            if (self.max_ctrl_buf_bytes > 0 and self.ctrl_buf.items.len + count > self.max_ctrl_buf_bytes) {
+            if (self.max_ctrl_buf_bytes > 0 and (count > self.max_ctrl_buf_bytes or self.ctrl_buf.items.len > self.max_ctrl_buf_bytes - count)) {
                 self.failCtrlAllocAndUnlock(fire_callback);
                 return;
             }
@@ -885,5 +899,58 @@ test "FrameWriter enforces max_ctrl_buf_bytes cap and invokes on_broken_fn after
         try testing.expect(fut_res.second_err);
         try testing.expectError(error.WriteFailed, fw.finishAndUnlock(null));
         try testing.expect(fw.broken);
+    }
+}
+
+test "R2 Batch 2: FrameWriter oversized control payload rejection and hts_update wire ordering" {
+    const testing = std.testing;
+
+    // 1. Oversized (> 24-bit) control frame payload is rejected before writing without poisoning `broken`.
+    {
+        var fixed_buf: [64]u8 = undefined;
+        var fixed_w = Io.Writer.fixed(&fixed_buf);
+        var fw: FrameWriter = .{
+            .io = testing.io,
+            .w = &fixed_w,
+            .gpa = testing.allocator,
+        };
+        defer fw.deinitWithAllocator(testing.allocator);
+
+        const oversized = try testing.allocator.alloc(u8, 0x100_0000);
+        defer testing.allocator.free(oversized);
+        try testing.expectError(error.WriteFailed, fw.frame(.ping, 0, 0, oversized));
+        try testing.expect(!fw.broken);
+        try testing.expectEqual(@as(usize, 0), fixed_w.buffered().len);
+    }
+
+    // 2. `writeControlFrame` with `hts_update` writes the SETTINGS(ACK) ahead of
+    //    any subsequently queued ctrl_buf frame and records the encoder table resize.
+    {
+        var fixed_buf: [128]u8 = undefined;
+        var fixed_w = Io.Writer.fixed(&fixed_buf);
+        var fw: FrameWriter = .{
+            .io = testing.io,
+            .w = &fixed_w,
+            .gpa = testing.allocator,
+        };
+        defer fw.deinitWithAllocator(testing.allocator);
+
+        // Pre-seed ctrl_buf with a PING frame to verify first-drain + frame + hts_update order.
+        var ping_wire: [17]u8 = undefined;
+        proto.putHeader(ping_wire[0..9], 8, .ping, proto.flag_ack, 0);
+        @memset(ping_wire[9..17], 0x55);
+        try fw.ctrl_buf.appendSlice(testing.allocator, &ping_wire);
+
+        try fw.writeControlFrame(.settings, proto.flag_ack, 0, "", .{ .min = 64, .last = 128 }, true);
+        try testing.expectEqual(@as(?usize, 64), fw.enc.pending_min_size);
+        try testing.expectEqual(@as(?usize, 128), fw.enc.pending_target_size);
+
+        const written = fixed_w.buffered();
+        try testing.expectEqual(@as(usize, 17 + 9), written.len);
+        const f1 = proto.parseHeader(written[0..9]);
+        const f2 = proto.parseHeader(written[17..26]);
+        try testing.expectEqual(proto.FrameType.ping, f1.ftype);
+        try testing.expectEqual(proto.FrameType.settings, f2.ftype);
+        try testing.expectEqual(proto.flag_ack, f2.flags);
     }
 }

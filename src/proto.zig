@@ -356,55 +356,150 @@ pub fn isValidScheme(s: []const u8) bool {
     return true;
 }
 
-fn isAuthorityRegNameChar(ch: u8) bool {
-    // RFC 3986 §3.2.2 `reg-name` = *( unreserved / pct-encoded / sub-delims )
-    // Rejects `/`, `?`, `#`, `\`, `@`, quotes, brackets, spaces, and CTLs.
+fn isUnreservedOrSubDelim(ch: u8) bool {
     return std.ascii.isAlphanumeric(ch) or switch (ch) {
-        '-', '.', '_', '~', '%', '!', '$', '&', '\'', '(', ')', '*', '+', ',', ';', '=' => true,
+        '-', '.', '_', '~', '!', '$', '&', '\'', '(', ')', '*', '+', ',', ';', '=' => true,
         else => false,
     };
 }
 
-/// Validates an HTTP/2 `:authority` or `host` header (`host [ ":" port ]`,
-/// RFC 9113 §8.3.1 & RFC 3986 §3.2): rejects userinfo (`@`), path/query/fragment
-/// delimiters (`/`, `?`, `#`, `\`), CTLs, whitespace, malformed IPv6 brackets,
-/// and non-numeric / out-of-range ports (`> 65535`).
-pub fn isValidAuthority(s: []const u8) bool {
-    if (s.len == 0) return false;
+fn isValidRegName(host: []const u8) bool {
+    if (host.len == 0) return false;
+    var i: usize = 0;
+    while (i < host.len) {
+        const ch = host[i];
+        if (ch == '%') {
+            if (i + 2 >= host.len or !std.ascii.isHex(host[i + 1]) or !std.ascii.isHex(host[i + 2])) {
+                return false;
+            }
+            i += 3;
+        } else if (isUnreservedOrSubDelim(ch)) {
+            i += 1;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn isValidIpv4Address(s: []const u8) bool {
+    var octets: usize = 0;
+    var i: usize = 0;
+    while (i <= s.len) {
+        if (octets >= 4) return false;
+        const start = i;
+        while (i < s.len and s[i] != '.') : (i += 1) {}
+        const part = s[start..i];
+        if (part.len == 0 or part.len > 3) return false;
+        if (part.len > 1 and part[0] == '0') return false;
+        for (part) |ch| if (!std.ascii.isDigit(ch)) return false;
+        _ = std.fmt.parseInt(u8, part, 10) catch return false;
+        octets += 1;
+        if (i == s.len) break;
+        i += 1; // skip '.'
+    }
+    return octets == 4;
+}
+
+fn countIpv6Groups(part: []const u8, allow_ipv4_tail: bool) ?usize {
+    if (part.len == 0) return 0;
+    var groups: usize = 0;
+    var i: usize = 0;
+    while (true) {
+        const start = i;
+        while (i < part.len and part[i] != ':') : (i += 1) {}
+        const seg = part[start..i];
+        if (seg.len == 0) return null; // consecutive/leading/trailing ':'
+        if (i == part.len and allow_ipv4_tail and std.mem.indexOfScalar(u8, seg, '.') != null) {
+            if (!isValidIpv4Address(seg)) return null;
+            groups += 2;
+        } else {
+            if (seg.len > 4) return null;
+            for (seg) |ch| if (!std.ascii.isHex(ch)) return null;
+            groups += 1;
+        }
+        if (i == part.len) break;
+        i += 1; // skip ':'
+    }
+    return groups;
+}
+
+fn isValidIpv6Address(inner: []const u8) bool {
+    if (inner.len < 2) return false;
+    if (std.mem.indexOf(u8, inner, "::")) |dbl| {
+        const left = inner[0..dbl];
+        const right = inner[dbl + 2 ..];
+        // A second "::" or leading/trailing ":" next to "::" fails in countIpv6Groups.
+        const lg = countIpv6Groups(left, false) orelse return false;
+        const rg = countIpv6Groups(right, true) orelse return false;
+        return lg + rg <= 7;
+    }
+    const groups = countIpv6Groups(inner, true) orelse return false;
+    return groups == 8;
+}
+
+fn isValidIpFuture(inner: []const u8) bool {
+    // RFC 3986 §3.2.2: IPvFuture = "v" 1*HEXDIG "." 1*( unreserved / sub-delims / ":" )
+    if (inner.len < 4 or (inner[0] != 'v' and inner[0] != 'V')) return false;
+    var i: usize = 1;
+    while (i < inner.len and std.ascii.isHex(inner[i])) : (i += 1) {}
+    if (i == 1 or i >= inner.len or inner[i] != '.') return false;
+    i += 1;
+    if (i >= inner.len) return false;
+    for (inner[i..]) |ch| {
+        if (!(isUnreservedOrSubDelim(ch) or ch == ':')) return false;
+    }
+    return true;
+}
+
+fn parseAuthorityParts(s: []const u8) ?struct { port: ?[]const u8 } {
+    if (s.len == 0) return null;
     var port_part: ?[]const u8 = null;
     if (s[0] == '[') {
-        const close = std.mem.indexOfScalar(u8, s, ']') orelse return false;
-        if (close <= 1) return false;
+        const close = std.mem.indexOfScalar(u8, s, ']') orelse return null;
+        if (close <= 1) return null;
         const inner = s[1..close];
-        for (inner) |ch| {
-            if (!(isAuthorityRegNameChar(ch) or ch == ':')) return false;
-        }
+        if (!isValidIpv6Address(inner) and !isValidIpFuture(inner)) return null;
         const rest = s[close + 1 ..];
         if (rest.len > 0) {
-            if (rest[0] != ':') return false;
+            if (rest[0] != ':') return null;
             port_part = rest[1..];
         }
     } else {
         const colon = std.mem.indexOfScalar(u8, s, ':');
         const host = if (colon) |c| s[0..c] else s;
-        if (host.len == 0) return false;
-        for (host) |ch| {
-            if (!isAuthorityRegNameChar(ch)) return false;
-        }
+        if (!isValidRegName(host)) return null;
         if (colon) |c| {
             port_part = s[c + 1 ..];
         }
     }
     if (port_part) |port| {
         if (port.len > 0) {
-            if (port.len > 5) return false;
+            if (port.len > 5) return null;
             for (port) |ch| {
-                if (!std.ascii.isDigit(ch)) return false;
+                if (!std.ascii.isDigit(ch)) return null;
             }
-            _ = std.fmt.parseInt(u16, port, 10) catch return false;
+            _ = std.fmt.parseInt(u16, port, 10) catch return null;
         }
     }
-    return true;
+    return .{ .port = port_part };
+}
+
+/// Validates an HTTP/2 `:authority` or `host` header (`host [ ":" port ]`,
+/// RFC 9113 §8.3.1 & RFC 3986 §3.2): rejects userinfo (`@`), path/query/fragment
+/// delimiters (`/`, `?`, `#`, `\`), CTLs, whitespace, invalid percent-encoding,
+/// malformed IPv6/IPvFuture brackets, and non-numeric / out-of-range ports (`> 65535`).
+pub fn isValidAuthority(s: []const u8) bool {
+    return parseAuthorityParts(s) != null;
+}
+
+/// Validates an RFC 9113 §8.5 / RFC 9110 §9.3.6 standard `CONNECT` `:authority`
+/// (`authority-form = uri-host ":" port`): requires a valid authority AND a
+/// non-empty numeric port (`1*DIGIT`, `<= 65535`).
+pub fn isValidConnectAuthority(s: []const u8) bool {
+    const parts = parseAuthorityParts(s) orelse return false;
+    const port = parts.port orelse return false;
+    return port.len > 0;
 }
 
 /// RFC 9110 §8.6 Content-Length (`1*DIGIT`; rejects empty, signs, and `_`).
@@ -569,17 +664,24 @@ fn skipSfBareItem(s: []const u8, pos: *usize) bool {
     }
     if (ch == ':') {
         pos.* += 1;
-        while (pos.* < s.len) {
-            const c = s[pos.*];
-            if (c == ':') {
-                pos.* += 1;
-                return true;
-            }
-            const ok = std.ascii.isAlphanumeric(c) or c == '+' or c == '/' or c == '=';
-            if (!ok) return false;
-            pos.* += 1;
+        const b64_start = pos.*;
+        while (pos.* < s.len and s[pos.*] != ':') : (pos.* += 1) {}
+        if (pos.* >= s.len) return false;
+        const b64 = s[b64_start..pos.*];
+        pos.* += 1; // skip closing ':'
+        // RFC 8941 §4.2.7: byte sequence body must be valid standard base64
+        // (length divisible by 4, `=` only as 1..2 trailing padding chars).
+        if (b64.len == 0) return true;
+        if (b64.len % 4 != 0) return false;
+        var pad: usize = 0;
+        if (b64[b64.len - 1] == '=') {
+            pad = 1;
+            if (b64[b64.len - 2] == '=') pad = 2;
         }
-        return false;
+        for (b64[0 .. b64.len - pad]) |c| {
+            if (!(std.ascii.isAlphanumeric(c) or c == '+' or c == '/')) return false;
+        }
+        return true;
     }
     if (ch == '?') {
         if (pos.* + 1 >= s.len) return false;
@@ -688,16 +790,16 @@ pub fn tryParsePriorityFieldIncremental(base: StreamPriority, s: []const u8) ?St
                 res.urgency = StreamPriority.default.urgency;
                 const raw_item_end = std.mem.indexOfScalarPos(u8, s[0..pos], val_start, ';') orelse pos;
                 const item = s[val_start..raw_item_end];
-                if (item.len >= 1 and item.len <= 15 and std.mem.indexOfScalar(u8, item, '.') == null) {
-                    var ok_digits = true;
+                if (item.len >= 1 and std.mem.indexOfScalar(u8, item, '.') == null) {
                     const digits = if (item[0] == '-') item[1..] else item;
-                    if (digits.len == 0) ok_digits = false;
+                    var ok_digits = digits.len >= 1 and digits.len <= 15;
                     for (digits) |d| if (!std.ascii.isDigit(d)) {
                         ok_digits = false;
                     };
-                    if (ok_digits and item[0] != '-') {
-                        if (std.fmt.parseInt(u8, item, 10)) |u_val| {
-                            if (u_val <= 7) res.urgency = @intCast(u_val);
+                    if (ok_digits) {
+                        // RFC 8941 §4.2.4: `-0` parses as integer `0` (valid urgency 0).
+                        if (std.fmt.parseInt(i64, item, 10)) |u_val| {
+                            if (u_val >= 0 and u_val <= 7) res.urgency = @intCast(u_val);
                         } else |_| {}
                     }
                 }
@@ -983,4 +1085,61 @@ test "Batch 2: isValidAuthority, SF priority duplicate-key/digit-limit rules, an
     // Advancing past the window ages the saturated slot out cleanly to 1.
     try testing.expect(!sw.record(3_000_000_000, 10, 1_000));
     try testing.expectEqual(@as(u64, 1), sw.slot_total);
+}
+
+test "R2 Batch 2: strict RFC 3986 authority/CONNECT-port and RFC 8941 SF base64/-0 priority" {
+    const testing = std.testing;
+
+    // 1. Strict RFC 3986 §3.2.2 host (percent-encoding, IPv6, IPvFuture) and port.
+    try testing.expect(isValidAuthority("ex%20ample.com:80"));
+    try testing.expect(isValidAuthority("[::1]"));
+    try testing.expect(isValidAuthority("[::ffff:192.0.2.1]:443"));
+    try testing.expect(isValidAuthority("[2001:db8:0:0:1:2:3:4]"));
+    try testing.expect(isValidAuthority("[v1.fe80:a]:8080"));
+    try testing.expect(isValidAuthority("sub_host~1.test:0"));
+
+    try testing.expect(!isValidAuthority("ex%2g.com"));
+    try testing.expect(!isValidAuthority("ex%2"));
+    try testing.expect(!isValidAuthority("ex%ZZ.com"));
+    try testing.expect(!isValidAuthority("ex%.com"));
+    try testing.expect(!isValidAuthority("[not-ipv6!]"));
+    try testing.expect(!isValidAuthority("[:::1]"));
+    try testing.expect(!isValidAuthority("[1:2:3:4:5:6:7:8:9]"));
+    try testing.expect(!isValidAuthority("[::1::2]"));
+    try testing.expect(!isValidAuthority("[::ffff:999.0.0.1]"));
+    try testing.expect(!isValidAuthority("[fe80::1%25eth0]"));
+    try testing.expect(!isValidAuthority("[v.abc]"));
+    try testing.expect(isValidAuthority("host:"));
+    try testing.expect(!isValidAuthority("host:65536"));
+    try testing.expect(!isValidAuthority("host:000001"));
+
+    // 2. RFC 9113 §8.5 plain CONNECT authority requires a valid non-empty port.
+    try testing.expect(isValidConnectAuthority("proxy.example:443"));
+    try testing.expect(isValidConnectAuthority("[::1]:8443"));
+    try testing.expect(isValidConnectAuthority("127.0.0.1:80"));
+    try testing.expect(!isValidConnectAuthority("proxy.example"));
+    try testing.expect(!isValidConnectAuthority("[::1]"));
+    try testing.expect(!isValidConnectAuthority("proxy.example:"));
+    try testing.expect(!isValidConnectAuthority(":443"));
+    try testing.expect(!isValidConnectAuthority("bad/host:443"));
+    try testing.expect(!isValidConnectAuthority("proxy.example:70000"));
+
+    // 3. RFC 8941 §4.2.7 byte-sequence base64 padding/length validation.
+    try testing.expectEqual(@as(u3, 1), tryParsePriorityField("x=:Zm9v:, u=1").?.urgency);
+    try testing.expectEqual(@as(u3, 2), tryParsePriorityField("x=:Zg==:, u=2").?.urgency);
+    try testing.expectEqual(@as(u3, 5), tryParsePriorityField("x=:Zm8=:, u=5").?.urgency);
+    try testing.expectEqual(@as(u3, 4), tryParsePriorityField("x=::, u=4").?.urgency);
+    try testing.expectEqual(@as(?StreamPriority, null), tryParsePriorityField("x=:a:, u=0"));
+    try testing.expectEqual(@as(?StreamPriority, null), tryParsePriorityField("x=:a=b:, u=0"));
+    try testing.expectEqual(@as(?StreamPriority, null), tryParsePriorityField("x=:====:, u=0"));
+    try testing.expectEqual(@as(?StreamPriority, null), tryParsePriorityField("x=:Zm9v=:, u=0"));
+    try testing.expectEqual(@as(?StreamPriority, null), tryParsePriorityField("x=:===:, u=0"));
+
+    // 4. RFC 8941 §4.2.4 signed zero (`u=-0` / `u=-000000000000000`) parses to urgency 0.
+    try testing.expectEqual(@as(u3, 0), tryParsePriorityField("u=-0").?.urgency);
+    try testing.expectEqual(@as(u3, 0), tryParsePriorityField("u=-000000000000000").?.urgency);
+    try testing.expectEqual(@as(?StreamPriority, null), tryParsePriorityField("u=-0000000000000000"));
+    const neg_one = tryParsePriorityField("u=-1, i").?;
+    try testing.expectEqual(@as(u3, 3), neg_one.urgency);
+    try testing.expect(neg_one.incremental);
 }

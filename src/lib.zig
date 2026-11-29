@@ -65,6 +65,7 @@ test {
     // Reference every internal module so its `test` blocks run from this root.
     _ = types;
     _ = proto;
+    _ = @import("hpack_codec.zig");
     _ = hpack;
     _ = frame_writer;
     _ = priority_sched;
@@ -103,7 +104,6 @@ test "client close() after early server response does not trip rapid-reset limit
 
     var fds: [2]c_int = undefined;
     if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds) != 0) return error.SocketPairFailed;
-    errdefer _ = std.c.close(fds[1]);
 
     var srv: Server = .{
         .io = testing.io,
@@ -111,7 +111,11 @@ test "client close() after early server response does not trip rapid-reset limit
         .handler = Helper.earlyOk,
         .config = .{ .idle_timeout_ms = 10_000 },
     };
-    const th = try std.Thread.spawn(.{}, Helper.serve, .{ &srv, fds[0] });
+    const th = std.Thread.spawn(.{}, Helper.serve, .{ &srv, fds[0] }) catch |err| {
+        _ = std.c.close(fds[0]);
+        _ = std.c.close(fds[1]);
+        return err;
+    };
     defer th.join();
     defer _ = std.c.close(fds[1]);
 
@@ -180,7 +184,6 @@ test "Client.openStreamWithBody echoes unary and multi-frame bodies with Server 
 
     var fds: [2]c_int = undefined;
     if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds) != 0) return error.SocketPairFailed;
-    errdefer _ = std.c.close(fds[1]);
 
     var srv: Server = .{
         .io = testing.io,
@@ -188,7 +191,11 @@ test "Client.openStreamWithBody echoes unary and multi-frame bodies with Server 
         .handler = Helper.echo,
         .config = .{ .idle_timeout_ms = 10_000 },
     };
-    const th = try std.Thread.spawn(.{}, Helper.serve, .{ &srv, fds[0] });
+    const th = std.Thread.spawn(.{}, Helper.serve, .{ &srv, fds[0] }) catch |err| {
+        _ = std.c.close(fds[0]);
+        _ = std.c.close(fds[1]);
+        return err;
+    };
     defer th.join();
     defer _ = std.c.close(fds[1]);
 
@@ -292,7 +299,6 @@ test "CDN streaming round trip: large response batches with custom max_frame_siz
 
     var fds: [2]c_int = undefined;
     if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds) != 0) return error.SocketPairFailed;
-    errdefer _ = std.c.close(fds[1]);
 
     var srv: Server = .{
         .io = testing.io,
@@ -300,7 +306,11 @@ test "CDN streaming round trip: large response batches with custom max_frame_siz
         .handler = Helper.originHandler,
         .config = .{ .idle_timeout_ms = 10_000, .max_frame_size = 32768 },
     };
-    const th = try std.Thread.spawn(.{}, Helper.serve, .{ &srv, fds[0] });
+    const th = std.Thread.spawn(.{}, Helper.serve, .{ &srv, fds[0] }) catch |err| {
+        _ = std.c.close(fds[0]);
+        _ = std.c.close(fds[1]);
+        return err;
+    };
     defer th.join();
     defer _ = std.c.close(fds[1]);
 
@@ -380,7 +390,6 @@ test "CDN phase 2 end-to-end: stateful HPACK compression, static zero-copy, and 
 
     var fds: [2]c_int = undefined;
     if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds) != 0) return error.SocketPairFailed;
-    errdefer _ = std.c.close(fds[1]);
 
     var srv: Server = .{
         .io = testing.io,
@@ -388,7 +397,11 @@ test "CDN phase 2 end-to-end: stateful HPACK compression, static zero-copy, and 
         .handler = Helper.cdnEdge,
         .config = .{ .idle_timeout_ms = 10_000, .max_encoder_table_size = 4096 },
     };
-    const th = try std.Thread.spawn(.{}, Helper.serve, .{ &srv, fds[0] });
+    const th = std.Thread.spawn(.{}, Helper.serve, .{ &srv, fds[0] }) catch |err| {
+        _ = std.c.close(fds[0]);
+        _ = std.c.close(fds[1]);
+        return err;
+    };
     defer th.join();
     defer _ = std.c.close(fds[1]);
 
@@ -554,7 +567,6 @@ test "Phase 3 end-to-end: 103 Early Hints, bidirectional Trailers, Extended CONN
 
     var fds: [2]c_int = undefined;
     if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds) != 0) return error.SocketPairFailed;
-    errdefer _ = std.c.close(fds[1]);
 
     var srv: Server = .{
         .io = testing.io,
@@ -566,7 +578,11 @@ test "Phase 3 end-to-end: 103 Early Hints, bidirectional Trailers, Extended CONN
             .max_header_list_size = 32 * 1024,
         },
     };
-    const th = try std.Thread.spawn(.{}, EdgeHandler.serve, .{ &srv, fds[0] });
+    const th = std.Thread.spawn(.{}, EdgeHandler.serve, .{ &srv, fds[0] }) catch |err| {
+        _ = std.c.close(fds[0]);
+        _ = std.c.close(fds[1]);
+        return err;
+    };
     defer th.join();
     defer _ = std.c.close(fds[1]);
 
@@ -749,7 +765,6 @@ test "Phase 4 end-to-end: Response corking, scatter-gather writeVec & sendVec, R
 
     var fds: [2]c_int = undefined;
     if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds) != 0) return error.SocketPairFailed;
-    errdefer _ = std.c.close(fds[1]);
 
     var srv: Server = .{
         .io = testing.io,
@@ -761,7 +776,11 @@ test "Phase 4 end-to-end: Response corking, scatter-gather writeVec & sendVec, R
             .keepalive_timeout_ms = 2_000,
         },
     };
-    const th = try std.Thread.spawn(.{}, EdgeApp.serve, .{ &srv, fds[0] });
+    const th = std.Thread.spawn(.{}, EdgeApp.serve, .{ &srv, fds[0] }) catch |err| {
+        _ = std.c.close(fds[0]);
+        _ = std.c.close(fds[1]);
+        return err;
+    };
     defer th.join();
     defer _ = std.c.close(fds[1]);
 
