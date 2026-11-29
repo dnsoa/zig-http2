@@ -1513,6 +1513,7 @@ pub const Client = struct {
         }
         fw.hpack_buf.clearRetainingCapacity();
         fw.enc.encodeTrailers(self.gpa, &fw.hpack_buf, trailers) catch |err| {
+            fw.resetHpackBuf(self.gpa);
             if (err == error.InvalidHeader) {
                 try fw.finishAndUnlockEx(null, true);
                 return error.InvalidTrailer;
@@ -1525,6 +1526,7 @@ pub const Client = struct {
             null
         else |e|
             e;
+        fw.resetHpackBuf(self.gpa);
         if (err_opt == null) st.local_closed.store(true, .release);
         try fw.finishAndUnlockEx(err_opt, true);
     }
@@ -1887,6 +1889,7 @@ pub const Client = struct {
         };
 
         if (enc_res) |_| {} else |enc_err| {
+            fw.resetHpackBuf(self.gpa);
             if (first_chunk > 0) {
                 self.send_mu.lockUncancelable(self.io);
                 self.conn_send_window = @min(@as(i64, 0x7fff_ffff), self.conn_send_window + @as(i64, @intCast(first_chunk)));
@@ -1915,6 +1918,7 @@ pub const Client = struct {
             null
         else |e|
             e;
+        fw.resetHpackBuf(self.gpa);
         fw.finishAndUnlockEx(open_err, true) catch {
             self.removeStream(sid); // releases the slot
             return error.ConnectionClosed;

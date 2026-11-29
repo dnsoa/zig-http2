@@ -64,6 +64,7 @@ pub const FrameWriter = struct {
     broken_notified: std.atomic.Value(bool) = .init(false),
 
     const ctrl_drain_retain_cap: usize = 16 * 1024;
+    pub const hpack_buf_retain_cap: usize = 16 * 1024;
 
     pub fn deinitWithAllocator(self: *FrameWriter, fallback_gpa: std.mem.Allocator) void {
         const alloc = self.gpa orelse fallback_gpa;
@@ -132,6 +133,19 @@ pub const FrameWriter = struct {
             }
         }
         self.ctrl_drain.clearRetainingCapacity();
+    }
+
+    /// Releases oversized transient `hpack_buf` capacity (`> hpack_buf_retain_cap`)
+    /// back to the allocator so a single huge header block never stays pinned on
+    /// long-lived idle connections. Caller holds `mu`.
+    pub fn resetHpackBuf(self: *FrameWriter, fallback_gpa: ?std.mem.Allocator) void {
+        if (self.hpack_buf.capacity > hpack_buf_retain_cap) {
+            if (self.gpa orelse fallback_gpa) |alloc| {
+                self.hpack_buf.clearAndFree(alloc);
+                return;
+            }
+        }
+        self.hpack_buf.clearRetainingCapacity();
     }
 
     /// Flushes `self.w` and clears `ctrl_unflushed`. Caller holds `mu`.
@@ -1132,4 +1146,28 @@ test "R4: FrameWriter.writeDataVecWindowLocked submits multi-slice frame header 
     try testing.expectEqual(@as(u32, 10), hdr.length);
     try testing.expect((hdr.flags & proto.flag_end_stream) != 0);
     try testing.expectEqualStrings("aabbbccccd", sink.bytes.items[9..19]);
+}
+
+test "R5: FrameWriter.resetHpackBuf shrinks oversized buffers while retaining small steady-state capacity" {
+    const testing = std.testing;
+    var wbuf: [64]u8 = undefined;
+    var fixed = Io.Writer.fixed(&wbuf);
+    var fw: FrameWriter = .{ .io = testing.io, .w = &fixed, .gpa = testing.allocator };
+    defer fw.deinit();
+
+    fw.lock();
+    defer fw.unlock();
+
+    // Small buffer (<= hpack_buf_retain_cap): cleared while keeping warm capacity.
+    try fw.hpack_buf.appendNTimes(testing.allocator, 'a', 1024);
+    fw.resetHpackBuf(null);
+    try testing.expectEqual(@as(usize, 0), fw.hpack_buf.items.len);
+    try testing.expect(fw.hpack_buf.capacity >= 1024);
+
+    // Oversized buffer (> hpack_buf_retain_cap): freed back to allocator.
+    try fw.hpack_buf.appendNTimes(testing.allocator, 'b', FrameWriter.hpack_buf_retain_cap + 4096);
+    try testing.expect(fw.hpack_buf.capacity > FrameWriter.hpack_buf_retain_cap);
+    fw.resetHpackBuf(null);
+    try testing.expectEqual(@as(usize, 0), fw.hpack_buf.items.len);
+    try testing.expectEqual(@as(usize, 0), fw.hpack_buf.capacity);
 }
