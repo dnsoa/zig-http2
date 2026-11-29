@@ -460,8 +460,10 @@ pub const SlidingWindow = struct {
             }
             self.slot_start_ns = start + steps * slot_ns;
         }
-        self.slots[self.slot_head] +|= 1;
-        self.slot_total +|= 1;
+        if (self.slots[self.slot_head] < std.math.maxInt(u32)) {
+            self.slots[self.slot_head] += 1;
+            self.slot_total += 1;
+        }
 
         const oldest = self.slots[(self.slot_head + 1) % slot_count];
         const sub_elapsed = @min(slot_ns, @max(@as(i96, 0), now_ns - self.slot_start_ns.?));
@@ -968,4 +970,17 @@ test "Batch 2: isValidAuthority, SF priority duplicate-key/digit-limit rules, an
     try testing.expectEqual(@as(?StreamPriority, null), tryParsePriorityField("x=1.1234, u=0"));
     try testing.expectEqual(@as(u3, 0), tryParsePriorityField("x=123456789012345, u=0").?.urgency);
     try testing.expectEqual(@as(u3, 0), tryParsePriorityField("x=1.123, u=0").?.urgency);
+
+    // SlidingWindow preserves exact slot_total invariant even at u32 slot saturation.
+    var sw: SlidingWindow = .{
+        .slot_start_ns = 1_000_000_000,
+        .slot_head = 0,
+        .slot_total = std.math.maxInt(u32),
+    };
+    sw.slots[0] = std.math.maxInt(u32);
+    try testing.expect(sw.record(1_000_000_000, 10, 1_000));
+    try testing.expectEqual(@as(u64, std.math.maxInt(u32)), sw.slot_total);
+    // Advancing past the window ages the saturated slot out cleanly to 1.
+    try testing.expect(!sw.record(3_000_000_000, 10, 1_000));
+    try testing.expectEqual(@as(u64, 1), sw.slot_total);
 }

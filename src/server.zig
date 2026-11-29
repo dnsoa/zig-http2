@@ -400,8 +400,9 @@ const H2Stream = struct {
             }
             if (self.rx_buf.len > 0) {
                 const n = self.rx_buf.readWithShrink(buf, conn.gpa, conn.rxRetainCap());
-                // Credit the stream flow-control window for consumed bytes.
-                const d = if (n > 0) self.creditStreamLocked(@intCast(n)) else 0;
+                // Credit the stream flow-control window for consumed bytes unless
+                // the peer already half-closed its send side (`rx_eof`).
+                const d = if (n > 0 and !self.rx_eof) self.creditStreamLocked(@intCast(n)) else 0;
                 self.rx_mu.unlock(conn.io);
                 if (waiting) {
                     conn.notePeerWaitEnd();
@@ -510,7 +511,7 @@ const H2Stream = struct {
                             continue;
                         }
                         const avail = @min(self.send_window, conn.send_window);
-                        const want: i64 = @min(@as(i64, @intCast(remaining)), @min(avail, batch_cap));
+                        const want: i64 = @intCast(@min(remaining, @as(usize, @intCast(@min(avail, batch_cap)))));
                         self.send_window -= want;
                         conn.send_window -= want;
                         break :blk @as(usize, @intCast(want));
@@ -547,7 +548,7 @@ const H2Stream = struct {
                     // of this frame on the wire; rotate/leave once the write completes.
                     const quantum: i64 = if (conn.sched.count > 1) @intCast(max_frame) else batch_cap;
                     const avail = @min(self.send_window, conn.send_window);
-                    const want: i64 = @min(@as(i64, @intCast(remaining)), @min(avail, quantum));
+                    const want: i64 = @intCast(@min(remaining, @as(usize, @intCast(@min(avail, quantum)))));
                     self.send_window -= want;
                     conn.send_window -= want;
                     const got: usize = @intCast(want);
@@ -563,9 +564,10 @@ const H2Stream = struct {
             conn.writeDataVecBatchForStream(self, slices, &s_idx, &s_off, n, end_stream and is_last) catch |err| {
                 conn.send_mu.lockUncancelable(conn.io);
                 if (err == error.StreamReset) {
-                    // Batch was not written on the wire; return both stream and connection send credit.
-                    self.send_window += @as(i64, @intCast(n));
-                    conn.send_window += @as(i64, @intCast(n));
+                    // Batch was not written on the wire; return both stream and connection send credit
+                    // capped to RFC 9113 §6.9.1's 2^31-1 maximum in case a concurrent WINDOW_UPDATE landed.
+                    self.send_window = @min(@as(i64, 0x7fff_ffff), self.send_window + @as(i64, @intCast(n)));
+                    conn.send_window = @min(@as(i64, 0x7fff_ffff), conn.send_window + @as(i64, @intCast(n)));
                     conn.send_cond.broadcast(conn.io);
                 }
                 conn.sched.remove(self);
@@ -753,7 +755,7 @@ const H2Sink = struct {
         const avail = @min(st.send_window, conn.send_window);
         if (avail > 0 and conn.canSendImmediateLocked(st)) {
             const cap: i64 = if (conn.sched.count > 0) @intCast(max_frame) else batch_cap;
-            const want: i64 = @min(@as(i64, @intCast(body.len)), @min(avail, cap));
+            const want: i64 = @intCast(@min(body.len, @as(usize, @intCast(@min(avail, cap)))));
             st.send_window -= want;
             conn.send_window -= want;
             first_n = @intCast(want);
@@ -765,8 +767,8 @@ const H2Sink = struct {
             conn.encodeAndWriteResponse(st, res.status_code, res.extra.items, cl, body[0..first_n], fits_all) catch |err| {
                 if (err == error.StreamReset or err == error.InvalidHeader) {
                     conn.send_mu.lockUncancelable(conn.io);
-                    st.send_window += @as(i64, @intCast(first_n));
-                    conn.send_window += @as(i64, @intCast(first_n));
+                    st.send_window = @min(@as(i64, 0x7fff_ffff), st.send_window + @as(i64, @intCast(first_n)));
+                    conn.send_window = @min(@as(i64, 0x7fff_ffff), conn.send_window + @as(i64, @intCast(first_n)));
                     conn.send_cond.broadcast(conn.io);
                     conn.sched.wakeNext(conn.io, conn.send_window);
                     conn.send_mu.unlock(conn.io);
@@ -797,28 +799,6 @@ const H2Sink = struct {
         st.response_finished.store(true, .release);
     }
 };
-
-fn buildResponseHeaders(res: *types.Response) ![]hpack.Header {
-    const items = res.extra.items;
-    const needs_content_length = res.content_length != null and !hasHeader(items, "content-length");
-    const extra = if (needs_content_length) @as(usize, 1) else 0;
-    const hdrs = try res.arena.alloc(hpack.Header, items.len + extra);
-    for (items, 0..) |h, i| hdrs[i] = .{ .name = h.name, .value = h.value };
-    if (needs_content_length) {
-        hdrs[items.len] = .{
-            .name = "content-length",
-            .value = try std.fmt.allocPrint(res.arena, "{d}", .{res.content_length.?}),
-        };
-    }
-    return hdrs;
-}
-
-fn hasHeader(headers: []const types.Header, name: []const u8) bool {
-    for (headers) |h| {
-        if (std.ascii.eqlIgnoreCase(h.name, name)) return true;
-    }
-    return false;
-}
 
 const PendingPriority = struct {
     sid: u31 = 0,
@@ -926,6 +906,9 @@ const Connection = struct {
     closing: std.atomic.Value(bool) = .init(false),
     /// Reusable inbound frame payload scratch buffer (reader-thread-only, #41).
     rx_scratch: std.ArrayList(u8) = .empty,
+    /// Unacknowledged server `SETTINGS` frames sent (initialized to 1 for initial
+    /// `sendOurSettings`). Unsolicited `SETTINGS(ACK)` frames count toward `flood`.
+    unacked_settings_sent: u32 = 1,
     /// Control-frame and empty-DATA flood accounting (reader-thread-only, #36).
     flood: FloodGuard = .{},
 
@@ -1068,6 +1051,14 @@ const Connection = struct {
         }
         self.rx_scratch.items.len = needed;
         return self.rx_scratch.items;
+    }
+
+    /// Releases oversized transient `rx_scratch` capacity (> 64 KiB) after large
+    /// frame bursts so idle connections do not pin megabyte frame buffers.
+    fn releaseScratch(self: *Connection) void {
+        if (self.rx_scratch.capacity > proto2.rx_ring_retain_cap) {
+            self.rx_scratch.clearAndFree(self.gpa);
+        }
     }
 
     fn enterDraining(self: *Connection) void {
@@ -1896,14 +1887,11 @@ fn readLoop(conn: *Connection, r: *Io.Reader) bool {
             return false;
         }
         const payload = conn.borrowScratch(fh.length) catch return false;
+        defer conn.releaseScratch();
         if (payload.len > 0) {
             readSliceTimed(conn, r, payload, conn.srv.config.head_timeout_ms) catch return false;
         }
         const rx_now_ns = clampAwakeNs64(Io.Timestamp.now(conn.io, .awake).nanoseconds);
-        if (conn.srv.config.keepalive_time_ms > 0) {
-            conn.last_rx_ns.store(rx_now_ns, .release);
-            conn.ka_ping_outstanding.store(false, .release);
-        }
         // Only substantive HTTP/stream frames advance `last_activity_ns`;
         // keepalive `PING(ACK)`, `SETTINGS(ACK)`, and unknown extension frames
         // must not defeat `idle_timeout_ms`.
@@ -1912,6 +1900,18 @@ fn readLoop(conn: *Connection, r: *Io.Reader) bool {
             .settings, .ping => (fh.flags & flag_ack) == 0,
             else => false,
         };
+        const is_matched_ka_ping_ack = fh.ftype == .ping and
+            (fh.flags & flag_ack != 0) and
+            payload.len == keepalive_ping_payload.len and
+            conn.ka_ping_outstanding.load(.acquire) and
+            std.mem.eql(u8, payload, &keepalive_ping_payload);
+        const is_matched_settings_ack = fh.ftype == .settings and
+            (fh.flags & flag_ack != 0) and
+            conn.unacked_settings_sent > 0;
+        if (conn.srv.config.keepalive_time_ms > 0 and (is_substantive or is_matched_ka_ping_ack or is_matched_settings_ack)) {
+            conn.last_rx_ns.store(rx_now_ns, .release);
+            conn.ka_ping_outstanding.store(false, .release);
+        }
         if (is_substantive) {
             conn.last_activity_ns.store(rx_now_ns, .release);
         }
@@ -1934,7 +1934,17 @@ fn readLoop(conn: *Connection, r: *Io.Reader) bool {
 
         switch (fh.ftype) {
             .settings => {
-                if ((fh.flags & flag_ack == 0) and !is_initial_settings) {
+                if (fh.flags & flag_ack != 0) {
+                    if (conn.unacked_settings_sent > 0) {
+                        conn.unacked_settings_sent -= 1;
+                    } else {
+                        const now_ns = Io.Timestamp.now(conn.io, .awake).nanoseconds;
+                        if (conn.flood.recordControl(now_ns, conn.srv.config)) {
+                            sendGoaway(conn, .enhance_your_calm);
+                            return false;
+                        }
+                    }
+                } else if (!is_initial_settings) {
                     const now_ns = Io.Timestamp.now(conn.io, .awake).nanoseconds;
                     if (conn.flood.recordControl(now_ns, conn.srv.config)) {
                         sendGoaway(conn, .enhance_your_calm);
@@ -1952,6 +1962,12 @@ fn readLoop(conn: *Connection, r: *Io.Reader) bool {
                         return false;
                     }
                     conn.cw.frame(.ping, flag_ack, 0, payload) catch return false;
+                } else if (!is_matched_ka_ping_ack) {
+                    const now_ns = Io.Timestamp.now(conn.io, .awake).nanoseconds;
+                    if (conn.flood.recordControl(now_ns, conn.srv.config)) {
+                        sendGoaway(conn, .enhance_your_calm);
+                        return false;
+                    }
                 }
             },
             .headers => handleHeaders(conn, r, fh, payload) catch return false,
@@ -1998,7 +2014,15 @@ fn readLoop(conn: *Connection, r: *Io.Reader) bool {
                 sendGoaway(conn, .protocol_error);
                 return false;
             },
-            else => {},
+            else => {
+                // RFC 9113 §4.1: unknown extension frame types are ignored, but
+                // still bounded against control-frame floods.
+                const now_ns = Io.Timestamp.now(conn.io, .awake).nanoseconds;
+                if (conn.flood.recordControl(now_ns, conn.srv.config)) {
+                    sendGoaway(conn, .enhance_your_calm);
+                    return false;
+                }
+            },
         }
     }
 }
@@ -2460,9 +2484,10 @@ fn handleData(conn: *Connection, fh: ParsedHeader, payload: []const u8) bool {
         s.rx_eof = true;
         conn.markStreamHalfClosed(s, H2Stream.close_flag_rx);
     }
-    // Padding/framing overhead is "consumed" on arrival: credit it immediately.
+    // Padding/framing overhead is "consumed" on arrival: credit it immediately
+    // (skipping stream-level credit when END_STREAM already closed peer send half).
     const overhead: i64 = fc_len - @as(i64, @intCast(data.len));
-    const d = if (overhead > 0) s.creditStreamLocked(overhead) else 0;
+    const d = if (overhead > 0 and !end_stream) s.creditStreamLocked(overhead) else 0;
     s.rx_cond.broadcast(conn.io);
     s.rx_mu.unlock(conn.io);
     conn.streams_mu.unlock(conn.io);
@@ -3390,40 +3415,40 @@ const c = struct {
     const SOCK_STREAM = std.posix.SOCK.STREAM;
 };
 
-test "buildResponseHeaders injects content-length for known-size responses" {
+test "EncoderContext.encodeResponse injects content-length for known-size responses" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var res: types.Response = .{
-        .arena = arena,
-        .sink = undefined,
-    };
-    try res.header("content-type", "text/plain");
-    res.setContentLength(12);
+    var enc = hpack.EncoderContext.initWithMaxSize(4096);
+    defer enc.deinit(testing.allocator);
+    var dec = hpack.Decoder.init(testing.allocator, 4096);
+    defer dec.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    try enc.encodeResponse(testing.allocator, &out, 200, &.{.{ .name = "content-type", .value = "text/plain" }}, 12);
+    const hdrs = try dec.decode(arena, out.items);
 
-    const hdrs = try buildResponseHeaders(&res);
-
-    try testing.expectEqual(@as(usize, 2), hdrs.len);
+    try testing.expectEqual(@as(usize, 3), hdrs.len);
     try testing.expectEqualStrings("text/plain", findHeaderValue(hdrs, "content-type").?);
     try testing.expectEqualStrings("12", findHeaderValue(hdrs, "content-length").?);
 }
 
-test "buildResponseHeaders keeps explicit content-length" {
+test "EncoderContext.encodeResponse keeps explicit content-length" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var res: types.Response = .{
-        .arena = arena,
-        .sink = undefined,
-    };
-    try res.header("content-length", "99");
-    res.setContentLength(12);
+    var enc = hpack.EncoderContext.initWithMaxSize(4096);
+    defer enc.deinit(testing.allocator);
+    var dec = hpack.Decoder.init(testing.allocator, 4096);
+    defer dec.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    try enc.encodeResponse(testing.allocator, &out, 200, &.{.{ .name = "content-length", .value = "99" }}, 12);
+    const hdrs = try dec.decode(arena, out.items);
 
-    const hdrs = try buildResponseHeaders(&res);
-
-    try testing.expectEqual(@as(usize, 1), hdrs.len);
+    try testing.expectEqual(@as(usize, 2), hdrs.len);
     try testing.expectEqualStrings("99", findHeaderValue(hdrs, "content-length").?);
 }
 
@@ -9845,5 +9870,110 @@ test "Batch 2 server regressions: plain CONNECT, strict authority, HEAD/204/304 
         const elapsed_ms = @divFloor(Io.Timestamp.now(testing.io, .awake).nanoseconds - t0, std.time.ns_per_ms);
         try testing.expect(elapsed_ms < 800);
         tr.stop.store(true, .release);
+    }
+}
+
+test "Batch 3 server regressions: unknown-frame and unsolicited ACK flood guards and rx_scratch shrink" {
+    // 1. Unknown extension frame type (0xfe) flood trips FloodGuard -> GOAWAY(ENHANCE_YOUR_CALM).
+    {
+        const fds = try newSocketPair();
+        var th_spawned = false;
+        errdefer if (!th_spawned) {
+            _ = c.close(fds[0]);
+            _ = c.close(fds[1]);
+        };
+        var srv: Server = .{
+            .io = testing.io,
+            .gpa = testing.allocator,
+            .handler = h2TestHandler,
+            .config = .{
+                .max_control_frames_per_window = 4,
+                .control_frame_window_ms = 10_000,
+            },
+        };
+        const th = try std.Thread.spawn(.{}, serveRawH2OnFd, .{ &srv, fds[0] });
+        th_spawned = true;
+        defer {
+            _ = c.close(fds[1]);
+            th.join();
+        }
+        var rbuf: [4096]u8 = undefined;
+        var wbuf: [4096]u8 = undefined;
+        var reader = peerStream(fds[1]).reader(testing.io, &rbuf);
+        var writer = peerStream(fds[1]).writer(testing.io, &wbuf);
+        try rawHandshake(&reader.interface, &writer.interface);
+
+        const ext_type: FrameType = @fromBackingInt(0xfe);
+        for (0..6) |_| {
+            writeFrame(&writer.interface, ext_type, 0, 0, "ext") catch break;
+        }
+        var ga = try readFrameOfType(testing.allocator, &reader.interface, .goaway);
+        defer ga.deinit(testing.allocator);
+        try testing.expectEqual(@backingInt(ErrorCode.enhance_your_calm), std.mem.readInt(u32, ga.payload[4..8], .big));
+    }
+
+    // 2. Unsolicited SETTINGS(ACK) and PING(ACK) flood trips FloodGuard -> GOAWAY(ENHANCE_YOUR_CALM).
+    {
+        const fds = try newSocketPair();
+        var th_spawned = false;
+        errdefer if (!th_spawned) {
+            _ = c.close(fds[0]);
+            _ = c.close(fds[1]);
+        };
+        var srv: Server = .{
+            .io = testing.io,
+            .gpa = testing.allocator,
+            .handler = h2TestHandler,
+            .config = .{
+                .max_control_frames_per_window = 4,
+                .control_frame_window_ms = 10_000,
+            },
+        };
+        const th = try std.Thread.spawn(.{}, serveRawH2OnFd, .{ &srv, fds[0] });
+        th_spawned = true;
+        defer {
+            _ = c.close(fds[1]);
+            th.join();
+        }
+        var rbuf: [4096]u8 = undefined;
+        var wbuf: [4096]u8 = undefined;
+        var reader = peerStream(fds[1]).reader(testing.io, &rbuf);
+        var writer = peerStream(fds[1]).writer(testing.io, &wbuf);
+        try rawHandshake(&reader.interface, &writer.interface);
+
+        const fake_ping = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+        for (0..6) |i| {
+            if (i % 2 == 0) {
+                writeFrame(&writer.interface, .settings, flag_ack, 0, "") catch break;
+            } else {
+                writeFrame(&writer.interface, .ping, flag_ack, 0, &fake_ping) catch break;
+            }
+        }
+        var ga = try readFrameOfType(testing.allocator, &reader.interface, .goaway);
+        defer ga.deinit(testing.allocator);
+        try testing.expectEqual(@backingInt(ErrorCode.enhance_your_calm), std.mem.readInt(u32, ga.payload[4..8], .big));
+    }
+
+    // 3. Connection.releaseScratch shrinks oversized transient rx_scratch (> 64 KiB) back to 0.
+    {
+        var srv: Server = .{ .io = testing.io, .gpa = testing.allocator, .handler = h2TestHandler };
+        var sink_buf: [64]u8 = undefined;
+        var discard_w = Io.Writer.fixed(&sink_buf);
+        var conn: Connection = .{
+            .srv = &srv,
+            .gpa = testing.allocator,
+            .io = testing.io,
+            .cw = .{ .io = testing.io, .w = &discard_w, .gpa = testing.allocator },
+            .decoder = hpack.Decoder.init(testing.allocator, 4096),
+        };
+        defer conn.deinit();
+        const small = try conn.borrowScratch(4096);
+        try testing.expectEqual(@as(usize, 4096), small.len);
+        conn.releaseScratch();
+        try testing.expect(conn.rx_scratch.capacity >= our_max_frame_size); // <= 64 KiB retained
+        const big = try conn.borrowScratch(96 * 1024);
+        try testing.expectEqual(@as(usize, 96 * 1024), big.len);
+        conn.releaseScratch();
+        try testing.expectEqual(@as(usize, 0), conn.rx_scratch.capacity); // > 64 KiB freed
     }
 }
