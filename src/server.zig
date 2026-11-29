@@ -162,6 +162,11 @@ pub const Config = struct {
     /// Max wait (ms) for a `PING(ACK)` (or any inbound frame) after a keepalive
     /// `PING` before closing the dead connection (`0` defaults to `min(keepalive_time_ms, 20_000)`).
     keepalive_timeout_ms: u64 = 0,
+    /// When `true`, emits `RST_STREAM(NO_ERROR)` (RFC 9113 §8.1) when a handler
+    /// completes its response without reading the request body to EOF, signaling
+    /// uploading clients to stop sending remaining body bytes instead of stalling
+    /// on the stream receive window.
+    reset_early_response_streams: bool = false,
 };
 
 /// Effective inbound/advertised MAX_FRAME_SIZE, clamped to the RFC 7540 §6.5.2
@@ -757,17 +762,19 @@ const H2Sink = struct {
         const self: *H2Sink = @ptrCast(@alignCast(ctx));
         const st = self.stream;
         const conn = st.conn;
-        if (st.timed_out.load(.acquire)) return error.DeadlineExceeded;
         if (st.reset.load(.acquire) or conn.closing.load(.acquire)) return error.StreamReset;
         if (!isValidFinalStatus(res.status_code)) return error.InvalidHeader;
 
         const forbid_cl = contentLengthForbidden(st, res.status_code);
         const cl = if (forbid_cl) null else res.content_length;
         if (body.len == 0 or bodyForbidden(st, res.status_code)) {
+            // Allow header-only completion (e.g. gRPC Trailers-Only DEADLINE_EXCEEDED
+            // or empty 504) after `DeadlineExceeded`, matching `sendHead` + `finish`.
             _ = try conn.encodeAndWriteResponse(st, res.status_code, res.extra.items, cl, forbid_cl, "", true, false);
             st.response_finished.store(true, .release);
             return;
         }
+        if (st.timed_out.load(.acquire)) return error.DeadlineExceeded;
 
         const first_n = try conn.encodeAndWriteResponse(st, res.status_code, res.extra.items, cl, forbid_cl, body, true, true);
         res.head_sent = true;
@@ -903,6 +910,10 @@ const Connection = struct {
     /// thread-only: new streams are refused while in-flight workers finish.
     draining: bool = false,
     closing: std.atomic.Value(bool) = .init(false),
+    /// Per-connection sticky abort event set by `noteWriteFailure` so this
+    /// connection's idle reader wakes immediately (even if it is the `stop_poller`
+    /// leader) without thundering-herd waking all other idle connections on `Server`.
+    close_event: Io.Event = .unset,
     /// Reusable inbound frame payload scratch buffer (reader-thread-only, #41).
     rx_scratch: std.ArrayList(u8) = .empty,
     /// Unacknowledged server `SETTINGS` frames sent (initialized to 1 for initial
@@ -1048,10 +1059,9 @@ const Connection = struct {
 
     fn noteWriteFailure(self: *Connection) void {
         if (!self.closing.swap(true, .acq_rel)) {
+            self.close_event.set(self.io);
             self.wakeAllSenders();
             self.wakeReceivers();
-            _ = self.srv.stop_wake.fetchAdd(1, .release);
-            self.io.futexWake(u32, &self.srv.stop_wake.raw, std.math.maxInt(u32));
         }
     }
 
@@ -1521,8 +1531,13 @@ fn readSliceTimedNs(conn: *Connection, r: *Io.Reader, buf: []u8, ns: i96) !void 
 }
 
 const IdleWait = enum { stopped, timeout, aborted, canceled };
-const IdleReadOp = union(enum) { work: anyerror!usize, wait: IdleWait };
+const IdleReadOp = union(enum) { work: anyerror!usize, wait: IdleWait, abort: bool };
 const IdleHeaderResult = enum { frame, stopped };
+
+fn waitConnClose(conn: *Connection) bool {
+    conn.close_event.wait(conn.io) catch return false;
+    return true;
+}
 
 /// Coarse interval at which the single elected leader connection checks
 /// async-signal-safe `Server.stop` when callers only `store(true)` without
@@ -1707,7 +1722,7 @@ fn readIdleHeader(conn: *Connection, r: *Io.Reader, hb: *[9]u8, timeout_ms: u64,
         return .frame;
     }
 
-    var buf: [2]IdleReadOp = undefined;
+    var buf: [3]IdleReadOp = undefined;
     var sel = Io.Select(IdleReadOp).init(conn.io, &buf);
     errdefer while (sel.cancel()) |_| {};
     // Spawn the stop/timeout waiter first so `.work` is never cancelled
@@ -1721,18 +1736,23 @@ fn readIdleHeader(conn: *Connection, r: *Io.Reader, hb: *[9]u8, timeout_ms: u64,
         try r.readSliceAll(hb);
         return .frame;
     };
+    sel.concurrent(.abort, waitConnClose, .{conn}) catch {};
     const first = try sel.await();
     var got_n: ?usize = switch (first) {
         .work => |res| if (res) |n| n else |_| null,
-        .wait => null,
+        .wait, .abort => null,
     };
     var work_err: ?anyerror = switch (first) {
         .work => |res| if (res) |_| null else |e| e,
-        .wait => null,
+        .wait, .abort => null,
     };
     var wait_res: ?IdleWait = switch (first) {
         .wait => |w| w,
-        .work => null,
+        .work, .abort => null,
+    };
+    var aborted = switch (first) {
+        .abort => |a| a,
+        .work, .wait => false,
     };
     while (sel.cancel()) |leftover| switch (leftover) {
         .work => |res| if (res) |n| {
@@ -1742,6 +1762,9 @@ fn readIdleHeader(conn: *Connection, r: *Io.Reader, hb: *[9]u8, timeout_ms: u64,
         },
         .wait => |w| {
             wait_res = w;
+        },
+        .abort => |a| if (a) {
+            aborted = true;
         },
     };
     if (got_n) |n| {
@@ -1754,6 +1777,7 @@ fn readIdleHeader(conn: *Connection, r: *Io.Reader, hb: *[9]u8, timeout_ms: u64,
     // explicitly returned `EndOfStream` (never caused by cancellation).
     if (first == .work) return work_err orelse error.Canceled;
     if (work_err) |e| if (e == error.EndOfStream) return error.EndOfStream;
+    if (aborted) return error.WriteFailed;
     if (wait_res) |w| switch (w) {
         .stopped => return .stopped,
         .timeout => return error.Timeout,
@@ -1919,10 +1943,84 @@ fn readDrainHeader(conn: *Connection, r: *Io.Reader, hb: *[9]u8) !bool {
     return work_err orelse error.Canceled;
 }
 
+const PrefaceWait = enum { stopped, timeout, canceled };
+const PrefaceOp = union(enum) { work: anyerror!void, wait: PrefaceWait };
+
+fn prefaceWaitThunk(srv: *Server) PrefaceWait {
+    const start_ns = Io.Timestamp.now(srv.io, .awake).nanoseconds;
+    const deadline_ns: ?i96 = if (srv.config.head_timeout_ms > 0)
+        start_ns + @as(i96, srv.config.head_timeout_ms) * std.time.ns_per_ms
+    else
+        null;
+    while (true) {
+        if (broadcastIfStopped(srv)) return .stopped;
+        var wait_ns: i96 = stop_poll_ns;
+        if (deadline_ns) |dl| {
+            const now = Io.Timestamp.now(srv.io, .awake).nanoseconds;
+            if (now >= dl) return .timeout;
+            wait_ns = @min(wait_ns, dl - now);
+        }
+        srv.stop_event.waitTimeout(srv.io, .{
+            .duration = .{ .raw = .{ .nanoseconds = wait_ns }, .clock = .awake },
+        }) catch |err| switch (err) {
+            error.Timeout => continue,
+            error.Canceled => return .canceled,
+        };
+        srv.requestStop();
+        return .stopped;
+    }
+}
+
+/// Reads the 24-byte HTTP/2 client connection preface bounded by `head_timeout_ms`
+/// while waking promptly on `Server.requestStop()` / `Server.stop`.
+fn readPreface(srv: *Server, r: *Io.Reader, pf: *[preface.len]u8) !void {
+    if (broadcastIfStopped(srv)) return error.Stopped;
+    if (r.bufferedLen() >= pf.len) return r.readSliceAll(pf);
+    var buf: [2]PrefaceOp = undefined;
+    var sel = Io.Select(PrefaceOp).init(srv.io, &buf);
+    errdefer while (sel.cancel()) |_| {};
+    sel.concurrent(.wait, prefaceWaitThunk, .{srv}) catch return r.readSliceAll(pf);
+    sel.concurrent(.work, readSliceThunk, .{ r, pf[0..] }) catch {
+        while (sel.cancel()) |_| {}
+        return r.readSliceAll(pf);
+    };
+    const first = try sel.await();
+    var work_ok = switch (first) {
+        .work => |res| if (res) |_| true else |_| false,
+        .wait => false,
+    };
+    var work_err: ?anyerror = switch (first) {
+        .work => |res| if (res) |_| null else |e| e,
+        .wait => null,
+    };
+    var wait_res: ?PrefaceWait = switch (first) {
+        .wait => |w| w,
+        .work => null,
+    };
+    while (sel.cancel()) |leftover| switch (leftover) {
+        .work => |res| if (res) |_| {
+            work_ok = true;
+        } else |e| {
+            if (work_err == null) work_err = e;
+        },
+        .wait => |w| {
+            wait_res = w;
+        },
+    };
+    if (work_ok) return;
+    if (first == .work) return work_err orelse error.Canceled;
+    if (wait_res) |w| switch (w) {
+        .stopped => return error.Stopped,
+        .timeout => return error.Timeout,
+        .canceled => {},
+    };
+    return work_err orelse error.Canceled;
+}
+
 /// Entry point: drive an HTTP/2 connection over `r`/`w` (any duplex transport).
 pub fn serveConn(srv: *Server, r: *Io.Reader, w: *Io.Writer, client_ip: ?[]const u8, scheme: []const u8) void {
     var pf: [preface.len]u8 = undefined;
-    runTimed(srv.io, srv.config.head_timeout_ms, readSliceThunk, .{ r, pf[0..] }) catch return;
+    readPreface(srv, r, &pf) catch return;
     if (!std.mem.eql(u8, &pf, preface)) {
         log.warn("bad HTTP/2 preface", .{});
         return;
@@ -3507,7 +3605,13 @@ fn runStream(st: *H2Stream) void {
             // would be a use-after-free. Equivalent to the old `thread.join()`.
             st.watchdog_done.waitUncancelable(conn.io);
         }
-        removeCompletedStream(conn, st);
+        const early_closed = removeCompletedStream(conn, st);
+        // Optionally emit RFC 9113 §8.1 `RST_STREAM(NO_ERROR)` after an early
+        // response whose request send half is still open so uploading clients
+        // stop immediately instead of stalling on the stream receive window.
+        if (early_closed and conn.srv.config.reset_early_response_streams and !conn.closing.load(.acquire)) {
+            rstStreamCode(conn, st.id, .no_error);
+        }
         // Return connection-level credit for body bytes the handler never
         // consumed, and flush any remaining sub-threshold conn_recv_pending
         // credit so the peer regains the full connection window once this
@@ -3534,6 +3638,7 @@ fn runStream(st: *H2Stream) void {
         .arena = st.arena(),
         .sink = h2.sink(),
         .minor_version = 0,
+        .suppress_body = std.mem.eql(u8, st.req.method, "HEAD"),
     };
     var ctx: types.Context = .{
         .req = &st.req,
@@ -3581,7 +3686,8 @@ fn runStream(st: *H2Stream) void {
     };
 }
 
-fn removeCompletedStream(conn: *Connection, st: *H2Stream) void {
+fn removeCompletedStream(conn: *Connection, st: *H2Stream) bool {
+    var early_closed = false;
     conn.streams_mu.lockUncancelable(conn.io);
     _ = conn.streams.remove(st.id);
     // After streams.remove, the reader can no longer deliver DATA/trailers to
@@ -3589,8 +3695,10 @@ fn removeCompletedStream(conn: *Connection, st: *H2Stream) void {
     if (st.response_finished.load(.acquire) and !st.reset.load(.acquire) and !st.rx_eof) {
         conn.early_closed[conn.early_closed_pos] = .{ .sid = st.id, .recv_window = st.recv_window };
         conn.early_closed_pos = (conn.early_closed_pos + 1) % conn.early_closed.len;
+        early_closed = true;
     }
     conn.streams_mu.unlock(conn.io);
+    return early_closed;
 }
 
 fn removeStream(conn: *Connection, sid: u31) void {
@@ -5417,7 +5525,7 @@ test "h2: trailers containing a pseudo-header reset the stream (protocol_error)"
     try writeFrame(&writer.interface, .data, 0, 1, "body");
     // Trailers must not contain pseudo-headers; include ":method" to violate that.
     var tblock: std.ArrayList(u8) = .empty;
-    try hpack.Encoder.encodeTrailers(arena_state.allocator(), &tblock, &[_]hpack.Header{.{ .name = ":method", .value = "GET" }});
+    try hpack.Encoder.encodeTrailersUnchecked(arena_state.allocator(), &tblock, &[_]hpack.Header{.{ .name = ":method", .value = "GET" }});
     try writeFrame(&writer.interface, .headers, flag_end_headers | flag_end_stream, 1, tblock.items);
 
     var rst = try readFrameOfType(testing.allocator, &reader.interface, .rst_stream);
@@ -7348,7 +7456,7 @@ test "server rejects te header in request trailers and non-tchar header names (#
     var t_arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer t_arena.deinit();
     var t_block: std.ArrayList(u8) = .empty;
-    try hpack.Encoder.encodeTrailers(t_arena.allocator(), &t_block, &.{.{ .name = "te", .value = "trailers" }});
+    try hpack.Encoder.encodeTrailersUnchecked(t_arena.allocator(), &t_block, &.{.{ .name = "te", .value = "trailers" }});
     try writeFrame(&writer.interface, .headers, flag_end_headers | flag_end_stream, 1, t_block.items);
 
     var rst1 = try readFrameOfType(testing.allocator, &reader.interface, .rst_stream);
@@ -7358,7 +7466,7 @@ test "server rejects te header in request trailers and non-tchar header names (#
 
     // Stream 3: header name containing delimiter `=` -> RST(PROTOCOL_ERROR).
     var bad_block: std.ArrayList(u8) = .empty;
-    try hpack.Encoder.encodeRequest(t_arena.allocator(), &bad_block, "GET", "https", "/", "example.com", &.{
+    try hpack.Encoder.encodeRequestUnchecked(t_arena.allocator(), &bad_block, "GET", "https", "/", "example.com", &.{
         .{ .name = "bad=name", .value = "1" },
     });
     try writeFrame(&writer.interface, .headers, flag_end_headers | flag_end_stream, 3, bad_block.items);
@@ -11160,5 +11268,228 @@ test "R3 Batch 2 server regressions: idle_timeout vs active streams, preface hea
         proto2.putSetting(s_bad[6..12], set_enable_push, 2);
         try testing.expect(!handleSettings(&conn, .{ .length = 12, .ftype = .settings, .flags = 0, .sid = 0 }, &s_bad));
         try testing.expectEqual(@as(u32, 16384), conn.peer.max_frame_size.load(.acquire));
+    }
+}
+
+test "R4: header-only DeadlineExceeded recovery, noteWriteFailure without global thundering herd, preface stop wakeup, and optional early-response RST" {
+    // 1. Header-only gRPC Trailers-Only DEADLINE_EXCEEDED (`res.header` + `res.finish()` via sendComplete)
+    //    and empty `res.send(504, ...)` succeed after `DeadlineExceeded` without emitting RST_STREAM.
+    {
+        const RecoveryHandler = struct {
+            fn handle(ctx: *types.Context) anyerror!void {
+                ctx.setDeadlineIn(30 * std.time.ns_per_ms);
+                var tmp: [16]u8 = undefined;
+                _ = ctx.body_reader.?.read(&tmp) catch |err| {
+                    if (err == error.DeadlineExceeded) {
+                        if (std.mem.eql(u8, ctx.req.target, "/grpc-to")) {
+                            ctx.res.status(200);
+                            try ctx.res.header("content-type", "application/grpc");
+                            try ctx.res.header("grpc-status", "4");
+                            try ctx.res.finish();
+                            return;
+                        }
+                        try ctx.res.send(504, "text/plain", "");
+                        return;
+                    }
+                    return err;
+                };
+            }
+        };
+
+        const fds = try newSocketPair();
+        defer _ = c.close(fds[1]);
+        var srv: Server = .{ .io = testing.io, .gpa = testing.allocator, .handler = RecoveryHandler.handle };
+        const th = try std.Thread.spawn(.{}, serveRawH2OnFd, .{ &srv, fds[0] });
+        defer {
+            srv.requestStop();
+            th.join();
+        }
+        var rbuf: [4096]u8 = undefined;
+        var wbuf: [4096]u8 = undefined;
+        var reader = peerStream(fds[1]).reader(testing.io, &rbuf);
+        var writer = peerStream(fds[1]).writer(testing.io, &wbuf);
+        try rawHandshake(&reader.interface, &writer.interface);
+
+        var enc_blk: std.ArrayList(u8) = .empty;
+        defer enc_blk.deinit(testing.allocator);
+        try hpack.Encoder.encodeRequest(testing.allocator, &enc_blk, "POST", "https", "/grpc-to", "example.com", &.{});
+        try writeFrame(&writer.interface, .headers, flag_end_headers, 1, enc_blk.items);
+
+        enc_blk.clearRetainingCapacity();
+        try hpack.Encoder.encodeRequest(testing.allocator, &enc_blk, "POST", "https", "/504", "example.com", &.{});
+        try writeFrame(&writer.interface, .headers, flag_end_headers, 3, enc_blk.items);
+
+        var dec = hpack.Decoder.init(testing.allocator, 4096);
+        defer dec.deinit();
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var got_1 = false;
+        var got_3 = false;
+        var saw_rst = false;
+        while (!got_1 or !got_3) {
+            var f = try readFrameAlloc(testing.allocator, &reader.interface);
+            defer f.deinit(testing.allocator);
+            if (f.header.ftype == .rst_stream) saw_rst = true;
+            if (f.header.ftype == .headers and (f.header.flags & flag_end_stream != 0)) {
+                const hs = try dec.decode(arena.allocator(), f.payload);
+                if (f.header.sid == 1) {
+                    var saw_grpc = false;
+                    for (hs) |h| if (std.mem.eql(u8, h.name, "grpc-status") and std.mem.eql(u8, h.value, "4")) {
+                        saw_grpc = true;
+                    };
+                    try testing.expect(saw_grpc);
+                    got_1 = true;
+                } else if (f.header.sid == 3) {
+                    var saw_504 = false;
+                    for (hs) |h| if (std.mem.eql(u8, h.name, ":status") and std.mem.eql(u8, h.value, "504")) {
+                        saw_504 = true;
+                    };
+                    try testing.expect(saw_504);
+                    got_3 = true;
+                }
+            }
+        }
+        try testing.expect(!saw_rst);
+    }
+
+    // 2. `Connection.noteWriteFailure` wakes a leader connection blocked in `readIdleHeader`
+    //    immediately (< 120ms, not 200ms `stop_poll_ns`), AND a follower connection's write
+    //    failure wakes immediately WITHOUT bumping `srv.stop_wake` (zero global thundering herd).
+    {
+        // 2a. Leader connection wakes immediately on `noteWriteFailure`.
+        {
+            const fds = try newSocketPair();
+            defer _ = c.close(fds[0]);
+            defer _ = c.close(fds[1]);
+            var srv: Server = .{ .io = testing.io, .gpa = testing.allocator, .handler = h2TestHandler };
+            var rbuf: [64]u8 = undefined;
+            var wbuf: [64]u8 = undefined;
+            var sr = peerStream(fds[0]).reader(testing.io, &rbuf);
+            var sw = peerStream(fds[0]).writer(testing.io, &wbuf);
+            var conn: Connection = .{
+                .srv = &srv,
+                .gpa = testing.allocator,
+                .io = testing.io,
+                .cw = .{ .io = testing.io, .w = &sw.interface, .gpa = testing.allocator },
+                .decoder = hpack.Decoder.init(testing.allocator, 4096),
+            };
+            defer conn.deinit();
+
+            const Trigger = struct {
+                fn run(cptr: *Connection) void {
+                    var spins: usize = 0;
+                    while (cptr.srv.stop_poller.load(.acquire) == 0 and spins < 100) : (spins += 1) {
+                        Io.sleep(cptr.io, .{ .nanoseconds = 2 * std.time.ns_per_ms }, .awake) catch {};
+                    }
+                    cptr.noteWriteFailure();
+                }
+            };
+            const trig = try std.Thread.spawn(.{}, Trigger.run, .{&conn});
+            defer trig.join();
+
+            var hb: [9]u8 = undefined;
+            const t0 = Io.Timestamp.now(testing.io, .awake).nanoseconds;
+            const res = readIdleHeader(&conn, &sr.interface, &hb, 5_000, false);
+            const elapsed_ms = @divTrunc(Io.Timestamp.now(testing.io, .awake).nanoseconds - t0, std.time.ns_per_ms);
+            try testing.expectError(error.WriteFailed, res);
+            try testing.expect(elapsed_ms < 120);
+        }
+
+        // 2b. Follower connection (`stop_poller` already held by another leader) wakes
+        //     immediately on `noteWriteFailure` with ZERO increments to global `srv.stop_wake`.
+        {
+            const fds = try newSocketPair();
+            defer _ = c.close(fds[0]);
+            defer _ = c.close(fds[1]);
+            var srv: Server = .{ .io = testing.io, .gpa = testing.allocator, .handler = h2TestHandler };
+            // Pretend another healthy idle connection holds the leader token.
+            srv.stop_poller.store(1, .release);
+            var rbuf: [64]u8 = undefined;
+            var wbuf: [64]u8 = undefined;
+            var sr = peerStream(fds[0]).reader(testing.io, &rbuf);
+            var sw = peerStream(fds[0]).writer(testing.io, &wbuf);
+            var conn: Connection = .{
+                .srv = &srv,
+                .gpa = testing.allocator,
+                .io = testing.io,
+                .cw = .{ .io = testing.io, .w = &sw.interface, .gpa = testing.allocator },
+                .decoder = hpack.Decoder.init(testing.allocator, 4096),
+            };
+            defer conn.deinit();
+
+            const Trigger = struct {
+                fn run(cptr: *Connection) void {
+                    Io.sleep(cptr.io, .{ .nanoseconds = 15 * std.time.ns_per_ms }, .awake) catch {};
+                    cptr.noteWriteFailure();
+                }
+            };
+            const before_wake = srv.stop_wake.load(.acquire);
+            const trig = try std.Thread.spawn(.{}, Trigger.run, .{&conn});
+            defer trig.join();
+
+            var hb: [9]u8 = undefined;
+            const t0 = Io.Timestamp.now(testing.io, .awake).nanoseconds;
+            const res = readIdleHeader(&conn, &sr.interface, &hb, 5_000, false);
+            const elapsed_ms = @divTrunc(Io.Timestamp.now(testing.io, .awake).nanoseconds - t0, std.time.ns_per_ms);
+            try testing.expectError(error.WriteFailed, res);
+            try testing.expect(elapsed_ms < 120);
+            try testing.expectEqual(before_wake, srv.stop_wake.load(.acquire));
+        }
+    }
+
+    // 3. `serveConn` stalled before the client preface wakes promptly on `Server.requestStop()`.
+    {
+        const fds = try newSocketPair();
+        defer _ = c.close(fds[1]);
+        var srv: Server = .{
+            .io = testing.io,
+            .gpa = testing.allocator,
+            .handler = h2TestHandler,
+            .config = .{ .head_timeout_ms = 30_000 },
+        };
+        const th = try std.Thread.spawn(.{}, serveRawH2OnFd, .{ &srv, fds[0] });
+        Io.sleep(testing.io, .{ .nanoseconds = 15 * std.time.ns_per_ms }, .awake) catch {};
+        const t0 = Io.Timestamp.now(testing.io, .awake).nanoseconds;
+        srv.requestStop();
+        th.join();
+        const elapsed_ms = @divTrunc(Io.Timestamp.now(testing.io, .awake).nanoseconds - t0, std.time.ns_per_ms);
+        try testing.expect(elapsed_ms < 500);
+    }
+
+    // 4. `Config.reset_early_response_streams = true` emits RST_STREAM(NO_ERROR) after an early response.
+    {
+        const EarlyOk = struct {
+            fn handle(ctx: *types.Context) anyerror!void {
+                try ctx.res.send(401, "text/plain", "denied");
+            }
+        };
+        const fds = try newSocketPair();
+        defer _ = c.close(fds[1]);
+        var srv: Server = .{
+            .io = testing.io,
+            .gpa = testing.allocator,
+            .handler = EarlyOk.handle,
+            .config = .{ .reset_early_response_streams = true },
+        };
+        const th = try std.Thread.spawn(.{}, serveRawH2OnFd, .{ &srv, fds[0] });
+        defer {
+            srv.requestStop();
+            th.join();
+        }
+        var rbuf: [4096]u8 = undefined;
+        var wbuf: [4096]u8 = undefined;
+        var reader = peerStream(fds[1]).reader(testing.io, &rbuf);
+        var writer = peerStream(fds[1]).writer(testing.io, &wbuf);
+        try rawHandshake(&reader.interface, &writer.interface);
+
+        var req_blk: std.ArrayList(u8) = .empty;
+        defer req_blk.deinit(testing.allocator);
+        try hpack.Encoder.encodeRequest(testing.allocator, &req_blk, "POST", "https", "/upload", "example.com", &.{});
+        try writeFrame(&writer.interface, .headers, flag_end_headers, 1, req_blk.items);
+
+        var rst = try readFrameOfType(testing.allocator, &reader.interface, .rst_stream);
+        defer rst.deinit(testing.allocator);
+        try testing.expectEqual(@as(u31, 1), rst.header.sid);
+        try testing.expectEqual(@backingInt(ErrorCode.no_error), std.mem.readInt(u32, rst.payload[0..4], .big));
     }
 }

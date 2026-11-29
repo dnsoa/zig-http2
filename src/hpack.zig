@@ -6,13 +6,16 @@
 //! encoder and decoder tables, and sharing one corrupts indices under real
 //! multiplexing.
 //!
-//! Split by direction, which also makes the server side lock-free:
-//!   * `Decoder` — owns the *request* dynamic table. Only the connection reader
+//! Split by direction to match RFC 7541 §3.2:
+//!   * `Decoder` — owns the inbound dynamic table. Only the connection reader
 //!     thread decodes (HEADERS must be processed in on-wire order), so it needs
 //!     no lock. Implements every representation incl. incremental indexing.
-//!   * `Encoder` — stateless. Emits responses as static-table references +
-//!     literals *without* dynamic indexing, so it holds no per-connection state
-//!     and any worker thread can call it concurrently. Fully RFC-compliant.
+//!   * `EncoderContext` — connection-stateful outbound encoder with a bounded
+//!     circular dynamic table, RFC 7541 §4.2 table-size updates, and selective
+//!     indexing (serialized under `FrameWriter.mu` in exact wire order).
+//!   * `Encoder` — stateless static-table + literal-without-indexing encoder
+//!     with the same outbound RFC 9113/9110 header validation guards (plus
+//!     `*Unchecked` raw wire helpers for tests/fuzzing).
 
 const std = @import("std");
 const types = @import("types.zig");
@@ -410,12 +413,7 @@ pub const EncoderContext = struct {
         // Pre-validate status and all application headers BEFORE mutating `self.dyn`
         // or flushing pending table-size updates so an invalid header never
         // desynchronizes the connection's HPACK state.
-        if (status < 100 or status > 599 or status == 101) return Error.InvalidHeader;
-        for (headers) |h| {
-            if (!proto.isValidOutboundHeaderName(h.name) or !proto.isValidFieldValue(h.value)) {
-                return Error.InvalidHeader;
-            }
-        }
+        try validateResponseFields(status, headers);
         try self.flushPendingTableSizeUpdates(gpa, out);
 
         var sbuf: [5]u8 = undefined;
@@ -468,56 +466,8 @@ pub const EncoderContext = struct {
         protocol: ?[]const u8,
         headers: []const Header,
     ) Error!void {
-        if (!proto.isValidToken(method)) return Error.InvalidHeader;
-        const is_connect = std.mem.eql(u8, method, "CONNECT");
-        const is_plain_connect = is_connect and protocol == null;
-        if (is_plain_connect) {
-            // RFC 9113 §8.5 / RFC 9110 §9.3.6: plain CONNECT MUST include `host:port` `:authority` and omit `:scheme`/`:path`.
-            if (!proto.isValidConnectAuthority(authority)) return Error.InvalidHeader;
-        } else {
-            if (protocol) |pr| {
-                // RFC 8441 §4: `:protocol` is only valid on Extended CONNECT with non-empty valid `:authority`.
-                if (!is_connect or !proto.isValidToken(pr) or !proto.isValidAuthority(authority)) {
-                    return Error.InvalidHeader;
-                }
-            }
-            if (!proto.isValidScheme(scheme) or path.len == 0) {
-                return Error.InvalidHeader;
-            }
-            for (path) |ch| {
-                if (ch <= 0x20 or ch >= 0x7f) return Error.InvalidHeader;
-            }
-            // RFC 9113 §8.3.1: for http/https/ws/wss URIs, `:path` MUST start
-            // with '/' unless the request is `OPTIONS *`.
-            const is_http_like = std.ascii.eqlIgnoreCase(scheme, "http") or
-                std.ascii.eqlIgnoreCase(scheme, "https") or
-                std.ascii.eqlIgnoreCase(scheme, "ws") or
-                std.ascii.eqlIgnoreCase(scheme, "wss");
-            if (is_http_like and path[0] != '/' and !(std.mem.eql(u8, method, "OPTIONS") and std.mem.eql(u8, path, "*"))) {
-                return Error.InvalidHeader;
-            }
-            if (authority.len > 0 and !proto.isValidAuthority(authority)) {
-                return Error.InvalidHeader;
-            }
-        }
-        var saw_host = false;
-        for (headers) |h| {
-            if (!proto.isValidOutboundHeaderName(h.name) or !proto.isValidFieldValue(h.value)) {
-                return Error.InvalidHeader;
-            }
-            if (std.ascii.eqlIgnoreCase(h.name, "host")) {
-                if (saw_host) return Error.InvalidHeader;
-                saw_host = true;
-                const valid_host = if (is_plain_connect)
-                    proto.isValidConnectAuthority(h.value)
-                else
-                    proto.isValidAuthority(h.value);
-                if (!valid_host) return Error.InvalidHeader;
-                if (authority.len > 0 and !std.ascii.eqlIgnoreCase(h.value, authority)) {
-                    return Error.InvalidHeader;
-                }
-            }
-        }
+        try validateRequestFields(method, scheme, path, authority, protocol, headers);
+        const is_plain_connect = std.mem.eql(u8, method, "CONNECT") and protocol == null;
         try self.flushPendingTableSizeUpdates(gpa, out);
 
         try self.emitFieldLower(gpa, out, ":method", method);
@@ -546,13 +496,7 @@ pub const EncoderContext = struct {
         out: *std.ArrayList(u8),
         headers: []const Header,
     ) Error!void {
-        for (headers) |h| {
-            if (!proto.isValidOutboundHeaderName(h.name) or !proto.isValidFieldValue(h.value) or
-                isConnectionSpecific(h.name) or std.ascii.eqlIgnoreCase(h.name, "te"))
-            {
-                return Error.InvalidHeader;
-            }
-        }
+        try validateTrailerFields(headers);
         try self.flushPendingTableSizeUpdates(gpa, out);
         for (headers) |h| {
             try self.emitField(gpa, out, h.name, h.value);
@@ -628,23 +572,129 @@ pub const EncoderContext = struct {
     }
 };
 
-/// Stateless response encoder: static-table indexed where possible, otherwise
+fn validateResponseFields(status: u16, headers: []const Header) Error!void {
+    if (status < 100 or status > 599 or status == 101) return Error.InvalidHeader;
+    for (headers) |h| {
+        if (!proto.isValidOutboundHeaderName(h.name) or !proto.isValidFieldValue(h.value)) {
+            return Error.InvalidHeader;
+        }
+    }
+}
+
+fn validateRequestFields(
+    method: []const u8,
+    scheme: []const u8,
+    path: []const u8,
+    authority: []const u8,
+    protocol: ?[]const u8,
+    headers: []const Header,
+) Error!void {
+    if (!proto.isValidToken(method)) return Error.InvalidHeader;
+    const is_connect = std.mem.eql(u8, method, "CONNECT");
+    const is_plain_connect = is_connect and protocol == null;
+    if (is_plain_connect) {
+        // RFC 9113 §8.5 / RFC 9110 §9.3.6: plain CONNECT MUST include `host:port` `:authority` and omit `:scheme`/`:path`.
+        if (!proto.isValidConnectAuthority(authority)) return Error.InvalidHeader;
+    } else {
+        if (protocol) |pr| {
+            // RFC 8441 §4: `:protocol` is only valid on Extended CONNECT with non-empty valid `:authority`.
+            if (!is_connect or !proto.isValidToken(pr) or !proto.isValidAuthority(authority)) {
+                return Error.InvalidHeader;
+            }
+        }
+        if (!proto.isValidScheme(scheme) or path.len == 0) {
+            return Error.InvalidHeader;
+        }
+        for (path) |ch| {
+            if (ch <= 0x20 or ch >= 0x7f) return Error.InvalidHeader;
+        }
+        // RFC 9113 §8.3.1: for http/https/ws/wss URIs, `:path` MUST start
+        // with '/' unless the request is `OPTIONS *`.
+        const is_http_like = std.ascii.eqlIgnoreCase(scheme, "http") or
+            std.ascii.eqlIgnoreCase(scheme, "https") or
+            std.ascii.eqlIgnoreCase(scheme, "ws") or
+            std.ascii.eqlIgnoreCase(scheme, "wss");
+        if (is_http_like and path[0] != '/' and !(std.mem.eql(u8, method, "OPTIONS") and std.mem.eql(u8, path, "*"))) {
+            return Error.InvalidHeader;
+        }
+        if (authority.len > 0 and !proto.isValidAuthority(authority)) {
+            return Error.InvalidHeader;
+        }
+    }
+    var saw_host = false;
+    for (headers) |h| {
+        if (!proto.isValidOutboundHeaderName(h.name)) return Error.InvalidHeader;
+        if (std.ascii.eqlIgnoreCase(h.name, "te")) {
+            // Allow HTTP/1.1 OWS around `te` (trimmed & normalized to `"trailers"` on emit),
+            // while still rejecting CTLs / CRLF / NUL inside the value.
+            if (!proto.isValidFieldValue(std.mem.trim(u8, h.value, " \t"))) return Error.InvalidHeader;
+            continue;
+        }
+        if (!proto.isValidFieldValue(h.value)) return Error.InvalidHeader;
+        if (std.ascii.eqlIgnoreCase(h.name, "host")) {
+            if (saw_host) return Error.InvalidHeader;
+            saw_host = true;
+            const valid_host = if (is_plain_connect)
+                proto.isValidConnectAuthority(h.value)
+            else
+                proto.isValidAuthority(h.value);
+            if (!valid_host) return Error.InvalidHeader;
+            if (authority.len > 0 and !std.ascii.eqlIgnoreCase(h.value, authority)) {
+                return Error.InvalidHeader;
+            }
+        }
+    }
+}
+
+fn validateTrailerFields(headers: []const Header) Error!void {
+    for (headers) |h| {
+        if (!proto.isValidOutboundHeaderName(h.name) or !proto.isValidFieldValue(h.value) or
+            isConnectionSpecific(h.name) or std.ascii.eqlIgnoreCase(h.name, "te"))
+        {
+            return Error.InvalidHeader;
+        }
+    }
+}
+
+/// Stateless header encoder: static-table indexed where possible, otherwise
 /// literal-without-indexing (no dynamic-table mutation). Names are lowercased
-/// (h2 requires it) and connection-specific headers are dropped.
+/// (h2 requires it), connection-specific headers are dropped, and outbound
+/// status/pseudo-header/field syntax is validated identically to `EncoderContext`.
 pub const Encoder = struct {
-    /// Appends a complete response header block (`:status` first, then `headers`)
-    /// to `out`. `headers` names may be any case; names/values are Huffman-encoded
-    /// via `emitLiteral`'s shorter-of-two choice (RFC 7541 §5.2), raw otherwise.
+    /// Appends a validated response header block (`:status` first, then `headers`)
+    /// to `out`. Strips `content-length` on `1xx` / `204` responses (RFC 9110 §8.6).
     pub fn encodeResponse(
         arena: std.mem.Allocator,
         out: *std.ArrayList(u8),
         status: u16,
         headers: []const Header,
     ) Error!void {
+        try validateResponseFields(status, headers);
+        return encodeResponseInner(arena, out, status, headers, status < 200 or status == 204);
+    }
+
+    /// Raw unchecked response header encoder (skips RFC 9113/9110 validation and
+    /// `1xx`/`204` `content-length` stripping). Intended for tests/fuzzers that
+    /// deliberately construct malformed wire blocks.
+    pub fn encodeResponseUnchecked(
+        arena: std.mem.Allocator,
+        out: *std.ArrayList(u8),
+        status: u16,
+        headers: []const Header,
+    ) Error!void {
+        return encodeResponseInner(arena, out, status, headers, false);
+    }
+
+    fn encodeResponseInner(
+        arena: std.mem.Allocator,
+        out: *std.ArrayList(u8),
+        status: u16,
+        headers: []const Header,
+        forbid_cl: bool,
+    ) Error!void {
         // :status — use a static full-entry index when one exists, else literal.
-        // Sized for the widest u16 ("65535"): `status` comes from the handler
-        // via `Response.status`, so a 4- or 5-digit code is a caller bug, not a
-        // reason to hit `catch unreachable` and panic the connection.
+        // Sized for the widest u16 ("65535"): `encodeResponseUnchecked` may format
+        // 4- or 5-digit status codes without panicking.
         var sbuf: [5]u8 = undefined;
         const status_str = std.fmt.bufPrint(&sbuf, "{d}", .{status}) catch unreachable;
         if (hp.StaticTable.findNameValue(":status", status_str)) |idx| {
@@ -657,15 +707,13 @@ pub const Encoder = struct {
         for (headers) |h| {
             // RFC 9113 §8.2.2: drop connection-specific headers and any `te` on responses.
             if (isConnectionSpecific(h.name) or std.ascii.eqlIgnoreCase(h.name, "te")) continue;
+            if (forbid_cl and std.ascii.eqlIgnoreCase(h.name, "content-length")) continue;
             try emitField(arena, out, h.name, h.value);
         }
     }
 
-    /// Appends a complete **request** header block: the pseudo-headers
-    /// `:method`/`:scheme`/`:path`/`:authority` (in order) followed by
-    /// `headers`. Used by the HTTP/2 client (e.g. a gRPC client). Names are
-    /// lowercased; names/values are Huffman-encoded via `emitLiteral`'s
-    /// shorter-of-two choice (RFC 7541 §5.2), raw otherwise.
+    /// Appends a validated **request** header block: the pseudo-headers
+    /// `:method`/`:scheme`/`:path`/`:authority` (in order) followed by `headers`.
     pub fn encodeRequest(
         arena: std.mem.Allocator,
         out: *std.ArrayList(u8),
@@ -678,7 +726,35 @@ pub const Encoder = struct {
         return encodeRequestEx(arena, out, method, scheme, path, authority, null, headers);
     }
 
+    /// Raw unchecked request header encoder for tests/fuzzing.
+    pub fn encodeRequestUnchecked(
+        arena: std.mem.Allocator,
+        out: *std.ArrayList(u8),
+        method: []const u8,
+        scheme: []const u8,
+        path: []const u8,
+        authority: []const u8,
+        headers: []const Header,
+    ) Error!void {
+        return encodeRequestExUnchecked(arena, out, method, scheme, path, authority, null, headers);
+    }
+
     pub fn encodeRequestEx(
+        arena: std.mem.Allocator,
+        out: *std.ArrayList(u8),
+        method: []const u8,
+        scheme: []const u8,
+        path: []const u8,
+        authority: []const u8,
+        protocol: ?[]const u8,
+        headers: []const Header,
+    ) Error!void {
+        try validateRequestFields(method, scheme, path, authority, protocol, headers);
+        return encodeRequestExUnchecked(arena, out, method, scheme, path, authority, protocol, headers);
+    }
+
+    /// Raw unchecked extended request header encoder for tests/fuzzing.
+    pub fn encodeRequestExUnchecked(
         arena: std.mem.Allocator,
         out: *std.ArrayList(u8),
         method: []const u8,
@@ -722,11 +798,19 @@ pub const Encoder = struct {
         }
     }
 
-    /// Appends a header-only block (no `:status`) — used for HTTP/2 trailers,
-    /// e.g. gRPC's `grpc-status` / `grpc-message`. Names are lowercased; unlike
-    /// `encodeResponse`, connection-specific filtering is not applied (trailers
-    /// carry only application fields).
+    /// Appends a validated header-only trailer block (no pseudo-headers,
+    /// connection-specific headers, or `te`).
     pub fn encodeTrailers(
+        arena: std.mem.Allocator,
+        out: *std.ArrayList(u8),
+        headers: []const Header,
+    ) Error!void {
+        try validateTrailerFields(headers);
+        return encodeTrailersUnchecked(arena, out, headers);
+    }
+
+    /// Raw unchecked trailer encoder for tests/fuzzing.
+    pub fn encodeTrailersUnchecked(
         arena: std.mem.Allocator,
         out: *std.ArrayList(u8),
         headers: []const Header,
@@ -1163,15 +1247,16 @@ test "decode frees the pending literal when the header-list cap trips (no leak)"
     try testing.expectError(Error.HeaderListTooLarge, dec.decode(testing.allocator, block.items));
 }
 
-test "encodeResponse tolerates a status code wider than three digits" {
-    // `status` comes from the handler; a 4-digit code used to overflow the
-    // format buffer and hit `catch unreachable`, panicking the connection.
+test "encodeResponse rejects invalid status codes while encodeResponseUnchecked tolerates wide codes" {
+    // `status` comes from the handler; a 4-digit code must be rejected by
+    // `encodeResponse`, while `encodeResponseUnchecked` formats wide codes safely.
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
     var out: std.ArrayList(u8) = .empty;
-    try Encoder.encodeResponse(arena, &out, 65535, &.{});
+    try testing.expectError(Error.InvalidHeader, Encoder.encodeResponse(arena, &out, 65535, &.{}));
+    try Encoder.encodeResponseUnchecked(arena, &out, 65535, &.{});
 
     var dec = Decoder.init(testing.allocator, 4096);
     defer dec.deinit();
@@ -1235,7 +1320,7 @@ test "encode keeps a value raw when Huffman would not be shorter" {
     var out: std.ArrayList(u8) = .empty;
     // 0x00 Huffman-encodes to 2 bytes vs 1 raw → shorter-of-two keeps it raw.
     const headers = [_]Header{.{ .name = "x-test", .value = "\x00" }};
-    try Encoder.encodeResponse(arena, &out, 200, &headers);
+    try Encoder.encodeResponseUnchecked(arena, &out, 200, &headers);
 
     var exp_raw: std.ArrayList(u8) = .empty;
     try hp.encodeString("\x00", false, arena, &exp_raw);
@@ -1830,4 +1915,55 @@ test "R3 Batch 2: encodeRequestEx host/:path RFC 9113 checks, TSU reduced flag, 
         try testing.expectEqualStrings("edge-val", findHeader(hs, "x-custom-hdr").?);
         try testing.expectEqual(@as(usize, 0), dec.dyn.len());
     }
+}
+
+test "R4: public stateless Encoder enforces outbound header/status/trailer validation and strips 1xx/204 CL" {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+
+    // Invalid response statuses & header injection rejected before writing output.
+    try testing.expectError(Error.InvalidHeader, Encoder.encodeResponse(testing.allocator, &out, 101, &.{}));
+    try testing.expectError(Error.InvalidHeader, Encoder.encodeResponse(testing.allocator, &out, 99, &.{}));
+    try testing.expectError(Error.InvalidHeader, Encoder.encodeResponse(testing.allocator, &out, 600, &.{}));
+    try testing.expectError(Error.InvalidHeader, Encoder.encodeResponse(testing.allocator, &out, 200, &.{
+        .{ .name = ":status", .value = "200" },
+    }));
+    try testing.expectError(Error.InvalidHeader, Encoder.encodeResponse(testing.allocator, &out, 200, &.{
+        .{ .name = "x-ok", .value = "bad\r\nvalue" },
+    }));
+    try testing.expectEqual(@as(usize, 0), out.items.len);
+
+    // 204 strips content-length just like EncoderContext.
+    try Encoder.encodeResponse(testing.allocator, &out, 204, &.{
+        .{ .name = "content-length", .value = "10" },
+        .{ .name = "x-tag", .value = "ok" },
+    });
+    var dec = Decoder.init(testing.allocator, 4096);
+    defer dec.deinit();
+    const hs = try dec.decode(testing.allocator, out.items);
+    defer freeHeaders(testing.allocator, hs);
+    try testing.expectEqualStrings("204", findHeader(hs, ":status").?);
+    try testing.expectEqual(@as(?[]const u8, null), findHeader(hs, "content-length"));
+    try testing.expectEqualStrings("ok", findHeader(hs, "x-tag").?);
+
+    // Request validation rejects bad path/method/host mismatch/headers.
+    out.clearRetainingCapacity();
+    try testing.expectError(Error.InvalidHeader, Encoder.encodeRequest(testing.allocator, &out, "GET", "https", "no-slash", "example.com", &.{}));
+    try testing.expectError(Error.InvalidHeader, Encoder.encodeRequest(testing.allocator, &out, "GET", "https", "/", "example.com", &.{
+        .{ .name = "host", .value = "other.example" },
+    }));
+    try testing.expectError(Error.InvalidHeader, Encoder.encodeRequest(testing.allocator, &out, "GET", "https", "/", "example.com", &.{
+        .{ .name = "bad=name", .value = "1" },
+    }));
+
+    // Trailer validation rejects pseudo-headers, connection-specific headers, and `te`.
+    try testing.expectError(Error.InvalidHeader, Encoder.encodeTrailers(testing.allocator, &out, &.{
+        .{ .name = ":status", .value = "200" },
+    }));
+    try testing.expectError(Error.InvalidHeader, Encoder.encodeTrailers(testing.allocator, &out, &.{
+        .{ .name = "te", .value = "trailers" },
+    }));
+    try testing.expectError(Error.InvalidHeader, Encoder.encodeTrailers(testing.allocator, &out, &.{
+        .{ .name = "connection", .value = "close" },
+    }));
 }

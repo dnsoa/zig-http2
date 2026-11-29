@@ -767,6 +767,9 @@ pub fn tryParsePriorityField(s: []const u8) ?StreamPriority {
 }
 
 /// Like `tryParsePriorityField`, folding onto `base`; returns `null` on SF syntax error.
+/// Note: for multiple HTTP `Priority` header lines, RFC 8941 §4.2 requires joining
+/// all lines with `", "` and parsing once with `parsePriorityField` so an error on
+/// an earlier line invalidates the entire field value.
 pub fn tryParsePriorityFieldIncremental(base: StreamPriority, s: []const u8) ?StreamPriority {
     var res = base;
     var pos: usize = 0;
@@ -844,8 +847,10 @@ pub fn parsePriorityField(s: []const u8) StreamPriority {
     return tryParsePriorityField(s) orelse .default;
 }
 
-/// Applies an additional `Priority` header line onto `base` (RFC 9110 §5.3).
-/// Falls back to `StreamPriority.default` if `s` has invalid SF syntax.
+/// Folds a single additional `Priority` dictionary fragment onto `base`, falling
+/// back to `StreamPriority.default` if `s` has invalid SF syntax.
+/// Prefer joining multiple `Priority` header lines with `", "` and calling
+/// `parsePriorityField` once for strict RFC 8941 §4.2 error semantics.
 pub fn parsePriorityFieldIncremental(base: StreamPriority, s: []const u8) StreamPriority {
     return tryParsePriorityFieldIncremental(base, s) orelse .default;
 }

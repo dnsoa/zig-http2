@@ -854,6 +854,10 @@ pub const Client = struct {
     peer_enable_connect_protocol: std.atomic.Value(bool) = .init(false),
     /// True once the peer has advertised `SETTINGS_NO_RFC7540_PRIORITIES = 1` (RFC 9218).
     peer_no_rfc7540_priorities: std.atomic.Value(bool) = .init(false),
+    /// Set once the server's mandatory initial `SETTINGS` frame has been applied
+    /// (allowing `waitPeerSettings` to unblock before RFC 8441 Extended `CONNECT`).
+    peer_settings_received: std.atomic.Value(bool) = .init(false),
+    peer_settings_event: Io.Event = .unset,
 
     /// Shared serialized frame writer, connection-stateful outbound HPACK
     /// encoder, and non-blocking control-frame piggyback queue.
@@ -1042,11 +1046,12 @@ pub const Client = struct {
         {
             fw.lock();
             defer fw.unlock();
-            var settings: [30]u8 = undefined;
-            var slen: usize = 18;
+            var settings: [36]u8 = undefined;
+            var slen: usize = 24;
             p2.putSetting(settings[0..6], p2.set_enable_push, 0);
             p2.putSetting(settings[6..12], p2.set_max_frame_size, mfs);
             p2.putSetting(settings[12..18], p2.set_initial_window_size, iw);
+            p2.putSetting(settings[18..24], p2.set_no_rfc7540_priorities, 1);
             if (cfg.max_decoder_table_size != p2.our_header_table_size) {
                 p2.putSetting(settings[slen..][0..6], p2.set_header_table_size, cfg.max_decoder_table_size);
                 slen += 6;
@@ -1188,6 +1193,30 @@ pub const Client = struct {
         return self.peer_no_rfc7540_priorities.load(.acquire);
     }
 
+    /// Waits until the server's mandatory initial `SETTINGS` frame has been
+    /// received and applied (e.g. before issuing an RFC 8441 Extended `CONNECT`
+    /// request that checks `peerSupportsExtendedConnect()`), bounded by
+    /// `timeout_ms` (`0` = no timeout). Returns `error.Timeout` on expiry or
+    /// `error.ConnectionClosed` if the connection tears down before initial `SETTINGS`.
+    pub fn waitPeerSettings(self: *Client, timeout_ms: u64) !void {
+        if (!self.tryBeginOp()) return error.ConnectionClosed;
+        defer self.endOp();
+        if (self.peer_settings_received.load(.acquire)) return;
+        if (self.dead.load(.acquire)) return error.ConnectionClosed;
+        if (timeout_ms > 0) {
+            self.peer_settings_event.waitTimeout(self.io, .{
+                .duration = .{ .raw = .{ .nanoseconds = @as(i96, timeout_ms) * std.time.ns_per_ms }, .clock = .awake },
+            }) catch |err| switch (err) {
+                error.Timeout => return error.Timeout,
+                else => return err,
+            };
+        } else {
+            try self.peer_settings_event.wait(self.io);
+        }
+        if (self.peer_settings_received.load(.acquire)) return;
+        return error.ConnectionClosed;
+    }
+
     fn emitPriorityUpdateFrame(self: *Client, sid: u31, prio: p2.StreamPriority) !void {
         var payload: [20]u8 = undefined;
         std.mem.writeInt(u32, payload[0..4], @as(u32, sid), .big);
@@ -1263,6 +1292,7 @@ pub const Client = struct {
         // Tell the reader to stop and wake it + any blocked senders/readers so
         // they observe `dead` and return promptly.
         self.dead.store(true, .release);
+        self.peer_settings_event.set(self.io);
         self.wakeReader(false);
         self.wakeAdmit(); // release a blocked openStream
         self.wakeAllStreamsAndSenders();
@@ -1590,13 +1620,50 @@ pub const Client = struct {
         return self.openStreamWithBodyImpl(head, body, end_stream, true);
     }
 
-    fn resolveInitialPriority(head: RequestHead) p2.StreamPriority {
+    fn resolveInitialPriority(self: *const Client, head: RequestHead) !p2.StreamPriority {
+        var prio_count: usize = 0;
+        var prio_single: []const u8 = "";
+        var prio_total_len: usize = 0;
         for (head.headers) |h| {
             if (std.ascii.eqlIgnoreCase(h.name, "priority")) {
-                return p2.parsePriorityField(h.value);
+                if (prio_count == 0) {
+                    prio_single = h.value;
+                    prio_total_len = h.value.len;
+                } else {
+                    const sep_and_val = std.math.add(usize, 2, h.value.len) catch return error.OutOfMemory;
+                    prio_total_len = std.math.add(usize, prio_total_len, sep_and_val) catch return error.OutOfMemory;
+                }
+                prio_count += 1;
             }
         }
-        return head.priority orelse .{};
+        if (prio_count == 0) return head.priority orelse .{};
+        if (prio_count == 1) return p2.parsePriorityField(prio_single);
+
+        var stack_buf: [256]u8 = undefined;
+        var heap_buf: ?[]u8 = null;
+        defer if (heap_buf) |hb| self.gpa.free(hb);
+        const joined: []u8 = if (prio_total_len <= stack_buf.len)
+            stack_buf[0..prio_total_len]
+        else blk: {
+            const hb = try self.gpa.alloc(u8, prio_total_len);
+            heap_buf = hb;
+            break :blk hb;
+        };
+        var pos: usize = 0;
+        var first = true;
+        for (head.headers) |h| {
+            if (!std.ascii.eqlIgnoreCase(h.name, "priority")) continue;
+            if (!first) {
+                joined[pos] = ',';
+                joined[pos + 1] = ' ';
+                pos += 2;
+            }
+            first = false;
+            @memcpy(joined[pos..][0..h.value.len], h.value);
+            pos += h.value.len;
+        }
+        std.debug.assert(pos == prio_total_len);
+        return p2.parsePriorityField(joined);
     }
 
     fn openStreamWithBodyImpl(self: *Client, head: RequestHead, body: []const u8, end_stream: bool, non_blocking: bool) !*Stream {
@@ -1668,7 +1735,7 @@ pub const Client = struct {
             (if (!hasExplicitHeader(head.headers, "priority")) p2.formatPriorityField(pr, &prio_buf) else null)
         else
             null;
-        const init_prio = resolveInitialPriority(head);
+        const init_prio = try self.resolveInitialPriority(head);
 
         // Pre-validate huge header sets (`> ~256 KiB` worst case) using stateless
         // encoding BEFORE acquiring slots or mutating `fw.enc.dyn`.
@@ -2006,6 +2073,10 @@ pub const Client = struct {
                 self.kill();
                 return;
             };
+            if (is_initial_settings) {
+                self.peer_settings_received.store(true, .release);
+                self.peer_settings_event.set(self.io);
+            }
         }
     }
 
@@ -2048,6 +2119,7 @@ pub const Client = struct {
     /// Marks the connection dead and releases every blocked stream/sender.
     fn kill(self: *Client) void {
         self.dead.store(true, .release);
+        self.peer_settings_event.set(self.io);
         self.wakeReader(false);
         self.wakeAdmit(); // release a blocked openStream
         self.wakeAllStreamsAndSenders();
@@ -2208,6 +2280,45 @@ pub const Client = struct {
                     try self.readContinuations(fh.sid, &cont_block);
                     break :blk cont_block.items;
                 };
+                // Fast path before allocating `hdr_decode_arena` / `QueuedHeaders` slab:
+                // idle stream -> immediate GOAWAY(PROTOCOL_ERROR); already-closed or
+                // cancelled/reset/refused stream -> zero-alloc `decodeDiscard` to keep
+                // HPACK in sync without heap churn.
+                const drop_reason: enum { deliver, idle, discard } = blk: {
+                    self.streams_mu.lockUncancelable(self.io);
+                    defer self.streams_mu.unlock(self.io);
+                    if (self.streams.get(fh.sid)) |s| {
+                        s.recv_mu.lockUncancelable(self.io);
+                        const dead_stream = s.reset != null or s.cancelled or s.goaway_refused;
+                        s.recv_mu.unlock(self.io);
+                        break :blk if (dead_stream) .discard else .deliver;
+                    }
+                    break :blk if (self.isIdleStream(fh.sid)) .idle else .discard;
+                };
+                switch (drop_reason) {
+                    .idle => {
+                        self.sendGoaway(.protocol_error);
+                        return error.ProtocolError;
+                    },
+                    .discard => {
+                        self.dec.decodeDiscard(hdr_block) catch |err| {
+                            const code: p2.ErrorCode = switch (err) {
+                                error.OutOfMemory => .internal_error,
+                                error.HeaderListTooLarge => .enhance_your_calm,
+                                else => .compression_error,
+                            };
+                            self.sendGoaway(code);
+                            return err;
+                        };
+                        if (self.recordControlFlood()) {
+                            self.sendGoaway(.enhance_your_calm);
+                            return error.ProtocolError;
+                        }
+                        return;
+                    },
+                    .deliver => {},
+                }
+
                 if (self.hdr_decode_arena == null) {
                     self.hdr_decode_arena = std.heap.ArenaAllocator.init(self.gpa);
                 }
@@ -3250,10 +3361,6 @@ fn validateStreamHeaders(s: *Stream, hs: []const Header, end_stream: bool) Valid
             return .ok;
         },
     }
-}
-
-fn freeHeaders(gpa: std.mem.Allocator, hs: []const Header) void {
-    hpack.freeHeaders(gpa, hs);
 }
 
 /// Strips a DATA frame's PADDED prefix/suffix (RFC 7540 §6.1). Returns null if
@@ -5919,7 +6026,7 @@ test "client validates response framing, :status, field syntax, 1xx, and Content
     const s3 = try client.openStream(.{ .path = "/101" }, true);
     defer s3.close();
     var b101: std.ArrayList(u8) = .empty;
-    try hpack.Encoder.encodeResponse(arena, &b101, 101, &.{});
+    try hpack.Encoder.encodeResponseUnchecked(arena, &b101, 101, &.{});
     try ctWrite(&asw.interface, .headers, p2.flag_end_headers | p2.flag_end_stream, 3, b101.items);
     const ev3 = try s3.readEvent(arena);
     try testing.expectEqual(@as(u32, @backingInt(p2.ErrorCode.protocol_error)), ev3.rst.code);
@@ -5957,7 +6064,7 @@ test "client validates response framing, :status, field syntax, 1xx, and Content
     const s9 = try client.openStream(.{ .path = "/204-ok" }, true);
     defer s9.close();
     var b204: std.ArrayList(u8) = .empty;
-    try hpack.Encoder.encodeResponse(arena, &b204, 204, &.{.{ .name = "content-length", .value = "5" }});
+    try hpack.Encoder.encodeResponseUnchecked(arena, &b204, 204, &.{.{ .name = "content-length", .value = "5" }});
     try ctWrite(&asw.interface, .headers, p2.flag_end_headers | p2.flag_end_stream, 9, b204.items);
     const e9 = try s9.readEvent(arena);
     try testing.expect(e9 == .headers and e9.headers.end_stream);
@@ -6203,7 +6310,7 @@ test "client rejects te in response headers/trailers and non-tchar header names 
         defer s.close();
         var blk: std.ArrayList(u8) = .empty;
         try blk.append(arena, 0x88); // :status 200
-        try hpack.Encoder.encodeTrailers(arena, &blk, &.{.{ .name = "te", .value = "trailers" }});
+        try hpack.Encoder.encodeTrailersUnchecked(arena, &blk, &.{.{ .name = "te", .value = "trailers" }});
         try ctWrite(&asw.interface, .headers, p2.flag_end_headers | p2.flag_end_stream, s.id, blk.items);
         const ev = try s.readEvent(arena);
         try testing.expect(ev == .rst);
@@ -6220,7 +6327,7 @@ test "client rejects te in response headers/trailers and non-tchar header names 
         try testing.expect(ev1 == .headers);
 
         var tblk: std.ArrayList(u8) = .empty;
-        try hpack.Encoder.encodeTrailers(arena, &tblk, &.{.{ .name = "te", .value = "trailers" }});
+        try hpack.Encoder.encodeTrailersUnchecked(arena, &tblk, &.{.{ .name = "te", .value = "trailers" }});
         try ctWrite(&asw.interface, .headers, p2.flag_end_headers | p2.flag_end_stream, s.id, tblk.items);
         const ev2 = try s.readEvent(arena);
         try testing.expect(ev2 == .rst);
@@ -6233,7 +6340,7 @@ test "client rejects te in response headers/trailers and non-tchar header names 
         defer s.close();
         var blk: std.ArrayList(u8) = .empty;
         try blk.append(arena, 0x88); // :status 200
-        try hpack.Encoder.encodeTrailers(arena, &blk, &.{.{ .name = "bad;hdr", .value = "x" }});
+        try hpack.Encoder.encodeTrailersUnchecked(arena, &blk, &.{.{ .name = "bad;hdr", .value = "x" }});
         try ctWrite(&asw.interface, .headers, p2.flag_end_headers | p2.flag_end_stream, s.id, blk.items);
         const ev = try s.readEvent(arena);
         try testing.expect(ev == .rst);
@@ -9774,5 +9881,113 @@ test "R3 Batch 2 client regressions: remote_closed EOF after peer close, host/:p
         p2.putSetting(s_bad[6..12], p2.set_enable_push, 1);
         try testing.expectError(error.ProtocolError, client.applyPeerSettings(&s_bad));
         try testing.expectEqual(@as(u32, 16384), client.peer_max_frame.load(.acquire));
+    }
+}
+
+test "R4: Client.waitPeerSettings, SETTINGS_NO_RFC7540_PRIORITIES, multi-header resolveInitialPriority, and closed-stream decodeDiscard" {
+    const io = testing.io;
+
+    // 1. `waitPeerSettings` times out on silent peer, unblocks upon server SETTINGS
+    //    (exposing `peerSupportsExtendedConnect()` immediately), and client advertises
+    //    `SETTINGS_NO_RFC7540_PRIORITIES = 1`.
+    {
+        const addr = try net.IpAddress.parse("127.0.0.1", 0);
+        var srv = try addr.listen(io, .{ .mode = .stream, .reuse_address = true });
+        defer srv.deinit(io);
+        const cstream = try (try net.IpAddress.parse("127.0.0.1", srv.socket.address.ip4.port)).connect(io, .{ .mode = .stream });
+        defer cstream.close(io);
+        var accepted = try srv.accept(io);
+        defer accepted.close(io);
+
+        var crbuf: [4096]u8 = undefined;
+        var cwbuf: [4096]u8 = undefined;
+        var cr = cstream.reader(io, &crbuf);
+        var cw = cstream.writer(io, &cwbuf);
+        var arbuf: [4096]u8 = undefined;
+        var awbuf: [4096]u8 = undefined;
+        var ar = accepted.reader(io, &arbuf);
+        var aw = accepted.writer(io, &awbuf);
+
+        var client: Client = undefined;
+        try client.init(io, testing.allocator, &cr.interface, &cw.interface);
+        defer client.deinit();
+
+        // Drain client preface + verify `SETTINGS_NO_RFC7540_PRIORITIES = 1` was advertised.
+        var pf: [p2.preface.len]u8 = undefined;
+        try ar.interface.readSliceAll(&pf);
+        var cset = try ctRead(testing.allocator, &ar.interface);
+        defer cset.deinit(testing.allocator);
+        try testing.expectEqual(p2.FrameType.settings, cset.hdr.ftype);
+        var saw_no_7540 = false;
+        var off: usize = 0;
+        while (off + 6 <= cset.payload.len) : (off += 6) {
+            if (std.mem.readInt(u16, cset.payload[off..][0..2], .big) == p2.set_no_rfc7540_priorities and
+                std.mem.readInt(u32, cset.payload[off + 2 ..][0..4], .big) == 1)
+            {
+                saw_no_7540 = true;
+            }
+        }
+        try testing.expect(saw_no_7540);
+
+        // Before server sends initial SETTINGS, `waitPeerSettings` times out.
+        try testing.expectError(error.Timeout, client.waitPeerSettings(20));
+
+        // Server sends initial SETTINGS advertising Extended CONNECT -> `waitPeerSettings` unblocks immediately.
+        var srv_set: [6]u8 = undefined;
+        p2.putSetting(&srv_set, p2.set_enable_connect_protocol, 1);
+        try ctWrite(&aw.interface, .settings, 0, 0, &srv_set);
+        try client.waitPeerSettings(1_000);
+        try testing.expect(client.peerSupportsExtendedConnect());
+
+        // 2. Closed-stream inbound HEADERS advances HPACK via `decodeDiscard` so subsequent streams stay synced.
+        const s1 = try client.openStream(.{ .method = "GET", .path = "/one", .authority = "example.com" }, true);
+        s1.close();
+        var enc = hpack.EncoderContext.initWithMaxSize(4096);
+        defer enc.deinit(testing.allocator);
+        var blk1: std.ArrayList(u8) = .empty;
+        defer blk1.deinit(testing.allocator);
+        // Inserts `x-dyn-sync: retained-val` into dynamic table on closed stream 1.
+        try enc.encodeResponse(testing.allocator, &blk1, 200, &.{
+            .{ .name = "x-dyn-sync", .value = "retained-val" },
+        }, null);
+        try ctWrite(&aw.interface, .headers, p2.flag_end_headers | p2.flag_end_stream, 1, blk1.items);
+
+        // Stream 3 references the indexed entry created during stream 1's discarded HEADERS.
+        const s3 = try client.openStream(.{ .method = "GET", .path = "/two", .authority = "example.com" }, true);
+        defer s3.close();
+        var blk3: std.ArrayList(u8) = .empty;
+        defer blk3.deinit(testing.allocator);
+        try enc.encodeResponse(testing.allocator, &blk3, 200, &.{
+            .{ .name = "x-dyn-sync", .value = "retained-val" },
+        }, null);
+        try ctWrite(&aw.interface, .headers, p2.flag_end_headers | p2.flag_end_stream, 3, blk3.items);
+
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const ev = try s3.readEvent(arena.allocator());
+        try testing.expect(ev == .headers);
+        var saw_dyn = false;
+        for (ev.headers.headers) |h| {
+            if (std.mem.eql(u8, h.name, "x-dyn-sync") and std.mem.eql(u8, h.value, "retained-val")) saw_dyn = true;
+        }
+        try testing.expect(saw_dyn);
+
+        // 3. Multi-header `resolveInitialPriority` merges lines per RFC 8941 §4.2.
+        const p_merged = try client.resolveInitialPriority(.{
+            .headers = &.{
+                .{ .name = "priority", .value = "u=1" },
+                .{ .name = "Priority", .value = "i" },
+            },
+        });
+        try testing.expectEqual(@as(u3, 1), p_merged.urgency);
+        try testing.expect(p_merged.incremental);
+
+        const p_bad = try client.resolveInitialPriority(.{
+            .headers = &.{
+                .{ .name = "priority", .value = "invalid!!!" },
+                .{ .name = "priority", .value = "u=0, i" },
+            },
+        });
+        try testing.expectEqual(p2.StreamPriority.default, p_bad);
     }
 }

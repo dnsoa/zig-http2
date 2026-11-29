@@ -129,19 +129,32 @@ pub const Response = struct {
     /// returns, so it must be idempotent — otherwise a handler that finishes
     /// itself (e.g. setting gRPC trailers) triggers a duplicate END_STREAM.
     finished: bool = false,
-    /// Total body bytes written (for access logging / metrics).
+    /// Total body bytes written to the wire (for access logging / metrics).
+    /// Remains 0 when the response suppresses body transmission (`HEAD`, `204`, `304`).
     body_bytes: u64 = 0,
+    /// Set by the driver for requests whose responses MUST NOT carry a body
+    /// (e.g. `HEAD`), so `body_bytes` and corking reflect actual wire output.
+    suppress_body: bool = false,
     /// When `true`, small `write()` chunks accumulate in `cork_buf` up to
     /// `response_cork_watermark` (or `flush()` / `finish()`) to avoid emitting
     /// tiny DATA frames and per-chunk TLS/socket flushes.
     corked: bool = false,
     cork_buf: std.ArrayList(u8) = .empty,
 
+    fn bodySuppressed(self: *const Response) bool {
+        return self.suppress_body or self.status_code == 204 or self.status_code == 304;
+    }
+
     pub fn status(self: *Response, code: u16) void {
         if (self.head_sent or self.finished) return;
         self.status_code = code;
     }
 
+    /// Appends a response header field. Validates RFC 9113/9110 field syntax;
+    /// unlike `trailer()` and `sendInformational()`, connection-specific headers
+    /// (`connection`, `keep-alive`, `proxy-connection`, `transfer-encoding`,
+    /// `upgrade`, `te`) are accepted here for HTTP/1.1 proxy forwarding
+    /// convenience and stripped during HTTP/2 HPACK encoding.
     pub fn header(self: *Response, name: []const u8, value: []const u8) !void {
         if (self.head_sent or self.finished) return error.HeadAlreadySent;
         if (!proto.isValidOutboundHeaderName(name) or !proto.isValidFieldValue(value)) {
@@ -221,9 +234,15 @@ pub const Response = struct {
         if (self.cork_buf.items.len == 0) return;
         const pending = self.cork_buf.items;
         try self.ensureHead();
-        try self.sink.vtable.writeBody(self.sink.ctx, self, pending);
+        // Clear already-committed/aborted corked bytes on `DeadlineExceeded` so
+        // gRPC trailer recovery (`res.trailer("grpc-status", "4"); res.finish()`)
+        // does not retry `writeBody` on an expired stream.
+        self.sink.vtable.writeBody(self.sink.ctx, self, pending) catch |err| {
+            if (err == error.DeadlineExceeded) self.cork_buf.items.len = 0;
+            return err;
+        };
         self.cork_buf.items.len = 0;
-        self.body_bytes += pending.len;
+        if (!self.bodySuppressed()) self.body_bytes +|= @as(u64, pending.len);
     }
 
     /// Enables or disables response corking. Disabling corking immediately
@@ -264,7 +283,7 @@ pub const Response = struct {
         }
         try self.ensureHead();
         try self.sink.vtable.writeBody(self.sink.ctx, self, bytes);
-        self.body_bytes +|= @as(u64, bytes.len);
+        if (!self.bodySuppressed()) self.body_bytes +|= @as(u64, bytes.len);
     }
 
     /// Writes multiple body slices (e.g. CDN slab/page cache chunks) in a single
@@ -291,10 +310,13 @@ pub const Response = struct {
                     var combined: [16][]const u8 = undefined;
                     combined[0] = self.cork_buf.items;
                     @memcpy(combined[1 .. 1 + slices.len], slices);
-                    try wbv(self.sink.ctx, self, combined[0 .. 1 + slices.len]);
+                    wbv(self.sink.ctx, self, combined[0 .. 1 + slices.len]) catch |err| {
+                        if (err == error.DeadlineExceeded) self.cork_buf.items.len = 0;
+                        return err;
+                    };
                     const cork_len = self.cork_buf.items.len;
                     self.cork_buf.items.len = 0;
-                    self.body_bytes +|= @as(u64, cork_len) +| @as(u64, total);
+                    if (!self.bodySuppressed()) self.body_bytes +|= @as(u64, cork_len) +| @as(u64, total);
                     return;
                 }
             }
@@ -303,20 +325,27 @@ pub const Response = struct {
         try self.ensureHead();
         if (self.sink.vtable.writeBodyVec) |wbv| {
             try wbv(self.sink.ctx, self, slices);
-            self.body_bytes +|= @as(u64, total);
+            if (!self.bodySuppressed()) self.body_bytes +|= @as(u64, total);
             return;
         }
         for (slices) |s| {
             if (s.len > 0) {
                 try self.sink.vtable.writeBody(self.sink.ctx, self, s);
-                self.body_bytes +|= @as(u64, s.len);
+                if (!self.bodySuppressed()) self.body_bytes +|= @as(u64, s.len);
             }
         }
     }
 
     pub fn print(self: *Response, comptime fmt: []const u8, args: anytype) !void {
-        const s = try std.fmt.allocPrint(self.arena, fmt, args);
-        try self.write(s);
+        var stack_buf: [1024]u8 = undefined;
+        if (std.fmt.bufPrint(&stack_buf, fmt, args)) |s| {
+            return self.write(s);
+        } else |err| switch (err) {
+            error.NoSpaceLeft => {
+                const s = try std.fmt.allocPrint(self.arena, fmt, args);
+                return self.write(s);
+            },
+        }
     }
 
     /// Convenience: send a complete response body with a known length.
@@ -338,9 +367,16 @@ pub const Response = struct {
         } else {
             self.setContentLength(total_len);
         }
-        if (self.trailers.items.len == 0) {
+        const suppressed = self.bodySuppressed();
+        if (self.trailers.items.len == 0 or code == 204 or code == 304) {
             if (self.sink.vtable.sendComplete) |send_complete| {
-                if (self.cork_buf.items.len == 0) {
+                if (suppressed) {
+                    try send_complete(self.sink.ctx, self, "");
+                    self.cork_buf.items.len = 0;
+                    self.head_sent = true;
+                    self.finished = true;
+                    return;
+                } else if (self.cork_buf.items.len == 0) {
                     try send_complete(self.sink.ctx, self, body);
                     self.body_bytes +|= @as(u64, body.len);
                     self.head_sent = true;
@@ -362,7 +398,10 @@ pub const Response = struct {
                 }
             }
         }
-        if (body.len > 0) {
+        if (suppressed) {
+            self.cork_buf.items.len = 0;
+            try self.ensureHead();
+        } else if (body.len > 0) {
             const one = [_][]const u8{body};
             try self.writeVec(&one);
         } else {
@@ -374,21 +413,26 @@ pub const Response = struct {
 
     pub fn finish(self: *Response) !void {
         if (self.finished) return;
-        if (!self.head_sent and self.trailers.items.len == 0) {
+        const suppressed = self.bodySuppressed();
+        if (!self.head_sent and (self.trailers.items.len == 0 or self.status_code == 204 or self.status_code == 304)) {
             if (self.sink.vtable.sendComplete) |send_complete| {
-                const body = self.cork_buf.items;
+                const body = if (suppressed) "" else self.cork_buf.items;
                 errdefer if (self.head_sent) {
                     self.cork_buf.items.len = 0;
                 };
                 try send_complete(self.sink.ctx, self, body);
                 self.cork_buf.items.len = 0;
-                self.body_bytes +|= @as(u64, body.len);
+                if (!suppressed) self.body_bytes +|= @as(u64, body.len);
                 self.head_sent = true;
                 self.finished = true;
                 return;
             }
         }
-        try self.flushCorkBuf();
+        if (suppressed) {
+            self.cork_buf.items.len = 0;
+        } else {
+            try self.flushCorkBuf();
+        }
         try self.ensureHead();
         try self.sink.vtable.finish(self.sink.ctx, self);
         self.finished = true;
@@ -902,5 +946,125 @@ test "R3 Batch 2: Response.send/finish clear cork_buf after partial sendComplete
         try res.finish();
         try std.testing.expectEqual(@as(usize, 0), ps.write_calls);
         try std.testing.expectEqual(@as(usize, 1), ps.finish_calls);
+    }
+}
+
+test "R4: flushCorkBuf/writeVec clear cork_buf on DeadlineExceeded, body_bytes stays 0 on HEAD/204/304, and Response.print uses stack buffer" {
+    const DeadlineSink = struct {
+        write_calls: usize = 0,
+        vec_calls: usize = 0,
+        send_complete_calls: usize = 0,
+        finish_calls: usize = 0,
+        fail_deadline: bool = true,
+        out: std.ArrayList(u8) = .empty,
+        fn sendHead(_: *anyopaque, _: *Response) anyerror!void {}
+        fn writeBody(ctx: *anyopaque, _: *Response, b: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.write_calls += 1;
+            if (self.fail_deadline) return error.DeadlineExceeded;
+            try self.out.appendSlice(std.testing.allocator, b);
+        }
+        fn writeBodyVec(ctx: *anyopaque, _: *Response, slices: []const []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.vec_calls += 1;
+            if (self.fail_deadline) return error.DeadlineExceeded;
+            for (slices) |s| try self.out.appendSlice(std.testing.allocator, s);
+        }
+        fn sendComplete(ctx: *anyopaque, _: *Response, b: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.send_complete_calls += 1;
+            try self.out.appendSlice(std.testing.allocator, b);
+        }
+        fn finish(ctx: *anyopaque, _: *Response) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.finish_calls += 1;
+        }
+    };
+    const vtable: Sink.Vtable = .{
+        .sendHead = DeadlineSink.sendHead,
+        .writeBody = DeadlineSink.writeBody,
+        .writeBodyVec = DeadlineSink.writeBodyVec,
+        .sendComplete = DeadlineSink.sendComplete,
+        .finish = DeadlineSink.finish,
+    };
+
+    // 1. flushCorkBuf() via flush() / setCork(false) clears cork_buf on DeadlineExceeded -> trailer recovery succeeds.
+    {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var ds: DeadlineSink = .{};
+        defer ds.out.deinit(std.testing.allocator);
+        var res: Response = .{ .arena = arena.allocator(), .sink = .{ .ctx = &ds, .vtable = &vtable } };
+        try res.setCork(true);
+        try res.write("buffered");
+        try std.testing.expectError(error.DeadlineExceeded, res.flush());
+        try std.testing.expect(res.head_sent);
+        try std.testing.expectEqual(@as(usize, 0), res.cork_buf.items.len);
+        try res.trailer("grpc-status", "4");
+        try res.finish();
+        try std.testing.expectEqual(@as(usize, 1), ds.write_calls);
+        try std.testing.expectEqual(@as(usize, 1), ds.finish_calls);
+    }
+
+    // 2. writeVec() coalescing cork_buf clears cork_buf on DeadlineExceeded -> trailer recovery succeeds.
+    {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var ds: DeadlineSink = .{};
+        defer ds.out.deinit(std.testing.allocator);
+        var res: Response = .{ .arena = arena.allocator(), .sink = .{ .ctx = &ds, .vtable = &vtable } };
+        try res.setCork(true);
+        try res.write("prefix-");
+        try std.testing.expectError(error.DeadlineExceeded, res.writeVec(&.{"tail"}));
+        try std.testing.expect(res.head_sent);
+        try std.testing.expectEqual(@as(usize, 0), res.cork_buf.items.len);
+        try res.trailer("grpc-status", "4");
+        try res.finish();
+        try std.testing.expectEqual(@as(usize, 1), ds.vec_calls);
+        try std.testing.expectEqual(@as(usize, 0), ds.write_calls);
+        try std.testing.expectEqual(@as(usize, 1), ds.finish_calls);
+    }
+
+    // 3. body_bytes stays 0 on HEAD (suppress_body), 204, and 304 (even with trailers).
+    {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var ds: DeadlineSink = .{ .fail_deadline = false };
+        defer ds.out.deinit(std.testing.allocator);
+
+        var res_head: Response = .{
+            .arena = arena.allocator(),
+            .sink = .{ .ctx = &ds, .vtable = &vtable },
+            .suppress_body = true,
+        };
+        try res_head.send(200, "text/plain", "hello");
+        try std.testing.expectEqual(@as(?u64, 5), res_head.content_length);
+        try std.testing.expectEqual(@as(u64, 0), res_head.body_bytes);
+        try std.testing.expectEqual(@as(usize, 0), ds.out.items.len);
+
+        var res_204: Response = .{ .arena = arena.allocator(), .sink = .{ .ctx = &ds, .vtable = &vtable } };
+        res_204.status(204);
+        try res_204.trailer("x-ignored", "1");
+        try res_204.finish();
+        try std.testing.expectEqual(@as(u64, 0), res_204.body_bytes);
+        try std.testing.expectEqual(@as(usize, 2), ds.send_complete_calls);
+
+        var res_304: Response = .{ .arena = arena.allocator(), .sink = .{ .ctx = &ds, .vtable = &vtable } };
+        res_304.status(304);
+        try res_304.write("ignored");
+        try res_304.writeVec(&.{"also-ignored"});
+        try res_304.finish();
+        try std.testing.expectEqual(@as(u64, 0), res_304.body_bytes);
+    }
+
+    // 4. Response.print formats small chunks on the stack with zero arena allocations.
+    {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+        var ds: DeadlineSink = .{ .fail_deadline = false };
+        defer ds.out.deinit(std.testing.allocator);
+        var res: Response = .{ .arena = failing.allocator(), .sink = .{ .ctx = &ds, .vtable = &vtable } };
+        try res.print("id={d}, ok={s}", .{ 42, "yes" });
+        try std.testing.expectEqualStrings("id=42, ok=yes", ds.out.items);
+        try std.testing.expectEqual(@as(usize, 0), failing.alloc_index);
     }
 }
