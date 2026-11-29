@@ -7939,7 +7939,19 @@ test "Phase 4 client: 4 MiB default window, max_decoder_table_size, InvalidHeade
         const d_chunk: [16_000]u8 = @splat('m');
         for (0..4) |_| try ctWrite(&asw.interface, .data, 0, 1, &d_chunk);
         try ctWrite(&asw.interface, .data, p2.flag_end_stream, 1, &d_chunk);
-        Io.sleep(io, .{ .nanoseconds = 15 * std.time.ns_per_ms }, .awake) catch {};
+        // Wait until all 80_000 bytes are buffered in `s1.rx_buf` (> 64 KiB retain cap)
+        // before draining via `readBody`, so slow/loaded hosts cannot start draining at
+        // <= 64 KiB and miss the oversized-ring shrink path.
+        var wait_iters: usize = 0;
+        while (wait_iters < 2000) : (wait_iters += 1) {
+            s1.recv_mu.lockUncancelable(io);
+            const buffered = s1.rx_buf.len;
+            const done = s1.remote_closed;
+            s1.recv_mu.unlock(io);
+            if (buffered >= 80_000 and done) break;
+            if (client.dead.load(.acquire)) break;
+            Io.sleep(io, .{ .nanoseconds = 1 * std.time.ns_per_ms }, .awake) catch {};
+        }
 
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
