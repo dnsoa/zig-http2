@@ -342,6 +342,14 @@ pub const EncoderContext = struct {
     /// and `last_seen` within a SETTINGS frame). Preserves intermediate minima
     /// across multiple SETTINGS frames per RFC 7541 §4.2.
     pub fn notePeerHeaderTableSize(self: *EncoderContext, min_seen: u32, last_seen: u32) void {
+        self.notePeerHeaderTableSizeEx(min_seen, last_seen, false);
+    }
+
+    /// Like `notePeerHeaderTableSize`, with `reduced` indicating that an
+    /// intermediate reduction occurred across raise-then-lower entries within one
+    /// SETTINGS frame or across coalesced `SETTINGS(ACK)` frames so RFC 7541 §4.2
+    /// still emits a Dynamic Table Size Update even when `min_seen == prev_peer`.
+    pub fn notePeerHeaderTableSizeEx(self: *EncoderContext, min_seen: u32, last_seen: u32, reduced: bool) void {
         const prev_peer = self.peer_max_size;
         self.peer_max_size = last_seen;
         const min_eff = @min(@as(usize, min_seen), self.local_max_size);
@@ -354,8 +362,8 @@ pub const EncoderContext = struct {
         }
         // RFC 7541 §4.2: any acknowledged reduction in peer `SETTINGS_HEADER_TABLE_SIZE`
         // requires emitting a Dynamic Table Size Update even if `local_max_size` was
-        // already below `min_seen`.
-        if (min_eff < self.dyn.max_size or target_eff != self.dyn.max_size or @as(usize, min_seen) < prev_peer) {
+        // already below `min_seen` or a raise-then-lower returned to `prev_peer`.
+        if (min_eff < self.dyn.max_size or target_eff != self.dyn.max_size or @as(usize, min_seen) < prev_peer or reduced) {
             self.pending_min_size = min_eff;
             self.pending_target_size = target_eff;
         }
@@ -479,13 +487,35 @@ pub const EncoderContext = struct {
             for (path) |ch| {
                 if (ch <= 0x20 or ch >= 0x7f) return Error.InvalidHeader;
             }
+            // RFC 9113 §8.3.1: for http/https/ws/wss URIs, `:path` MUST start
+            // with '/' unless the request is `OPTIONS *`.
+            const is_http_like = std.ascii.eqlIgnoreCase(scheme, "http") or
+                std.ascii.eqlIgnoreCase(scheme, "https") or
+                std.ascii.eqlIgnoreCase(scheme, "ws") or
+                std.ascii.eqlIgnoreCase(scheme, "wss");
+            if (is_http_like and path[0] != '/' and !(std.mem.eql(u8, method, "OPTIONS") and std.mem.eql(u8, path, "*"))) {
+                return Error.InvalidHeader;
+            }
             if (authority.len > 0 and !proto.isValidAuthority(authority)) {
                 return Error.InvalidHeader;
             }
         }
+        var saw_host = false;
         for (headers) |h| {
             if (!proto.isValidOutboundHeaderName(h.name) or !proto.isValidFieldValue(h.value)) {
                 return Error.InvalidHeader;
+            }
+            if (std.ascii.eqlIgnoreCase(h.name, "host")) {
+                if (saw_host) return Error.InvalidHeader;
+                saw_host = true;
+                const valid_host = if (is_plain_connect)
+                    proto.isValidConnectAuthority(h.value)
+                else
+                    proto.isValidAuthority(h.value);
+                if (!valid_host) return Error.InvalidHeader;
+                if (authority.len > 0 and !std.ascii.eqlIgnoreCase(h.value, authority)) {
+                    return Error.InvalidHeader;
+                }
             }
         }
         try self.flushPendingTableSizeUpdates(gpa, out);
@@ -579,14 +609,22 @@ pub const EncoderContext = struct {
         }
 
         // 6.2.1 Literal Header Field with Incremental Indexing (`0x40`, 6-bit prefix).
-        // Emit using pre-insertion `nidx` FIRST, then insert into `self.dyn`.
+        // Pre-reserve worst-case output bytes BEFORE mutating `self.dyn` so wire
+        // output and dynamic table state stay strictly synchronized on OOM; if
+        // `dyn.addWithAllocator` hits OOM, fall back to literal-without-indexing (`0x00`)
+        // using the already-reserved `out` capacity.
         var buf: [11]u8 = undefined;
         const n = hp.encodeInteger(nidx, 6, &buf) catch unreachable;
+        const name_wire: usize = if (nidx == 0) 11 +| @min(lname.len, hp.huffmanLen(lname)) else 0;
+        const val_wire: usize = 11 +| @min(value.len, hp.huffmanLen(value));
+        try out.ensureUnusedCapacity(gpa, 11 +| name_wire +| val_wire);
+        self.dyn.addWithAllocator(gpa, lname, value) catch {
+            return Encoder.emitLiteral(gpa, out, nidx, if (nidx == 0) lname else "", value, false);
+        };
         buf[0] |= 0x40;
-        try out.appendSlice(gpa, buf[0..n]);
-        if (nidx == 0) try hp.encodeStringShortest(lname, gpa, out);
-        try hp.encodeStringShortest(value, gpa, out);
-        try self.dyn.addWithAllocator(gpa, lname, value);
+        out.appendSliceAssumeCapacity(buf[0..n]);
+        if (nidx == 0) hp.encodeStringShortest(lname, gpa, out) catch unreachable;
+        hp.encodeStringShortest(value, gpa, out) catch unreachable;
     }
 };
 
@@ -1727,4 +1765,69 @@ test "R2 Batch 2: EncoderContext.encodeRequestEx strict CONNECT/protocol/path ch
     const hs2 = try dec.decode(testing.allocator, out.items);
     defer freeHeaders(testing.allocator, hs2);
     try testing.expectEqualStrings("[::1]:443", findHeader(hs2, ":authority").?);
+}
+
+test "R3 Batch 2: encodeRequestEx host/:path RFC 9113 checks, TSU reduced flag, and emitFieldLower OOM atomicity" {
+    // 1. RFC 9113 §8.3.1 host vs :authority and http/https/ws/wss :path leading '/'.
+    {
+        var enc = EncoderContext.initWithMaxSize(4096);
+        defer enc.deinit(testing.allocator);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(testing.allocator);
+
+        // Mismatched host vs :authority, duplicate host, invalid host.
+        try testing.expectError(error.InvalidHeader, enc.encodeRequestEx(testing.allocator, &out, "GET", "https", "/", "good.example", null, &.{
+            .{ .name = "Host", .value = "evil.example" },
+        }));
+        try testing.expectError(error.InvalidHeader, enc.encodeRequestEx(testing.allocator, &out, "GET", "https", "/", "good.example", null, &.{
+            .{ .name = "host", .value = "good.example" },
+            .{ .name = "Host", .value = "good.example" },
+        }));
+        try testing.expectError(error.InvalidHeader, enc.encodeRequestEx(testing.allocator, &out, "GET", "https", "/", "", null, &.{
+            .{ .name = "host", .value = "bad/host" },
+        }));
+        // Non-'/' path rejected on GET/http/https/ws/wss; allowed on OPTIONS *.
+        try testing.expectError(error.InvalidHeader, enc.encodeRequestEx(testing.allocator, &out, "GET", "https", "*", "example.com", null, &.{}));
+        try testing.expectError(error.InvalidHeader, enc.encodeRequestEx(testing.allocator, &out, "GET", "http", "relative", "example.com", null, &.{}));
+
+        try enc.encodeRequestEx(testing.allocator, &out, "OPTIONS", "https", "*", "example.com", null, &.{
+            .{ .name = "Host", .value = "EXAMPLE.COM" },
+        });
+        try testing.expect(out.items.len > 0);
+    }
+
+    // 2. `notePeerHeaderTableSizeEx(..., reduced=true)` emits TSU even when min==prev_peer.
+    {
+        var enc = EncoderContext.initWithMaxSize(4096);
+        defer enc.deinit(testing.allocator);
+        enc.notePeerHeaderTableSizeEx(4096, 4096, true);
+        try testing.expectEqual(@as(?usize, 4096), enc.pending_target_size);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(testing.allocator);
+        try enc.encodeResponse(testing.allocator, &out, 200, &.{}, null);
+        try testing.expect((out.items[0] & 0xe0) == 0x20); // TSU prefix
+    }
+
+    // 3. `emitFieldLower` under OOM on `dyn` allocation falls back to literal-without-indexing
+    //    so wire output and `enc.dyn` remain strictly synchronized.
+    {
+        var enc = EncoderContext.initWithMaxSize(4096);
+        defer enc.deinit(testing.allocator);
+        var dec = Decoder.init(testing.allocator, 4096);
+        defer dec.deinit();
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(testing.allocator);
+        try out.ensureTotalCapacity(testing.allocator, 256);
+
+        var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+        try enc.encodeResponse(failing.allocator(), &out, 200, &.{
+            .{ .name = "x-custom-hdr", .value = "edge-val" },
+        }, null);
+        // `dyn` remained empty AND wire output decoded cleanly without indexing (0x00, not 0x40).
+        try testing.expectEqual(@as(usize, 0), enc.dyn.len());
+        const hs = try dec.decode(testing.allocator, out.items);
+        defer freeHeaders(testing.allocator, hs);
+        try testing.expectEqualStrings("edge-val", findHeader(hs, "x-custom-hdr").?);
+        try testing.expectEqual(@as(usize, 0), dec.dyn.len());
+    }
 }
