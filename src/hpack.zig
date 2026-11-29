@@ -357,12 +357,14 @@ pub const EncoderContext = struct {
     fn flushPendingTableSizeUpdates(self: *EncoderContext, gpa: std.mem.Allocator, out: *std.ArrayList(u8)) Error!void {
         const target = self.pending_target_size orelse return;
         const min_s = self.pending_min_size orelse target;
-        var tbuf: [10]u8 = undefined;
+        // Reserve capacity for up to two 11-byte 64-bit TSUs BEFORE mutating `self.dyn`.
+        try out.ensureUnusedCapacity(gpa, 22);
+        var tbuf: [11]u8 = undefined;
         if (min_s < target) {
-            try out.appendSlice(gpa, Encoder.encodeTableSizeUpdate(min_s, &tbuf));
+            out.appendSliceAssumeCapacity(Encoder.encodeTableSizeUpdate(min_s, &tbuf));
             self.dyn.setMaxSize(min_s);
         }
-        try out.appendSlice(gpa, Encoder.encodeTableSizeUpdate(target, &tbuf));
+        out.appendSliceAssumeCapacity(Encoder.encodeTableSizeUpdate(target, &tbuf));
         self.dyn.setMaxSize(target);
         self.pending_min_size = null;
         self.pending_target_size = null;
@@ -530,7 +532,7 @@ pub const EncoderContext = struct {
 
         // 6.2.1 Literal Header Field with Incremental Indexing (`0x40`, 6-bit prefix).
         // Emit using pre-insertion `nidx` FIRST, then insert into `self.dyn`.
-        var buf: [10]u8 = undefined;
+        var buf: [11]u8 = undefined;
         const n = hp.encodeInteger(nidx, 6, &buf) catch unreachable;
         buf[0] |= 0x40;
         try out.appendSlice(gpa, buf[0..n]);
@@ -673,14 +675,14 @@ pub const Encoder = struct {
     /// 5-bit prefix `001xxxxx`) into `buf` without allocation. Required at the
     /// start of the next header block after acknowledging a peer's reduced
     /// `SETTINGS_HEADER_TABLE_SIZE` (RFC 9113 §4.3.1 / RFC 7541 §4.2).
-    pub fn encodeTableSizeUpdate(max_size: usize, buf: *[10]u8) []const u8 {
+    pub fn encodeTableSizeUpdate(max_size: usize, buf: *[11]u8) []const u8 {
         const n = hp.encodeInteger(max_size, 5, buf) catch unreachable;
         buf[0] |= 0x20; // Dynamic Table Size Update flag (001xxxxx).
         return buf[0..n];
     }
 
     fn emitIndexed(arena: std.mem.Allocator, out: *std.ArrayList(u8), idx: usize) Error!void {
-        var buf: [10]u8 = undefined;
+        var buf: [11]u8 = undefined;
         const n = hp.encodeInteger(idx, 7, &buf) catch unreachable;
         buf[0] |= 0x80; // Indexed Header Field flag.
         try out.appendSlice(arena, buf[0..n]);
@@ -696,7 +698,7 @@ pub const Encoder = struct {
         value: []const u8,
         never_index: bool,
     ) Error!void {
-        var buf: [10]u8 = undefined;
+        var buf: [11]u8 = undefined;
         const n = hp.encodeInteger(name_idx, 4, &buf) catch unreachable;
         if (never_index) buf[0] |= 0x10;
         try out.appendSlice(arena, buf[0..n]);
@@ -1201,9 +1203,12 @@ test "encodeTableSizeUpdate emits valid RFC 7541 §6.3 dynamic table size update
     const arena = arena_state.allocator();
 
     var out: std.ArrayList(u8) = .empty;
-    var tsu_buf: [10]u8 = undefined;
+    var tsu_buf: [11]u8 = undefined;
     try out.appendSlice(arena, Encoder.encodeTableSizeUpdate(0, &tsu_buf));
     try testing.expectEqualSlices(u8, &[_]u8{0x20}, out.items);
+    // 64-bit max requires 11 bytes (5-bit prefix + 10 continuation bytes); must not overflow.
+    const max_tsu = Encoder.encodeTableSizeUpdate(std.math.maxInt(usize), &tsu_buf);
+    try testing.expect(max_tsu.len <= 11 and max_tsu.len >= 1);
     try Encoder.encodeResponse(arena, &out, 200, &.{.{ .name = "x-test", .value = "ok" }});
 
     var dec = Decoder.init(testing.allocator, 4096);

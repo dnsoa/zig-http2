@@ -45,12 +45,17 @@ pub const FrameWriter = struct {
 
     /// High-priority non-blocking control-frame queue (`PING ACK`, `SETTINGS ACK`,
     /// `WINDOW_UPDATE`, `RST_STREAM`, `GOAWAY`, `PRIORITY_UPDATE`).
+    /// Hard-capped by `max_ctrl_buf_bytes` so a slow/zero-window peer cannot
+    /// exhaust memory while `mu` is held in `w.flush()`.
+    max_ctrl_buf_bytes: usize = 256 * 1024,
     ctrl_mu: Io.Mutex = .init,
     ctrl_buf: std.ArrayList(u8) = .empty,
     ctrl_drain: std.ArrayList(u8) = .empty,
     ctrl_hts_min: ?u32 = null,
     ctrl_hts_last: ?u32 = null,
     ctrl_broken: bool = false,
+
+    const ctrl_drain_retain_cap: usize = 16 * 1024;
 
     pub fn deinitWithAllocator(self: *FrameWriter, fallback_gpa: std.mem.Allocator) void {
         const alloc = self.gpa orelse fallback_gpa;
@@ -100,6 +105,25 @@ pub const FrameWriter = struct {
         self.ctrl_hts_last = null;
         self.ctrl_mu.unlock(self.io);
         self.notifyBroken(fire_callback);
+    }
+
+    /// Marks the writer broken, releases `mu` (restoring `CancelProtection`),
+    /// and ONLY THEN invokes `on_broken_fn` so callbacks never run under `mu`
+    /// or with cancellation blocked.
+    fn markBrokenAndUnlock(self: *FrameWriter, fire_callback: bool) void {
+        self.markBrokenLocked(false);
+        self.unlock();
+        self.notifyBroken(fire_callback);
+    }
+
+    fn resetCtrlDrain(self: *FrameWriter) void {
+        if (self.ctrl_drain.capacity > ctrl_drain_retain_cap) {
+            if (self.gpa) |gpa| {
+                self.ctrl_drain.clearAndFree(gpa);
+                return;
+            }
+        }
+        self.ctrl_drain.clearRetainingCapacity();
     }
 
     /// Flushes `self.w` and clears `ctrl_unflushed`. Caller holds `mu`.
@@ -282,10 +306,18 @@ pub const FrameWriter = struct {
                 self.ctrl_hts_last = null;
             }
             self.ctrl_mu.unlock(self.io);
-            defer self.ctrl_drain.clearRetainingCapacity();
+            defer self.resetCtrlDrain();
             try self.w.writeAll(self.ctrl_drain.items);
             self.ctrl_unflushed = true;
         }
+    }
+
+    /// Timed variant of `drainCtrlToBufferLocked` bounded by `write_timeout_ms`
+    /// for callers that must sync queued control frames (e.g. `SETTINGS(ACK)` /
+    /// HPACK table size updates) before encoding `HEADERS` outside a write thunk.
+    /// Caller holds `mu`.
+    pub fn drainCtrlTimedLocked(self: *FrameWriter) !void {
+        return proto.runTimed(self.io, self.write_timeout_ms, drainCtrlToBufferLocked, .{self});
     }
 
     fn writeAndFlushCtrlSliceThunk(self: *FrameWriter, bytes: []const u8) anyerror!void {
@@ -298,16 +330,14 @@ pub const FrameWriter = struct {
     /// `write_timeout_ms`, and releases `mu` under `ctrl_mu` (hand-over-hand unlock).
     pub fn finishAndUnlockEx(self: *FrameWriter, write_err: ?anyerror, fire_callback: bool) !void {
         if (write_err) |err| {
-            self.markBrokenLocked(fire_callback);
-            self.unlock();
+            self.markBrokenAndUnlock(fire_callback);
             return err;
         }
         while (true) {
             self.ctrl_mu.lockUncancelable(self.io);
             if (self.ctrl_broken) {
                 self.ctrl_mu.unlock(self.io);
-                self.markBrokenLocked(fire_callback);
-                self.unlock();
+                self.markBrokenAndUnlock(fire_callback);
                 return error.WriteFailed;
             }
             if (self.ctrl_buf.items.len == 0) {
@@ -322,8 +352,7 @@ pub const FrameWriter = struct {
                 else |e|
                     e;
                 if (flush_err) |err| {
-                    self.markBrokenLocked(fire_callback);
-                    self.unlock();
+                    self.markBrokenAndUnlock(fire_callback);
                     return err;
                 }
                 continue;
@@ -339,10 +368,9 @@ pub const FrameWriter = struct {
                 null
             else |e|
                 e;
-            self.ctrl_drain.clearRetainingCapacity();
+            self.resetCtrlDrain();
             if (err_opt) |err| {
-                self.markBrokenLocked(fire_callback);
-                self.unlock();
+                self.markBrokenAndUnlock(fire_callback);
                 return err;
             }
         }
@@ -414,9 +442,14 @@ pub const FrameWriter = struct {
                 self.ctrl_mu.unlock(self.io);
                 return error.WriteFailed;
             }
+            const needed = 9 + payload.len;
+            if (self.max_ctrl_buf_bytes > 0 and self.ctrl_buf.items.len + needed > self.max_ctrl_buf_bytes) {
+                self.failCtrlAllocAndUnlock(fire_callback);
+                return error.WriteFailed;
+            }
             var hdr: [9]u8 = undefined;
             proto.putHeader(&hdr, payload.len, ftype, flags, sid);
-            self.ctrl_buf.ensureUnusedCapacity(gpa, 9 + payload.len) catch |err| {
+            self.ctrl_buf.ensureUnusedCapacity(gpa, needed) catch |err| {
                 self.failCtrlAllocAndUnlock(fire_callback);
                 return err;
             };
@@ -512,6 +545,10 @@ pub const FrameWriter = struct {
                 return;
             }
             const count: usize = @as(usize, if (first_incr > 0) 13 else 0) + @as(usize, if (second_incr > 0) 13 else 0);
+            if (self.max_ctrl_buf_bytes > 0 and self.ctrl_buf.items.len + count > self.max_ctrl_buf_bytes) {
+                self.failCtrlAllocAndUnlock(fire_callback);
+                return;
+            }
             self.ctrl_buf.ensureUnusedCapacity(gpa, count) catch {
                 self.failCtrlAllocAndUnlock(fire_callback);
                 return;
@@ -779,4 +816,71 @@ test "FrameWriter.finishAndUnlock flushes control frames drained into w before e
     try fw_fixed.drainCtrlToBufferLocked();
     try fw_fixed.finishAndUnlock(null);
     try testing.expectEqual(@as(usize, 17), fixed_w.buffered().len);
+}
+
+test "FrameWriter enforces max_ctrl_buf_bytes cap and invokes on_broken_fn after unlocking mu" {
+    const testing = std.testing;
+    const Hook = struct {
+        fw: *FrameWriter,
+        fired: std.atomic.Value(bool) = .init(false),
+        mu_was_free: std.atomic.Value(bool) = .init(false),
+        fn onBroken(ctx: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.fired.store(true, .release);
+            if (self.fw.mu.tryLock()) {
+                self.mu_was_free.store(true, .release);
+                self.fw.mu.unlock(self.fw.io);
+            }
+        }
+    };
+
+    // 1. `finishAndUnlockEx` invokes `on_broken_fn` AFTER `unlock()` (so `mu` is free).
+    {
+        var failing_w: Io.Writer = .failing;
+        var fw: FrameWriter = .{
+            .io = testing.io,
+            .w = &failing_w,
+            .gpa = testing.allocator,
+        };
+        defer fw.deinitWithAllocator(testing.allocator);
+        var hook: Hook = .{ .fw = &fw };
+        fw.on_broken_ctx = &hook;
+        fw.on_broken_fn = Hook.onBroken;
+
+        fw.lock();
+        try testing.expectError(error.WriteFailed, fw.finishAndUnlock(error.WriteFailed));
+        try testing.expect(hook.fired.load(.acquire));
+        try testing.expect(hook.mu_was_free.load(.acquire));
+    }
+
+    // 2. `max_ctrl_buf_bytes` caps queued control frames under `mu` contention.
+    {
+        var fixed_buf: [128]u8 = undefined;
+        var fixed_w = Io.Writer.fixed(&fixed_buf);
+        var fw: FrameWriter = .{
+            .io = testing.io,
+            .w = &fixed_w,
+            .gpa = testing.allocator,
+            .max_ctrl_buf_bytes = 32,
+        };
+        defer fw.deinitWithAllocator(testing.allocator);
+
+        fw.lock();
+        const Pusher = struct {
+            fn push(writer: *FrameWriter) struct { first_ok: bool, second_err: bool } {
+                const payload = [8]u8{ 0, 1, 2, 3, 4, 5, 6, 7 };
+                const first_ok = if (writer.frame(.ping, 0, 0, &payload)) |_| true else |_| false; // 17B <= 32B
+                const second_err = if (writer.frame(.ping, 0, 0, &payload)) |_| false else |_| true; // 34B > 32B -> fails
+                return .{ .first_ok = first_ok, .second_err = second_err };
+            }
+        };
+        const fut_res = blk: {
+            var fut = try testing.io.concurrent(Pusher.push, .{&fw});
+            break :blk fut.await(testing.io);
+        };
+        try testing.expect(fut_res.first_ok);
+        try testing.expect(fut_res.second_err);
+        try testing.expectError(error.WriteFailed, fw.finishAndUnlock(null));
+        try testing.expect(fw.broken);
+    }
 }

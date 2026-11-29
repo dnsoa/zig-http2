@@ -74,9 +74,17 @@ pub fn PriorityScheduler(comptime Node: type) type {
         }
 
         pub fn leaveAndWake(self: *Self, io: Io, st: *Node, conn_send_window: i64) void {
+            _ = conn_send_window;
             if (!st.in_sched) return;
             self.remove(st);
-            self.wakeNext(io, conn_send_window);
+            // Always wake the newly promoted `top()` even when `conn_send_window <= 0`:
+            // if the departing stream consumed the last connection window credit, the
+            // promoted stream must wake from `st.send_cond` so it observes the empty
+            // connection window, moves to `conn.send_cond`, and registers peer-wait
+            // accounting for graceful drain timeouts.
+            if (self.top()) |t| {
+                t.send_cond.broadcast(io);
+            }
         }
 
         pub fn reprioritize(self: *Self, io: Io, st: *Node, new_prio: proto.StreamPriority, conn_send_window: i64) void {

@@ -96,6 +96,9 @@ pub fn runTimed(io: std.Io, ms: u64, f: anytype, args: anytype) anyerror!void {
     if (ms == 0) return @call(.auto, f, args);
     var buf: [2]TimedOp = undefined;
     var sel = std.Io.Select(TimedOp).init(io, &buf);
+    // Always cancel & join spawned tasks before unwinding this stack frame
+    // (e.g. if `sel.await()` returns `error.Canceled` under external cancel).
+    errdefer while (sel.cancel()) |_| {};
     // Spawn the timer first so if only one concurrency slot is available and
     // `.work` fails to spawn, `.work` is never cancelled mid-flight after
     // consuming or emitting partial transport bytes.
@@ -800,4 +803,29 @@ test "RFC 9218 Priority parser, formatter, PRIORITY_UPDATE validator, and Slidin
     try testing.expectEqual(@as(usize, 32 * 1024), ring.readWithShrink(&drain_buf, testing.allocator, rx_ring_retain_cap));
     try testing.expectEqual(@as(usize, 32 * 1024), ring.readWithShrink(&drain_buf, testing.allocator, rx_ring_retain_cap));
     try testing.expectEqual(@as(usize, 0), ring.buf.len); // drained > 64 KiB -> shrunk back to 0!
+}
+
+test "proto.runTimed cancels and joins inner Select tasks on external caller cancellation" {
+    const testing = std.testing;
+    const State = struct {
+        io: std.Io,
+        entered: std.Io.Event = .unset,
+        work_exited: std.atomic.Value(bool) = .init(false),
+        fn slowWork(self: *@This()) anyerror!void {
+            self.entered.set(self.io);
+            defer self.work_exited.store(true, .release);
+            std.Io.sleep(self.io, .{ .nanoseconds = 10 * std.time.ns_per_s }, .awake) catch |err| return err;
+        }
+        fn run(self: *@This()) anyerror!void {
+            return runTimed(self.io, 10_000, slowWork, .{self});
+        }
+    };
+    var st: State = .{ .io = testing.io };
+    var fut = try testing.io.concurrent(State.run, .{&st});
+    try st.entered.wait(testing.io);
+    const res = fut.cancel(testing.io);
+    try testing.expectError(error.Canceled, res);
+    // Because `runTimed` drains `sel.cancel()` via `errdefer`, `slowWork` MUST
+    // have fully exited before `runTimed` unwound its stack frame!
+    try testing.expect(st.work_exited.load(.acquire));
 }
