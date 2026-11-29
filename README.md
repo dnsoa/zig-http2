@@ -19,6 +19,7 @@ A dependency-free, transport-agnostic HTTP/2 (RFC 9113) and HPACK (RFC 7541) ser
 - **Client Connection Window**: `Client.Config.connection_window_size` defaults to **`4 MiB`** (paired with `initial_window_size = 1 MiB` so multiple concurrent streams do not stall on connection-level credit; configure explicitly via `initWithConfig` when tighter per-connection receive buffering is desired).
 - **Client Outbound RFC 9218 Scheduling**: `Stream.send`, `Stream.sendVec`, and body-carrying `openStreamWithBody` share the 8-bucket `PriorityScheduler`. Streams at the same `urgency` with `incremental = false` (RFC 9218 default) are served FIFO when contended; set `.priority = .{ .urgency = ..., .incremental = true }` for round-robin interleaving.
 - **Outbound Header Validation**: `Response.header`, `Response.trailer`, `Client.openStream*`, and stateful `hpack.EncoderContext` pre-validate header names, values, `:path`, and `:authority`, returning `error.InvalidHeader` locally without mutating connection HPACK tables.
+- **Server Warm Stream Pool**: Each server connection caches up to `16` recycled `H2Stream` objects, each retaining up to `32 KiB` of warm `Arena` capacity plus `max(64 KiB, 2 × max_frame_size)` of `RxRing` capacity once exercised (~`1.5 MiB` worst-case per connection at default frame size).
 
 ## Requirements
 

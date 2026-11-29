@@ -525,6 +525,10 @@ const H2Stream = struct {
                     }
                     if (conn.sched.top()) |top| {
                         if (top != self) {
+                            // Local priority wait (`conn.send_window > 0`, yielding to a
+                            // higher-priority or earlier peer): not a peer stall, so clear
+                            // `waiting` so `drainTimerThunk` does not treat our own higher-
+                            // priority traffic as a stalled peer.
                             if (waiting) {
                                 conn.notePeerWaitEnd();
                                 waiting = false;
@@ -1066,7 +1070,7 @@ const Connection = struct {
             try cw.frameLocked(.window_update, 0, 0, &wu);
         }
         try cw.drainCtrlToBufferLocked();
-        try cw.w.flush();
+        try cw.flushLocked();
     }
 
     fn sendOurSettings(self: *Connection) !void {
@@ -1128,7 +1132,7 @@ const Connection = struct {
         try cw.drainCtrlToBufferLocked();
         try cw.writeDataVecWindowLocked(sid, slices, start_idx, start_off, byte_count, end_stream, max_frame);
         try cw.drainCtrlToBufferLocked();
-        try cw.w.flush();
+        try cw.flushLocked();
     }
 
     fn writeDataVecBatchForStream(
@@ -1146,13 +1150,13 @@ const Connection = struct {
             self.cw.unlock();
             return error.WriteFailed;
         }
-        self.cw.drainCtrlToBufferLocked() catch |err| {
-            return self.cw.finishAndUnlock(err);
-        };
         if (st.reset.load(.acquire) or self.closing.load(.acquire)) {
             try self.cw.finishAndUnlock(null);
             return error.StreamReset;
         }
+        self.cw.drainCtrlToBufferLocked() catch |err| {
+            return self.cw.finishAndUnlock(err);
+        };
         if (end_stream) {
             st.resp_end_stream_queued.store(true, .release);
             if (st.rx_eof_atomic.load(.acquire)) self.releaseStreamSlot(st);
@@ -1170,13 +1174,13 @@ const Connection = struct {
             self.cw.unlock();
             return error.WriteFailed;
         }
-        self.cw.drainCtrlToBufferLocked() catch |err| {
-            return self.cw.finishAndUnlock(err);
-        };
         if (st.reset.load(.acquire) or self.closing.load(.acquire)) {
             try self.cw.finishAndUnlock(null);
             return error.StreamReset;
         }
+        self.cw.drainCtrlToBufferLocked() catch |err| {
+            return self.cw.finishAndUnlock(err);
+        };
         if (flags & flag_end_stream != 0) {
             st.resp_end_stream_queued.store(true, .release);
             if (st.rx_eof_atomic.load(.acquire)) self.releaseStreamSlot(st);
@@ -1251,7 +1255,7 @@ const Connection = struct {
             try cw.writeDataFramesLocked(sid, data, end_stream, max);
         }
         try cw.drainCtrlToBufferLocked();
-        try cw.w.flush();
+        try cw.flushLocked();
     }
 
     /// Encodes response headers with `self.cw.enc` **under `cw.mu`** (after
@@ -1275,13 +1279,13 @@ const Connection = struct {
             self.cw.unlock();
             return error.WriteFailed;
         }
-        self.cw.drainCtrlToBufferLocked() catch |err| {
-            return self.cw.finishAndUnlock(err);
-        };
         if (st.reset.load(.acquire) or self.closing.load(.acquire)) {
             try self.cw.finishAndUnlock(null);
             return error.StreamReset;
         }
+        self.cw.drainCtrlToBufferLocked() catch |err| {
+            return self.cw.finishAndUnlock(err);
+        };
         self.cw.hpack_buf.clearRetainingCapacity();
         self.cw.enc.encodeResponse(alloc, &self.cw.hpack_buf, status_code, headers, auto_cl) catch |err| {
             if (err == error.InvalidHeader) {
@@ -1314,13 +1318,13 @@ const Connection = struct {
             self.cw.unlock();
             return error.WriteFailed;
         }
-        self.cw.drainCtrlToBufferLocked() catch |err| {
-            return self.cw.finishAndUnlock(err);
-        };
         if (st.reset.load(.acquire) or self.closing.load(.acquire)) {
             try self.cw.finishAndUnlock(null);
             return error.StreamReset;
         }
+        self.cw.drainCtrlToBufferLocked() catch |err| {
+            return self.cw.finishAndUnlock(err);
+        };
         self.cw.hpack_buf.clearRetainingCapacity();
         self.cw.enc.encodeTrailers(alloc, &self.cw.hpack_buf, trailers) catch |err| {
             if (err == error.InvalidHeader) {
@@ -1809,6 +1813,7 @@ pub fn serveConn(srv: *Server, r: *Io.Reader, w: *Io.Writer, client_ip: ?[]const
     conn.sendOurSettings() catch return;
     const graceful = readLoop(&conn, r);
     conn.drainWorkers(graceful);
+    if (!conn.cw.broken) conn.cw.flush(false) catch {};
 }
 
 /// Returns true on graceful shutdown (peer GOAWAY(NO_ERROR) or Server.stop)

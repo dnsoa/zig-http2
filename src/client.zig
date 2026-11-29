@@ -901,7 +901,7 @@ pub const Client = struct {
             std.mem.writeInt(u32, &wu, @intCast(cwnd - p2.default_window), .big);
             try fw.frameLocked(.window_update, 0, 0, &wu);
         }
-        try fw.w.flush();
+        try fw.flushLocked();
     }
 
     /// As `init`, with explicit receive-window, frame-size, timeout, and keepalive configuration.
@@ -1228,7 +1228,7 @@ pub const Client = struct {
         try fw.drainCtrlToBufferLocked();
         try fw.writeDataVecWindowLocked(sid, slices, start_idx, start_off, byte_count, end_stream, max);
         try fw.drainCtrlToBufferLocked();
-        try fw.w.flush();
+        try fw.flushLocked();
     }
 
     fn writeDataVecWindowForStream(
@@ -1246,9 +1246,6 @@ pub const Client = struct {
             fw.unlock();
             return error.ConnectionClosed;
         }
-        fw.drainCtrlToBufferLocked() catch |err| {
-            return fw.finishAndUnlockEx(err, true);
-        };
         if (st.aborted.load(.acquire)) {
             try fw.finishAndUnlockEx(null, true);
             return error.StreamReset;
@@ -1257,6 +1254,9 @@ pub const Client = struct {
             try fw.finishAndUnlockEx(null, true);
             return error.StreamClosed;
         }
+        fw.drainCtrlToBufferLocked() catch |err| {
+            return fw.finishAndUnlockEx(err, true);
+        };
         const max: usize = self.peer_max_frame.load(.acquire);
         const err_opt: ?anyerror = if (p2.runTimed(self.io, fw.write_timeout_ms, writeStreamDataVecWindowThunk, .{ fw, st.id, slices, start_idx, start_off, byte_count, end_stream, max })) |_|
             null
@@ -1270,7 +1270,7 @@ pub const Client = struct {
         try fw.drainCtrlToBufferLocked();
         try fw.writeHeaderBlockLocked(sid, true, max, block);
         try fw.drainCtrlToBufferLocked();
-        try fw.w.flush();
+        try fw.flushLocked();
     }
 
     fn writeTrailersForStream(self: *Client, st: *Stream, trailers: []const Header) !void {
@@ -1280,9 +1280,6 @@ pub const Client = struct {
             fw.unlock();
             return error.ConnectionClosed;
         }
-        fw.drainCtrlToBufferLocked() catch |err| {
-            return fw.finishAndUnlockEx(err, true);
-        };
         if (st.aborted.load(.acquire)) {
             try fw.finishAndUnlockEx(null, true);
             return error.StreamReset;
@@ -1291,6 +1288,9 @@ pub const Client = struct {
             try fw.finishAndUnlockEx(null, true);
             return error.StreamClosed;
         }
+        fw.drainCtrlToBufferLocked() catch |err| {
+            return fw.finishAndUnlockEx(err, true);
+        };
         fw.hpack_buf.clearRetainingCapacity();
         fw.enc.encodeTrailers(self.gpa, &fw.hpack_buf, trailers) catch |err| {
             if (err == error.InvalidHeader) {
@@ -1317,7 +1317,7 @@ pub const Client = struct {
         const fw = self.writer();
         fw.lock();
         const idle = !self.ids_exhausted.load(.acquire) and sid >= self.next_id;
-        fw.unlock();
+        fw.finishAndUnlockEx(null, true) catch {};
         return idle;
     }
 
@@ -1345,7 +1345,7 @@ pub const Client = struct {
             try fw.writeDataFramesLocked(sid, initial_body, data_end_stream, max);
         }
         try fw.drainCtrlToBufferLocked();
-        try fw.w.flush();
+        try fw.flushLocked();
     }
 
     fn estimateMaxEncodedBytes(head: RequestHead) usize {
@@ -1493,16 +1493,8 @@ pub const Client = struct {
             self.admitCancel();
             return error.ConnectionClosed;
         }
-        // Drain any queued control frames (including SETTINGS(ACK) carrying
-        // peer `SETTINGS_HEADER_TABLE_SIZE` updates) BEFORE encoding `HEADERS`!
-        fw.drainCtrlToBufferLocked() catch |err| {
-            self.admitCancel();
-            fw.finishAndUnlockEx(err, true) catch {};
-            return error.ConnectionClosed;
-        };
-
         if (self.ids_exhausted.load(.acquire)) {
-            fw.unlock();
+            fw.finishAndUnlockEx(null, true) catch {};
             self.admitCancel();
             return error.StreamIdsExhausted;
         }
@@ -1511,7 +1503,7 @@ pub const Client = struct {
         const next_sid: u31 = if (is_final_sid) sid else sid + 2;
 
         const st = self.gpa.create(Stream) catch {
-            fw.unlock();
+            fw.finishAndUnlockEx(null, true) catch {};
             self.admitCancel();
             return error.OutOfMemory;
         };
@@ -1538,14 +1530,14 @@ pub const Client = struct {
         }
         if (self.hasGoaway() or self.local_draining.load(.acquire)) {
             self.streams_mu.unlock(self.io);
-            fw.unlock();
+            fw.finishAndUnlockEx(null, true) catch {};
             self.releaseSlot(st);
             self.gpa.destroy(st);
             return error.GoingAway;
         }
         self.streams.put(self.gpa, sid, st) catch {
             self.streams_mu.unlock(self.io);
-            fw.unlock();
+            fw.finishAndUnlockEx(null, true) catch {};
             self.releaseSlot(st);
             self.gpa.destroy(st);
             return error.OutOfMemory;
@@ -1572,6 +1564,21 @@ pub const Client = struct {
         const all_sent = first_chunk == body.len;
         if (end_stream and all_sent) st.local_closed.store(true, .release);
         self.streams_mu.unlock(self.io);
+
+        // Drain any queued control frames (including SETTINGS(ACK) carrying
+        // peer `SETTINGS_HEADER_TABLE_SIZE` updates) BEFORE encoding `HEADERS`!
+        fw.drainCtrlToBufferLocked() catch |drain_err| {
+            if (first_chunk > 0) {
+                self.send_mu.lockUncancelable(self.io);
+                self.conn_send_window += @as(i64, @intCast(first_chunk));
+                self.send_cond.broadcast(self.io);
+                self.sched.wakeNext(self.io, self.conn_send_window);
+                self.send_mu.unlock(self.io);
+            }
+            fw.finishAndUnlockEx(drain_err, true) catch {};
+            self.removeStream(sid);
+            return error.ConnectionClosed;
+        };
 
         fw.hpack_buf.clearRetainingCapacity();
         const enc_res = if (use_stateless) blk: {
