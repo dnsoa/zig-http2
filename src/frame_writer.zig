@@ -239,7 +239,9 @@ pub const FrameWriter = struct {
             } else {
                 var hdr: [9]u8 = undefined;
                 proto.putHeader(&hdr, frame_len, .data, flags, sid);
-                try self.w.writeAll(&hdr);
+                var vecs: [16][]const u8 = undefined;
+                vecs[0] = &hdr;
+                var vlen: usize = 1;
                 var need = frame_len;
                 while (need > 0) {
                     while (s_off == slices[s_idx].len) {
@@ -248,9 +250,14 @@ pub const FrameWriter = struct {
                     }
                     const avail = slices[s_idx][s_off..];
                     const take = @min(need, avail.len);
-                    try self.w.writeAll(avail[0..take]);
+                    vecs[vlen] = avail[0..take];
+                    vlen += 1;
                     s_off += take;
                     need -= take;
+                    if (vlen == vecs.len or need == 0) {
+                        try self.w.writeVecAll(vecs[0..vlen]);
+                        vlen = 0;
+                    }
                 }
             }
             rem_total -= frame_len;
@@ -1069,4 +1076,60 @@ test "R3 Batch 2: failCtrlAllocAndUnlock single callback after broken sync, and 
         try fw.enc.encodeResponse(testing.allocator, &hbuf, 200, &.{}, null);
         try testing.expect((hbuf.items[0] & 0xe0) == 0x20); // TSU emitted
     }
+}
+
+test "R4: FrameWriter.writeDataVecWindowLocked submits multi-slice frame header + payload via writeVecAll" {
+    const testing = std.testing;
+    const CountingSink = struct {
+        drain_calls: usize = 0,
+        bytes: std.ArrayList(u8) = .empty,
+        writer: Io.Writer,
+
+        fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
+            const self: *@This() = @fieldParentPtr("writer", w);
+            self.drain_calls += 1;
+            var written: usize = 0;
+            if (w.end > 0) {
+                self.bytes.appendSlice(testing.allocator, w.buffer[0..w.end]) catch return error.WriteFailed;
+                w.end = 0;
+            }
+            if (data.len > 0) {
+                for (data[0 .. data.len - 1]) |s| {
+                    self.bytes.appendSlice(testing.allocator, s) catch return error.WriteFailed;
+                    written += s.len;
+                }
+                const last = data[data.len - 1];
+                for (0..splat) |_| {
+                    self.bytes.appendSlice(testing.allocator, last) catch return error.WriteFailed;
+                    written += last.len;
+                }
+            }
+            return written;
+        }
+    };
+
+    // Unbuffered writer (`buffer = &.{}`) forces every `writeVecAll` / `writeAll` into `drain`.
+    var sink: CountingSink = .{
+        .writer = .{
+            .vtable = &.{ .drain = CountingSink.drain },
+            .buffer = &.{},
+        },
+    };
+    defer sink.bytes.deinit(testing.allocator);
+
+    var fw: FrameWriter = .{ .io = testing.io, .w = &sink.writer, .gpa = testing.allocator };
+    defer fw.deinitWithAllocator(testing.allocator);
+
+    fw.lock();
+    defer fw.unlock();
+    const parts = [_][]const u8{ "aa", "bbb", "cccc", "d" };
+    try fw.writeDataVecLocked(1, &parts, true, 64);
+
+    // Entire 9-byte header + 4 payload slices must arrive in ONE `drain` call (not 5).
+    try testing.expectEqual(@as(usize, 1), sink.drain_calls);
+    const hdr = proto.parseHeader(sink.bytes.items[0..9]);
+    try testing.expectEqual(proto.FrameType.data, hdr.ftype);
+    try testing.expectEqual(@as(u32, 10), hdr.length);
+    try testing.expect((hdr.flags & proto.flag_end_stream) != 0);
+    try testing.expectEqualStrings("aabbbccccd", sink.bytes.items[9..19]);
 }
