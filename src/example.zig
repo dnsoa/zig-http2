@@ -50,10 +50,13 @@ pub fn main(init: std.process.Init) !void {
 
     var fds: [2]c_int = undefined;
     if (c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &fds) != 0) return error.SocketPairFailed;
-    errdefer _ = c.close(fds[1]); // reap the client end if the spawn below fails
 
     var srv: h2.Server = .{ .io = io, .gpa = gpa, .handler = echoHandler };
-    const th = try std.Thread.spawn(.{}, serveFd, .{ &srv, fds[0] });
+    const th = std.Thread.spawn(.{}, serveFd, .{ &srv, fds[0] }) catch |err| {
+        _ = c.close(fds[0]);
+        _ = c.close(fds[1]);
+        return err;
+    };
     // Shutdown is LIFO: close the client end first so the server's read loop
     // sees EOF and exits, then join (otherwise join blocks the idle timeout).
     defer th.join();

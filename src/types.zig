@@ -324,12 +324,16 @@ pub const Response = struct {
     pub fn send(self: *Response, code: u16, content_type: []const u8, body: []const u8) !void {
         if (self.finished) return error.ResponseFinished;
         if (self.head_sent) return error.HeadAlreadySent;
+        // RFC 9110 §15 / RFC 9113 §8.1: final response status MUST be 200..599.
+        if (code < 200 or code > 599) return error.InvalidHeader;
         if (!proto.isValidFieldValue(content_type)) return error.InvalidHeader;
         self.status(code);
         try self.header("content-type", content_type);
-        // RFC 9110 §8.6: MUST NOT emit `content-length` on 1xx or 204 responses.
+        // RFC 9110 §8.6: MUST NOT emit `content-length` on 204 responses.
         const total_len = self.cork_buf.items.len + body.len;
-        if (code != 204 and code >= 200) {
+        if (code == 204) {
+            self.content_length = null;
+        } else {
             self.setContentLength(total_len);
         }
         if (self.trailers.items.len == 0) {
@@ -790,4 +794,37 @@ test "R2 Batch 1: Response.setCork(false) failure preserves body ordering across
     try res.write("SECOND");
     try res.finish();
     try std.testing.expectEqualStrings("FIRST-SECOND", ts.out.items);
+}
+
+test "R2 Batch 2: Response.send validates status pre-mutation and clears content_length on 204" {
+    const NoopSink = struct {
+        fn sendHead(_: *anyopaque, _: *Response) anyerror!void {}
+        fn writeBody(_: *anyopaque, _: *Response, _: []const u8) anyerror!void {}
+        fn finish(_: *anyopaque, _: *Response) anyerror!void {}
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var dummy: u8 = 0;
+    const vtable: Sink.Vtable = .{
+        .sendHead = NoopSink.sendHead,
+        .writeBody = NoopSink.writeBody,
+        .finish = NoopSink.finish,
+    };
+
+    var res: Response = .{
+        .arena = arena_state.allocator(),
+        .sink = .{ .ctx = &dummy, .vtable = &vtable },
+    };
+    try std.testing.expectError(error.InvalidHeader, res.send(100, "text/plain", ""));
+    try std.testing.expectEqual(@as(u16, 200), res.status_code);
+    try std.testing.expectEqual(@as(usize, 0), res.extra.items.len);
+
+    try std.testing.expectError(error.InvalidHeader, res.send(600, "text/plain", "bad"));
+    try std.testing.expectEqual(@as(u16, 200), res.status_code);
+    try std.testing.expectEqual(@as(usize, 0), res.extra.items.len);
+
+    res.setContentLength(123);
+    try res.send(204, "text/plain", "");
+    try std.testing.expectEqual(@as(u16, 204), res.status_code);
+    try std.testing.expectEqual(@as(?u64, null), res.content_length);
 }
