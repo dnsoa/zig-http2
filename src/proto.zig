@@ -85,15 +85,15 @@ pub fn clampMaxFrameSize(v: u32) u32 {
 
 const TimedOp = union(enum) { work: anyerror!void, timer: void };
 
-fn timerThunk(io: std.Io, ms: u64) void {
-    std.Io.sleep(io, .{ .nanoseconds = @as(i96, ms) * std.time.ns_per_ms }, .awake) catch {};
+fn timerThunkNs(io: std.Io, ns: i96) void {
+    std.Io.sleep(io, .{ .nanoseconds = ns }, .awake) catch {};
 }
 
-/// Runs blocking `f(args...)` (must return `anyerror!void`) raced against a `ms`
-/// deadline; returns `error.Timeout` when the deadline wins. The loser is
-/// canceled. `ms == 0` disables the deadline and invokes `f` inline.
-pub fn runTimed(io: std.Io, ms: u64, f: anytype, args: anytype) anyerror!void {
-    if (ms == 0) return @call(.auto, f, args);
+/// Runs blocking `f(args...)` (must return `anyerror!void`) raced against a `ns`
+/// nanosecond deadline; returns `error.Timeout` when the deadline wins. The
+/// loser is canceled. `ns <= 0` disables the deadline and invokes `f` inline.
+pub fn runTimedNs(io: std.Io, ns: i96, f: anytype, args: anytype) anyerror!void {
+    if (ns <= 0) return @call(.auto, f, args);
     var buf: [2]TimedOp = undefined;
     var sel = std.Io.Select(TimedOp).init(io, &buf);
     // Always cancel & join spawned tasks before unwinding this stack frame
@@ -102,7 +102,7 @@ pub fn runTimed(io: std.Io, ms: u64, f: anytype, args: anytype) anyerror!void {
     // Spawn the timer first so if only one concurrency slot is available and
     // `.work` fails to spawn, `.work` is never cancelled mid-flight after
     // consuming or emitting partial transport bytes.
-    sel.concurrent(.timer, timerThunk, .{ io, ms }) catch return @call(.auto, f, args);
+    sel.concurrent(.timer, timerThunkNs, .{ io, ns }) catch return @call(.auto, f, args);
     sel.concurrent(.work, f, args) catch {
         while (sel.cancel()) |_| {}
         return @call(.auto, f, args);
@@ -129,6 +129,14 @@ pub fn runTimed(io: std.Io, ms: u64, f: anytype, args: anytype) anyerror!void {
         .timer => error.Timeout,
         .work => work_err.?,
     };
+}
+
+/// Runs blocking `f(args...)` (must return `anyerror!void`) raced against a `ms`
+/// deadline; returns `error.Timeout` when the deadline wins. The loser is
+/// canceled. `ms == 0` disables the deadline and invokes `f` inline.
+pub fn runTimed(io: std.Io, ms: u64, f: anytype, args: anytype) anyerror!void {
+    if (ms == 0) return @call(.auto, f, args);
+    return runTimedNs(io, @as(i96, ms) * std.time.ns_per_ms, f, args);
 }
 
 /// Bounded circular byte buffer for inbound HTTP/2 stream DATA (`O(window_size)`
@@ -205,6 +213,7 @@ pub const RxRing = struct {
 pub const ParsedHeader = struct { length: u32, ftype: FrameType, flags: u8, sid: u31 };
 
 pub fn putHeader(buf: *[9]u8, length: usize, ftype: FrameType, flags: u8, sid: u31) void {
+    std.debug.assert(length <= 0xff_ffff);
     buf[0] = @intCast((length >> 16) & 0xff);
     buf[1] = @intCast((length >> 8) & 0xff);
     buf[2] = @intCast(length & 0xff);
@@ -260,9 +269,15 @@ pub fn validateInboundFrame(fh: ParsedHeader, payload: []const u8) ?ErrorCode {
         .window_update => {
             if (payload.len != 4) return .frame_size_error;
         },
+        .push_promise => {
+            if (fh.sid == 0) return .protocol_error; // RFC 9113 §6.6
+            if (payload.len < 4) return .frame_size_error;
+        },
         .priority_update => {
             if (fh.sid != 0) return .protocol_error; // RFC 9218 §7.1
             if (payload.len < 4) return .frame_size_error; // RFC 9218 §7.1
+            const elem_id = std.mem.readInt(u32, payload[0..4], .big) & 0x7fff_ffff;
+            if (elem_id == 0) return .protocol_error;
         },
         else => {},
     }
@@ -337,6 +352,57 @@ pub fn isValidScheme(s: []const u8) bool {
     for (s[1..]) |ch| {
         const ok = std.ascii.isAlphanumeric(ch) or ch == '+' or ch == '-' or ch == '.';
         if (!ok) return false;
+    }
+    return true;
+}
+
+fn isAuthorityRegNameChar(ch: u8) bool {
+    // RFC 3986 §3.2.2 `reg-name` = *( unreserved / pct-encoded / sub-delims )
+    // Rejects `/`, `?`, `#`, `\`, `@`, quotes, brackets, spaces, and CTLs.
+    return std.ascii.isAlphanumeric(ch) or switch (ch) {
+        '-', '.', '_', '~', '%', '!', '$', '&', '\'', '(', ')', '*', '+', ',', ';', '=' => true,
+        else => false,
+    };
+}
+
+/// Validates an HTTP/2 `:authority` or `host` header (`host [ ":" port ]`,
+/// RFC 9113 §8.3.1 & RFC 3986 §3.2): rejects userinfo (`@`), path/query/fragment
+/// delimiters (`/`, `?`, `#`, `\`), CTLs, whitespace, malformed IPv6 brackets,
+/// and non-numeric / out-of-range ports (`> 65535`).
+pub fn isValidAuthority(s: []const u8) bool {
+    if (s.len == 0) return false;
+    var port_part: ?[]const u8 = null;
+    if (s[0] == '[') {
+        const close = std.mem.indexOfScalar(u8, s, ']') orelse return false;
+        if (close <= 1) return false;
+        const inner = s[1..close];
+        for (inner) |ch| {
+            if (!(isAuthorityRegNameChar(ch) or ch == ':')) return false;
+        }
+        const rest = s[close + 1 ..];
+        if (rest.len > 0) {
+            if (rest[0] != ':') return false;
+            port_part = rest[1..];
+        }
+    } else {
+        const colon = std.mem.indexOfScalar(u8, s, ':');
+        const host = if (colon) |c| s[0..c] else s;
+        if (host.len == 0) return false;
+        for (host) |ch| {
+            if (!isAuthorityRegNameChar(ch)) return false;
+        }
+        if (colon) |c| {
+            port_part = s[c + 1 ..];
+        }
+    }
+    if (port_part) |port| {
+        if (port.len > 0) {
+            if (port.len > 5) return false;
+            for (port) |ch| {
+                if (!std.ascii.isDigit(ch)) return false;
+            }
+            _ = std.fmt.parseInt(u16, port, 10) catch return false;
+        }
     }
     return true;
 }
@@ -524,12 +590,19 @@ fn skipSfBareItem(s: []const u8, pos: *usize) bool {
         if (ch == '-') pos.* += 1;
         const start_digits = pos.*;
         while (pos.* < s.len and std.ascii.isDigit(s[pos.*])) : (pos.* += 1) {}
-        if (pos.* == start_digits) return false;
+        const int_digits = pos.* - start_digits;
+        if (int_digits == 0) return false;
         if (pos.* < s.len and s[pos.*] == '.') {
+            // RFC 8941 §4.2.4: SF decimals have at most 12 integer digits and 3 fractional digits.
+            if (int_digits > 12) return false;
             pos.* += 1;
             const frac_start = pos.*;
             while (pos.* < s.len and std.ascii.isDigit(s[pos.*])) : (pos.* += 1) {}
-            if (pos.* == frac_start) return false;
+            const frac_digits = pos.* - frac_start;
+            if (frac_digits == 0 or frac_digits > 3) return false;
+        } else {
+            // RFC 8941 §4.2.4: SF integers have at most 15 digits.
+            if (int_digits > 15) return false;
         }
         return true;
     }
@@ -593,7 +666,7 @@ pub fn tryParsePriorityField(s: []const u8) ?StreamPriority {
 pub fn tryParsePriorityFieldIncremental(base: StreamPriority, s: []const u8) ?StreamPriority {
     var res = base;
     var pos: usize = 0;
-    skipOws(s, &pos);
+    skipSp(s, &pos);
     if (pos == s.len) return res;
 
     while (pos < s.len) {
@@ -608,7 +681,9 @@ pub fn tryParsePriorityFieldIncremental(base: StreamPriority, s: []const u8) ?St
             const val_start = pos;
             if (!skipSfMemberValue(s, &pos)) return null;
             if (std.mem.eql(u8, key, "u")) {
-                // Parse strict SF integer (`-?1*15DIGIT`, not decimal) before any `;` parameter.
+                // RFC 8941 §4.2.2 + RFC 9218 §4: duplicate key overwrites prior entry;
+                // invalid type or out-of-range urgency resets to default (`3`).
+                res.urgency = StreamPriority.default.urgency;
                 const raw_item_end = std.mem.indexOfScalarPos(u8, s[0..pos], val_start, ';') orelse pos;
                 const item = s[val_start..raw_item_end];
                 if (item.len >= 1 and item.len <= 15 and std.mem.indexOfScalar(u8, item, '.') == null) {
@@ -625,6 +700,7 @@ pub fn tryParsePriorityFieldIncremental(base: StreamPriority, s: []const u8) ?St
                     }
                 }
             } else if (std.mem.eql(u8, key, "i")) {
+                res.incremental = StreamPriority.default.incremental;
                 const raw_item_end = std.mem.indexOfScalarPos(u8, s[0..pos], val_start, ';') orelse pos;
                 const item = s[val_start..raw_item_end];
                 if (std.mem.eql(u8, item, "?1")) {
@@ -637,11 +713,19 @@ pub fn tryParsePriorityFieldIncremental(base: StreamPriority, s: []const u8) ?St
             if (!skipSfParams(s, &pos)) return null;
             if (std.mem.eql(u8, key, "i")) {
                 res.incremental = true;
+            } else if (std.mem.eql(u8, key, "u")) {
+                // Bare boolean `u` (`?1`) is not an integer -> overwrites prior `u` with default.
+                res.urgency = StreamPriority.default.urgency;
             }
         }
 
+        const ws_start = pos;
         skipOws(s, &pos);
-        if (pos == s.len) break;
+        if (pos == s.len) {
+            // RFC 8941 §4.2 step 2: trailing top-level whitespace may only be SP (not HTAB).
+            for (s[ws_start..pos]) |ch| if (ch != ' ') return null;
+            break;
+        }
         if (s[pos] != ',') return null;
         pos += 1;
         skipOws(s, &pos);
@@ -828,4 +912,60 @@ test "proto.runTimed cancels and joins inner Select tasks on external caller can
     // Because `runTimed` drains `sel.cancel()` via `errdefer`, `slowWork` MUST
     // have fully exited before `runTimed` unwound its stack frame!
     try testing.expect(st.work_exited.load(.acquire));
+}
+
+test "Batch 2: isValidAuthority, SF priority duplicate-key/digit-limit rules, and PUSH_PROMISE/PRIORITY_UPDATE validation" {
+    const testing = std.testing;
+
+    // RFC 3986 §3.2 authority validation.
+    try testing.expect(isValidAuthority("example.com"));
+    try testing.expect(isValidAuthority("example.com:443"));
+    try testing.expect(isValidAuthority("sub.host-1.test:65535"));
+    try testing.expect(isValidAuthority("[::1]"));
+    try testing.expect(isValidAuthority("[2001:db8::1]:8443"));
+    try testing.expect(!isValidAuthority(""));
+    try testing.expect(!isValidAuthority("user@example.com"));
+    try testing.expect(!isValidAuthority("evil.com/path"));
+    try testing.expect(!isValidAuthority("evil.com?q=1"));
+    try testing.expect(!isValidAuthority("evil.com#frag"));
+    try testing.expect(!isValidAuthority("evil.com\\x"));
+    try testing.expect(!isValidAuthority("example.com:99999"));
+    try testing.expect(!isValidAuthority("example.com:abc"));
+    try testing.expect(!isValidAuthority("[]"));
+    try testing.expect(!isValidAuthority("[::1"));
+    try testing.expect(!isValidAuthority("[::1]80"));
+    try testing.expect(!isValidAuthority(":443"));
+
+    // PUSH_PROMISE and PRIORITY_UPDATE element-id 0 validation.
+    try testing.expectEqual(
+        @as(?ErrorCode, .protocol_error),
+        validateInboundFrame(.{ .length = 4, .ftype = .push_promise, .flags = 0, .sid = 0 }, &[_]u8{ 0, 0, 0, 2 }),
+    );
+    try testing.expectEqual(
+        @as(?ErrorCode, .frame_size_error),
+        validateInboundFrame(.{ .length = 3, .ftype = .push_promise, .flags = 0, .sid = 1 }, &[_]u8{ 0, 0, 2 }),
+    );
+    try testing.expectEqual(
+        @as(?ErrorCode, .protocol_error),
+        validateInboundFrame(.{ .length = 4, .ftype = .priority_update, .flags = 0, .sid = 0 }, &[_]u8{ 0, 0, 0, 0 }),
+    );
+
+    // RFC 8941 §4.2.2 duplicate key overwrite resets to defaults when later value is out-of-range / wrong type.
+    const dup_u_oor = tryParsePriorityField("u=0, u=9").?;
+    try testing.expectEqual(@as(u3, 3), dup_u_oor.urgency);
+    const dup_u_bare = tryParsePriorityField("u=0, u").?;
+    try testing.expectEqual(@as(u3, 3), dup_u_bare.urgency);
+    const dup_i_wrong = tryParsePriorityField("i, i=42").?;
+    try testing.expect(!dup_i_wrong.incremental);
+
+    // RFC 8941 §4.2 step 2: only SP (0x20) is trimmed at outer boundaries, not HTAB.
+    try testing.expectEqual(@as(?StreamPriority, null), tryParsePriorityField("\tu=0"));
+    try testing.expectEqual(@as(?StreamPriority, null), tryParsePriorityField("u=0\t"));
+    try testing.expectEqual(@as(u3, 0), tryParsePriorityField(" u=0 ").?.urgency);
+
+    // RFC 8941 §4.2.4 numeric length bounds (<= 15 int digits; <= 12 int + 1..3 frac digits).
+    try testing.expectEqual(@as(?StreamPriority, null), tryParsePriorityField("x=1234567890123456, u=0"));
+    try testing.expectEqual(@as(?StreamPriority, null), tryParsePriorityField("x=1.1234, u=0"));
+    try testing.expectEqual(@as(u3, 0), tryParsePriorityField("x=123456789012345, u=0").?.urgency);
+    try testing.expectEqual(@as(u3, 0), tryParsePriorityField("x=1.123, u=0").?.urgency);
 }
