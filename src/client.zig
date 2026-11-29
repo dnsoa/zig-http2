@@ -1866,7 +1866,11 @@ pub const Client = struct {
             };
             defer self.releaseScratch();
             if (payload.len > 0) {
-                self.readBytesBounded(payload) catch {
+                const read_res = if (fh.ftype == .data)
+                    self.readBytesProgressBounded(payload)
+                else
+                    self.readBytesBoundedSince(payload, Io.Timestamp.now(self.io, .awake).nanoseconds);
+                read_res catch {
                     self.kill();
                     return;
                 };
@@ -2896,10 +2900,29 @@ pub const Client = struct {
         }
     }
 
-    /// Reads `dst` incrementally while keepalive stall timeouts and teardown
-    /// are handled by `keepaliveAndStopWaiter` without cancelling live reads (#40).
-    fn readBytesBounded(self: *Client, dst: []u8) !void {
-        return self.readBytesBoundedSince(dst, Io.Timestamp.now(self.io, .awake).nanoseconds);
+    /// Reads `dst` incrementally while resetting the mid-frame stall deadline on
+    /// every chunk of forward progress, so slow-link or large `DATA` frames that
+    /// actively deliver bytes are not torn down when total transfer duration
+    /// exceeds `keepalive_timeout_ms`, while a truly stalled peer still times out.
+    fn readBytesProgressBounded(self: *Client, dst: []u8) !void {
+        var got: usize = 0;
+        var last_progress_ns: i96 = Io.Timestamp.now(self.io, .awake).nanoseconds;
+        while (got < dst.len) {
+            const avail = self.r.buffered();
+            if (avail.len > 0) {
+                const take = @min(avail.len, dst.len - got);
+                @memcpy(dst[got..][0..take], avail[0..take]);
+                self.r.toss(take);
+                got += take;
+                last_progress_ns = Io.Timestamp.now(self.io, .awake).nanoseconds;
+                continue;
+            }
+            if (self.dead.load(.acquire)) return error.ConnectionClosed;
+            const n = try self.waitReadChunk(dst[got..], true, last_progress_ns);
+            if (n == 0) return error.EndOfStream;
+            got += n;
+            last_progress_ns = Io.Timestamp.now(self.io, .awake).nanoseconds;
+        }
     }
 
     /// Reads the next 9-byte frame header without 50 ms polling or live-read
@@ -9051,5 +9074,64 @@ test "R2 Batch 2 client regressions: idempotent cancel, cancel+close ring, RST/G
             th.join();
         }
         try waitDead(io, &client, 1_500);
+    }
+
+    // 6. Slow-link DATA frame making steady progress across total duration > keepalive_timeout_ms
+    //    must NOT be torn down (per-progress deadline for DATA vs cumulative for HEADERS/CONTINUATION).
+    {
+        const addr = try net.IpAddress.parse("127.0.0.1", 0);
+        var srv = try addr.listen(io, .{ .mode = .stream, .reuse_address = true });
+        defer srv.deinit(io);
+        const port = srv.socket.address.ip4.port;
+        const caddr = try net.IpAddress.parse("127.0.0.1", port);
+        const cstream = try caddr.connect(io, .{ .mode = .stream });
+        defer cstream.close(io);
+        var accepted = try srv.accept(io);
+        defer accepted.close(io);
+
+        var crbuf: [8192]u8 = undefined;
+        var cwbuf: [8192]u8 = undefined;
+        var csr = cstream.reader(io, &crbuf);
+        var csw = cstream.writer(io, &cwbuf);
+        var client: Client = undefined;
+        try client.initWithConfig(io, testing.allocator, &csr.interface, &csw.interface, .{
+            .keepalive_time_ms = 80,
+            .keepalive_timeout_ms = 110,
+        });
+        defer client.deinit();
+
+        var arbuf: [8192]u8 = undefined;
+        var awbuf: [4096]u8 = undefined;
+        var asr = accepted.reader(io, &arbuf);
+        var asw = accepted.writer(io, &awbuf);
+        try ctHandshake(&asr.interface, &asw.interface);
+
+        const s1 = try client.openStream(.{ .path = "/slow-data" }, true);
+        defer s1.close();
+        const h200 = [_]u8{0x88};
+        try ctWrite(&asw.interface, .headers, p2.flag_end_headers, 1, &h200);
+
+        // Emit one 10-byte DATA frame split into 5 x 2-byte writes spaced 40ms apart
+        // (~160ms total > 110ms keepalive_timeout_ms, each gap 40ms < 110ms).
+        const body = "0123456789";
+        var hdr: [9]u8 = undefined;
+        p2.putHeader(&hdr, body.len, .data, p2.flag_end_stream, 1);
+        try asw.interface.writeAll(&hdr);
+        try asw.interface.flush();
+        for (0..5) |i| {
+            Io.sleep(io, .{ .nanoseconds = 40 * std.time.ns_per_ms }, .awake) catch {};
+            try asw.interface.writeAll(body[i * 2 ..][0..2]);
+            try asw.interface.flush();
+        }
+
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const ev1 = try s1.readEvent(arena.allocator());
+        try testing.expect(ev1 == .headers);
+        const ev2 = try s1.readEvent(arena.allocator());
+        try testing.expect(ev2 == .data);
+        try testing.expect(ev2.data.end_stream);
+        try testing.expectEqualStrings(body, ev2.data.payload);
+        try testing.expect(!client.dead.load(.acquire));
     }
 }
