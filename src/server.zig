@@ -1427,6 +1427,14 @@ fn readSliceTimed(conn: *Connection, r: *Io.Reader, buf: []u8, ms: u64) !void {
     return runTimed(conn.io, ms, readSliceThunk, .{ r, buf });
 }
 
+/// Nanosecond-precision deadline-bounded readSliceAll for tight multi-frame
+/// sequences (e.g. CONTINUATION loops) so sub-millisecond remainders are never
+/// rounded up across frames.
+fn readSliceTimedNs(conn: *Connection, r: *Io.Reader, buf: []u8, ns: i96) !void {
+    if (r.bufferedLen() >= buf.len) return r.readSliceAll(buf);
+    return proto2.runTimedNs(conn.io, ns, readSliceThunk, .{ r, buf });
+}
+
 const IdleWait = enum { stopped, timeout, aborted, canceled };
 const IdleReadOp = union(enum) { work: anyerror!usize, wait: IdleWait };
 const IdleHeaderResult = enum { frame, stopped };
@@ -2582,19 +2590,18 @@ fn handleHeaders(conn: *Connection, r: *Io.Reader, fh: ParsedHeader, first: []co
             Io.Timestamp.now(conn.io, .awake).nanoseconds + @as(i96, conn.srv.config.head_timeout_ms) * std.time.ns_per_ms
         else
             null;
-        const remainingContMs = struct {
-            fn calc(io: Io, deadline_ns: ?i96) !u64 {
+        const remainingContNs = struct {
+            fn calc(io: Io, deadline_ns: ?i96) !i96 {
                 const dl = deadline_ns orelse return 0;
                 const rem_ns = dl - Io.Timestamp.now(io, .awake).nanoseconds;
                 if (rem_ns <= 0) return error.Timeout;
-                const ms_floor: u64 = @intCast(@divTrunc(rem_ns, std.time.ns_per_ms));
-                return @max(@as(u64, 1), ms_floor);
+                return rem_ns;
             }
         }.calc;
         var cont_frames: usize = 0;
         while (true) {
             var hb: [9]u8 = undefined;
-            try readSliceTimed(conn, r, &hb, try remainingContMs(conn.io, cont_deadline_ns));
+            try readSliceTimedNs(conn, r, &hb, try remainingContNs(conn.io, cont_deadline_ns));
             const cf = parseHeader(&hb);
             if (cf.ftype != .continuation or cf.sid != fh.sid) {
                 sendGoaway(conn, .protocol_error);
@@ -2614,11 +2621,11 @@ fn handleHeaders(conn: *Connection, r: *Io.Reader, fh: ParsedHeader, first: []co
                 return error.ProtocolError;
             }
             if (cf.length > 0) {
-                const dst_ms = try remainingContMs(conn.io, cont_deadline_ns);
+                const dst_ns = try remainingContNs(conn.io, cont_deadline_ns);
                 try cont_block.ensureUnusedCapacity(gpa, cf.length);
                 const prev_len = cont_block.items.len;
                 const dst = cont_block.addManyAsSliceAssumeCapacity(cf.length);
-                readSliceTimed(conn, r, dst, dst_ms) catch |err| {
+                readSliceTimedNs(conn, r, dst, dst_ns) catch |err| {
                     cont_block.items.len = prev_len;
                     return err;
                 };
@@ -2658,15 +2665,21 @@ fn handleHeaders(conn: *Connection, r: *Io.Reader, fh: ParsedHeader, first: []co
             }
         }
         conn.streams_mu.unlock(conn.io);
-        // RFC 9113 §5.1: if we sent an early response (half-closed local) without
-        // reading the request body, a single trailing HEADERS(END_STREAM) from the
-        // client is valid and completes the stream cleanly after decoding HPACK
-        // (no spurious RST_STREAM(STREAM_CLOSED)).
+        // RFC 9113 §5.1 / §8.1: if we sent an early response (half-closed local)
+        // without reading the request body, a single valid trailing
+        // HEADERS(END_STREAM) closes the stream cleanly after HPACK decoding;
+        // malformed trailer fields still trigger a stream PROTOCOL_ERROR.
         if (was_early_closed and (fh.flags & flag_end_stream != 0)) {
-            decodeDiscard(conn, hdr_block) catch |err| {
+            var tmp = std.heap.ArenaAllocator.init(conn.gpa);
+            defer tmp.deinit();
+            const decoded = conn.decoder.decode(tmp.allocator(), hdr_block) catch |err| {
                 sendGoaway(conn, hpackErrorToCode(err));
                 return error.ProtocolError;
             };
+            if (validateTrailerFields(decoded)) |code| {
+                rstStreamCode(conn, fh.sid, code);
+                if (recordServerResetFlood(conn)) return error.ProtocolError;
+            }
             return;
         }
         if (!was_early_closed) {
@@ -2790,6 +2803,19 @@ fn decodeDiscard(conn: *Connection, block: []const u8) !void {
     try conn.decoder.decodeDiscard(block);
 }
 
+/// Validates decoded HTTP/2 trailer fields per RFC 9113 §8.1 / §8.2.1 / §8.2.2
+/// (forbids pseudo-headers, invalid field names/values, connection-specific headers, and `te`).
+fn validateTrailerFields(decoded: []const hpack.Header) ?ErrorCode {
+    for (decoded) |h| {
+        if (!proto2.isValidFieldName(h.name) or !proto2.isValidFieldValue(h.value) or
+            isConnectionSpecificHeader(h.name) or std.mem.eql(u8, h.name, "te"))
+        {
+            return .protocol_error;
+        }
+    }
+    return null;
+}
+
 /// Handles a second HEADERS frame on an already-open stream: HTTP/2 request
 /// trailers (RFC 7540 §8.1). The block is HPACK-decoded on this (reader) thread
 /// into a throwaway arena — never st.arena(), which the worker owns concurrently.
@@ -2806,18 +2832,10 @@ fn handleTrailingHeaders(conn: *Connection, fh: ParsedHeader, block: []const u8)
 
     // Trailers must carry END_STREAM and must not contain pseudo-headers or
     // malformed field names/values (RFC 9113 §8.1 / §8.2.1).
-    var invalid_code: ?ErrorCode = null;
-    if (fh.flags & flag_end_stream == 0) {
-        invalid_code = .protocol_error;
-    } else for (decoded) |h| {
-        // RFC 9113 §8.2.2: connection-specific headers and `te` are forbidden in trailers.
-        if (!proto2.isValidFieldName(h.name) or !proto2.isValidFieldValue(h.value) or
-            isConnectionSpecificHeader(h.name) or std.mem.eql(u8, h.name, "te"))
-        {
-            invalid_code = .protocol_error;
-            break;
-        }
-    }
+    const invalid_code: ?ErrorCode = if (fh.flags & flag_end_stream == 0)
+        .protocol_error
+    else
+        validateTrailerFields(decoded);
 
     var saved_trailers: []types.Header = &.{};
     if (invalid_code == null and decoded.len > 0) {
@@ -2861,9 +2879,16 @@ fn handleTrailingHeaders(conn: *Connection, fh: ParsedHeader, block: []const u8)
             }
         }
         conn.streams_mu.unlock(conn.io);
-        // RFC 9113 §5.1: worker finished early while peer sent trailing
-        // HEADERS(END_STREAM). HPACK is already decoded above; close cleanly.
-        if (was_early_closed and (fh.flags & flag_end_stream != 0)) return;
+        // RFC 9113 §5.1 / §8.1: worker finished early while peer sent trailing
+        // HEADERS(END_STREAM). HPACK is already decoded above; close cleanly if
+        // valid, or emit RST_STREAM(PROTOCOL_ERROR) if trailer fields were invalid.
+        if (was_early_closed and (fh.flags & flag_end_stream != 0)) {
+            if (invalid_code) |code| {
+                rstStreamCode(conn, fh.sid, code);
+                if (recordServerResetFlood(conn)) return error.ProtocolError;
+            }
+            return;
+        }
         rstStreamCode(conn, fh.sid, .stream_closed); // worker already finished/removed
         if (!was_early_closed and recordServerResetFlood(conn)) return error.ProtocolError;
         return;
@@ -9669,6 +9694,31 @@ test "Batch 2 server regressions: plain CONNECT, strict authority, HEAD/204/304 
             if (f.header.ftype == .ping and (f.header.flags & flag_ack) != 0 and std.mem.eql(u8, f.payload, &ping_p)) break;
         }
         try testing.expect(!saw_rst_1);
+
+        // Stream 3: early_closed + malformed trailing HEADERS(END_STREAM) carrying pseudo-header `:method`
+        // MUST emit RST_STREAM(PROTOCOL_ERROR) (RFC 9113 §8.1).
+        try writeFrame(&writer.interface, .headers, flag_end_headers, 3, &trailers_req_block);
+        while (true) {
+            var f = try readFrameAlloc(testing.allocator, &reader.interface);
+            const es = f.header.sid == 3 and (f.header.flags & flag_end_stream != 0);
+            f.deinit(testing.allocator);
+            if (es) break;
+        }
+        Io.sleep(testing.io, .{ .nanoseconds = 15 * std.time.ns_per_ms }, .awake) catch {};
+        const bad_trailer = [_]u8{0x82}; // indexed `:method: GET` (forbidden in trailers)
+        try writeFrame(&writer.interface, .headers, flag_end_headers | flag_end_stream, 3, &bad_trailer);
+        const ping_p2 = [_]u8{ 'b', 'a', 'd', 't', 'r', 'l', 'r', '3' };
+        try writeFrame(&writer.interface, .ping, 0, 0, &ping_p2);
+        var rst_3_code: ?u32 = null;
+        while (true) {
+            var f = try readFrameAlloc(testing.allocator, &reader.interface);
+            defer f.deinit(testing.allocator);
+            if (f.header.ftype == .rst_stream and f.header.sid == 3) {
+                rst_3_code = std.mem.readInt(u32, f.payload[0..4], .big);
+            }
+            if (f.header.ftype == .ping and (f.header.flags & flag_ack) != 0 and std.mem.eql(u8, f.payload, &ping_p2)) break;
+        }
+        try testing.expectEqual(@as(?u32, @backingInt(ErrorCode.protocol_error)), rst_3_code);
     }
 
     // 4. applyInitialWindow skips half-closed (local) streams (no spurious FLOW_CONTROL_ERROR).

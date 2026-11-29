@@ -85,15 +85,15 @@ pub fn clampMaxFrameSize(v: u32) u32 {
 
 const TimedOp = union(enum) { work: anyerror!void, timer: void };
 
-fn timerThunk(io: std.Io, ms: u64) void {
-    std.Io.sleep(io, .{ .nanoseconds = @as(i96, ms) * std.time.ns_per_ms }, .awake) catch {};
+fn timerThunkNs(io: std.Io, ns: i96) void {
+    std.Io.sleep(io, .{ .nanoseconds = ns }, .awake) catch {};
 }
 
-/// Runs blocking `f(args...)` (must return `anyerror!void`) raced against a `ms`
-/// deadline; returns `error.Timeout` when the deadline wins. The loser is
-/// canceled. `ms == 0` disables the deadline and invokes `f` inline.
-pub fn runTimed(io: std.Io, ms: u64, f: anytype, args: anytype) anyerror!void {
-    if (ms == 0) return @call(.auto, f, args);
+/// Runs blocking `f(args...)` (must return `anyerror!void`) raced against a `ns`
+/// nanosecond deadline; returns `error.Timeout` when the deadline wins. The
+/// loser is canceled. `ns <= 0` disables the deadline and invokes `f` inline.
+pub fn runTimedNs(io: std.Io, ns: i96, f: anytype, args: anytype) anyerror!void {
+    if (ns <= 0) return @call(.auto, f, args);
     var buf: [2]TimedOp = undefined;
     var sel = std.Io.Select(TimedOp).init(io, &buf);
     // Always cancel & join spawned tasks before unwinding this stack frame
@@ -102,7 +102,7 @@ pub fn runTimed(io: std.Io, ms: u64, f: anytype, args: anytype) anyerror!void {
     // Spawn the timer first so if only one concurrency slot is available and
     // `.work` fails to spawn, `.work` is never cancelled mid-flight after
     // consuming or emitting partial transport bytes.
-    sel.concurrent(.timer, timerThunk, .{ io, ms }) catch return @call(.auto, f, args);
+    sel.concurrent(.timer, timerThunkNs, .{ io, ns }) catch return @call(.auto, f, args);
     sel.concurrent(.work, f, args) catch {
         while (sel.cancel()) |_| {}
         return @call(.auto, f, args);
@@ -129,6 +129,14 @@ pub fn runTimed(io: std.Io, ms: u64, f: anytype, args: anytype) anyerror!void {
         .timer => error.Timeout,
         .work => work_err.?,
     };
+}
+
+/// Runs blocking `f(args...)` (must return `anyerror!void`) raced against a `ms`
+/// deadline; returns `error.Timeout` when the deadline wins. The loser is
+/// canceled. `ms == 0` disables the deadline and invokes `f` inline.
+pub fn runTimed(io: std.Io, ms: u64, f: anytype, args: anytype) anyerror!void {
+    if (ms == 0) return @call(.auto, f, args);
+    return runTimedNs(io, @as(i96, ms) * std.time.ns_per_ms, f, args);
 }
 
 /// Bounded circular byte buffer for inbound HTTP/2 stream DATA (`O(window_size)`
