@@ -40,6 +40,7 @@ const priority_sched = @import("priority_sched.zig");
 
 // Top-level convenience re-exports.
 pub const Header = types.Header;
+pub const HeaderValueIterator = types.HeaderValueIterator;
 pub const StreamPriority = types.StreamPriority;
 pub const Request = types.Request;
 pub const Response = types.Response;
@@ -76,6 +77,7 @@ test "Stream re-export names the client stream type" {
     // needs a namable type, unlike the type-inferred doc example), so the
     // re-export must be exactly the type openStream hands out.
     if (Stream != client_mod.Stream) @compileError("h2.Stream must be the client stream type");
+    if (HeaderValueIterator != types.HeaderValueIterator) @compileError("h2.HeaderValueIterator must be types.HeaderValueIterator");
 }
 
 test "client close() after early server response does not trip rapid-reset limit (#23)" {

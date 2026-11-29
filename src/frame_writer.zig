@@ -157,6 +157,7 @@ pub const FrameWriter = struct {
         sid: u31,
         payload: []const u8,
     ) !void {
+        std.debug.assert(payload.len <= 0xff_ffff);
         var hdr: [9]u8 = undefined;
         proto.putHeader(&hdr, payload.len, ftype, flags, sid);
         if (payload.len > 0) {
@@ -271,6 +272,7 @@ pub const FrameWriter = struct {
         max_frame: usize,
         block: []const u8,
     ) !void {
+        std.debug.assert(max_frame > 0);
         const es: u8 = if (end_stream) proto.flag_end_stream else 0;
         if (block.len <= max_frame) {
             try self.frameLocked(.headers, proto.flag_end_headers | es, sid, block);
@@ -525,6 +527,7 @@ pub const FrameWriter = struct {
         second_incr: u32,
         fire_callback: bool,
     ) void {
+        std.debug.assert(first_incr <= 0x7fff_ffff and second_incr <= 0x7fff_ffff);
         if (first_incr == 0 and second_incr == 0) return;
         if (self.tryLock()) {
             if (self.broken) {
@@ -593,8 +596,8 @@ pub const FrameWriter = struct {
 
     /// Convenience wrapper emitting `(sid, stream_incr)` then `(0, conn_incr)`.
     pub fn writeWindowUpdates(self: *FrameWriter, sid: u31, stream_incr: i64, conn_incr: i64) void {
-        const s_inc: u32 = if (stream_incr > 0) @intCast(stream_incr) else 0;
-        const c_inc: u32 = if (conn_incr > 0) @intCast(conn_incr) else 0;
+        const s_inc: u32 = if (stream_incr > 0) @intCast(@min(stream_incr, 0x7fff_ffff)) else 0;
+        const c_inc: u32 = if (conn_incr > 0) @intCast(@min(conn_incr, 0x7fff_ffff)) else 0;
         self.writeWindowUpdatesOrdered(sid, s_inc, 0, c_inc, true);
     }
 };

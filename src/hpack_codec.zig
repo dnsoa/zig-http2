@@ -473,6 +473,7 @@ pub const DynamicTable = struct {
 /// Encodes an integer with the given prefix bits. `prefix_bits`: bits available
 /// in the first byte (1-8). Returns the number of bytes written to `out`.
 pub fn encodeInteger(value: u64, prefix_bits: u4, out: []u8) !usize {
+    std.debug.assert(prefix_bits >= 1 and prefix_bits <= 8);
     const max_prefix: u64 = (@as(u64, 1) << prefix_bits) - 1;
 
     if (value < max_prefix) {
@@ -502,6 +503,7 @@ pub fn encodeInteger(value: u64, prefix_bits: u4, out: []u8) !usize {
 /// Decodes an integer with the given prefix bits. Returns the value and the
 /// number of bytes consumed.
 pub fn decodeInteger(data: []const u8, prefix_bits: u4) !struct { value: u64, len: usize } {
+    std.debug.assert(prefix_bits >= 1 and prefix_bits <= 8);
     if (data.len == 0) return error.UnexpectedEof;
 
     const max_prefix: u64 = (@as(u64, 1) << prefix_bits) - 1;
