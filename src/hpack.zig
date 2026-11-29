@@ -142,7 +142,7 @@ pub const Decoder = struct {
             } else if (b & 0xC0 == 0x40) {
                 // 6.2.1 Literal with Incremental Indexing (6-bit prefix).
                 saw_field = true;
-                const h = try self.literal(arena, block[i..], 6);
+                const h = try self.literal(arena, block[i..], 6, list_size);
                 i += h.consumed;
                 try own(arena, &out, h.name, h.value);
                 try self.account(&list_size, h.name, h.value);
@@ -157,7 +157,7 @@ pub const Decoder = struct {
             } else {
                 // 6.2.2 Literal without Indexing / 6.2.3 Never Indexed (4-bit prefix).
                 saw_field = true;
-                const h = try self.literal(arena, block[i..], 4);
+                const h = try self.literal(arena, block[i..], 4, list_size);
                 i += h.consumed;
                 try own(arena, &out, h.name, h.value);
                 try self.account(&list_size, h.name, h.value);
@@ -195,9 +195,15 @@ pub const Decoder = struct {
                 var val_owned: ?[]u8 = null;
                 defer if (val_owned) |vo| gpa.free(vo);
 
+                var rem_budget: ?usize = null;
                 var name_slice: []const u8 = undefined;
                 if (n.value != 0) {
                     const e = try self.lookup(n.value);
+                    rem_budget = try self.remainingFieldBudget(list_size);
+                    if (rem_budget) |rb| {
+                        if (e.name.len > rb) return Error.HeaderListTooLarge;
+                        rem_budget = rb - e.name.len;
+                    }
                     if (n.value <= static_len) {
                         name_slice = e.name;
                     } else if (e.name.len <= name_scratch.len) {
@@ -211,13 +217,15 @@ pub const Decoder = struct {
                         name_slice = duped;
                     }
                 } else {
-                    const ns = try decStrScratch(block[i..], &name_scratch, gpa);
+                    rem_budget = try self.remainingFieldBudget(list_size);
+                    const ns = try decStrScratchBounded(block[i..], &name_scratch, gpa, rem_budget);
                     name_owned = ns.owned;
                     name_slice = ns.slice;
                     i += ns.consumed;
+                    if (rem_budget) |rb| rem_budget = rb - name_slice.len;
                 }
 
-                const vs = try decStrScratch(block[i..], &val_scratch, gpa);
+                const vs = try decStrScratchBounded(block[i..], &val_scratch, gpa, rem_budget);
                 val_owned = vs.owned;
                 i += vs.consumed;
 
@@ -277,25 +285,38 @@ pub const Decoder = struct {
         try out.append(arena, .{ .name = name, .value = value });
     }
 
+    fn remainingFieldBudget(self: *const Decoder, list_size: usize) Error!?usize {
+        if (self.max_list_size == 0) return null;
+        if (list_size +| 32 > self.max_list_size) return Error.HeaderListTooLarge;
+        return self.max_list_size - list_size - 32;
+    }
+
     /// Decodes a literal representation whose first byte has a `prefix_bits`-wide
     /// name index (0 ⇒ literal name follows). Static-table names are borrowed
     /// from `.rodata`; dynamic names and literal strings land on `arena`.
-    fn literal(self: *const Decoder, arena: std.mem.Allocator, data: []const u8, prefix_bits: u4) Error!Literal {
+    /// Enforces `max_list_size` before allocating/decoding oversized literals.
+    fn literal(self: *const Decoder, arena: std.mem.Allocator, data: []const u8, prefix_bits: u4, list_size: usize) Error!Literal {
         const n = try decInt(data, prefix_bits);
         var i = n.len;
         var name: []const u8 = undefined;
+        var rem_budget: ?usize = null;
         if (n.value != 0) {
             const e = try self.lookup(n.value);
+            rem_budget = try self.remainingFieldBudget(list_size);
+            if (rem_budget) |rb| {
+                if (e.name.len > rb) return Error.HeaderListTooLarge;
+                rem_budget = rb - e.name.len;
+            }
             name = if (n.value <= static_len) e.name else try arena.dupe(u8, e.name);
         } else {
-            const s = decStr(data[i..], arena) catch |err|
-                return if (err == error.OutOfMemory) Error.OutOfMemory else Error.Truncated;
+            rem_budget = try self.remainingFieldBudget(list_size);
+            const s = try decStrBounded(data[i..], arena, rem_budget);
             name = s.value;
             i += s.len;
+            if (rem_budget) |rb| rem_budget = rb - name.len;
         }
         errdefer freeSlice(arena, name);
-        const v = decStr(data[i..], arena) catch |err|
-            return if (err == error.OutOfMemory) Error.OutOfMemory else Error.Truncated;
+        const v = try decStrBounded(data[i..], arena, rem_budget);
         i += v.len;
         return .{ .name = name, .value = v.value, .consumed = i };
     }
@@ -949,9 +970,34 @@ inline fn decInt(data: []const u8, prefix_bits: u4) Error!IntResult {
     const r = hp.decodeInteger(data, prefix_bits) catch return Error.Truncated;
     return .{ .value = r.value, .len = r.len };
 }
-inline fn decStr(data: []const u8, arena: std.mem.Allocator) !StrResult {
-    const r = try hp.decodeString(data, arena);
-    return .{ .value = r.value, .len = r.len };
+
+fn decStrBounded(data: []const u8, arena: std.mem.Allocator, max_len: ?usize) Error!StrResult {
+    if (data.len == 0) return Error.Truncated;
+    const huffman = (data[0] & 0x80) != 0;
+    const len_res = hp.decodeInteger(data, 7) catch return Error.Truncated;
+    const rem = data.len - len_res.len;
+    if (len_res.value > rem) return Error.Truncated;
+    const str_len: usize = @intCast(len_res.value);
+    const total_len = len_res.len + str_len;
+    const str_data = data[len_res.len..total_len];
+    if (!huffman) {
+        if (max_len) |cap| {
+            if (str_len > cap) return Error.HeaderListTooLarge;
+        }
+        const copy = try arena.dupe(u8, str_data);
+        return .{ .value = copy, .len = total_len };
+    }
+    if (max_len) |cap| {
+        // Shortest RFC 7541 Huffman code is 5 bits -> upper bound `floor(str_len * 8 / 5)`.
+        // Skip extra scan on the fast path whenever the upper bound fits within `cap`.
+        if ((str_len *| 8) / 5 > cap) {
+            const dec_len = hp.HuffmanCodec.decodeLengthOnly(str_data) catch return Error.Truncated;
+            if (dec_len > cap) return Error.HeaderListTooLarge;
+        }
+    }
+    const decoded = hp.HuffmanCodec.decode(str_data, arena) catch |err|
+        return if (err == error.OutOfMemory) Error.OutOfMemory else Error.Truncated;
+    return .{ .value = decoded, .len = total_len };
 }
 
 fn decStrLenOnly(data: []const u8) Error!StrLenOnly {
@@ -970,7 +1016,7 @@ fn decStrLenOnly(data: []const u8) Error!StrLenOnly {
     return .{ .decoded_len = dec_len, .consumed = total_len };
 }
 
-fn decStrScratch(data: []const u8, scratch: []u8, gpa: std.mem.Allocator) Error!StrScratch {
+fn decStrScratchBounded(data: []const u8, scratch: []u8, gpa: std.mem.Allocator, max_len: ?usize) Error!StrScratch {
     if (data.len == 0) return Error.Truncated;
     const huffman = (data[0] & 0x80) != 0;
     const len_res = hp.decodeInteger(data, 7) catch return Error.Truncated;
@@ -980,7 +1026,16 @@ fn decStrScratch(data: []const u8, scratch: []u8, gpa: std.mem.Allocator) Error!
     const total_len = len_res.len + str_len;
     const str_data = data[len_res.len..total_len];
     if (!huffman) {
+        if (max_len) |cap| {
+            if (str_len > cap) return Error.HeaderListTooLarge;
+        }
         return .{ .slice = str_data, .owned = null, .consumed = total_len };
+    }
+    if (max_len) |cap| {
+        if ((str_len *| 8) / 5 > cap) {
+            const dec_len = hp.HuffmanCodec.decodeLengthOnly(str_data) catch return Error.Truncated;
+            if (dec_len > cap) return Error.HeaderListTooLarge;
+        }
     }
     const r = hp.HuffmanCodec.decodeIntoScratch(str_data, scratch, gpa) catch |err| {
         return if (err == error.OutOfMemory) Error.OutOfMemory else Error.Truncated;
@@ -1966,4 +2021,82 @@ test "R4: public stateless Encoder enforces outbound header/status/trailer valid
     try testing.expectError(Error.InvalidHeader, Encoder.encodeTrailers(testing.allocator, &out, &.{
         .{ .name = "connection", .value = "close" },
     }));
+}
+
+test "R5: Decoder.decode and decodeDiscard reject oversized literals before allocating decoded payload" {
+    const big_val: [4096]u8 = @splat('a');
+
+    // 1. Static-table name + oversized raw/Huffman value (4 KiB > 256 B max_list_size):
+    //    both decode() and decodeDiscard() reject with ZERO heap allocations.
+    var raw_idx_blk: std.ArrayList(u8) = .empty;
+    defer raw_idx_blk.deinit(testing.allocator);
+    try raw_idx_blk.append(testing.allocator, 0x40 | 31); // incremental indexing, name idx 31 ("content-type")
+    try hp.encodeString(&big_val, false, testing.allocator, &raw_idx_blk);
+
+    var huff_idx_blk: std.ArrayList(u8) = .empty;
+    defer huff_idx_blk.deinit(testing.allocator);
+    try huff_idx_blk.append(testing.allocator, 0x40 | 31);
+    try hp.encodeString(&big_val, true, testing.allocator, &huff_idx_blk);
+
+    // 2. Oversized literal name (4 KiB > 256 B): rejected with ZERO heap allocations.
+    var huff_name_blk: std.ArrayList(u8) = .empty;
+    defer huff_name_blk.deinit(testing.allocator);
+    try huff_name_blk.append(testing.allocator, 0x40);
+    try hp.encodeString(&big_val, true, testing.allocator, &huff_name_blk);
+    try hp.encodeString("v", false, testing.allocator, &huff_name_blk);
+
+    for ([_][]const u8{ raw_idx_blk.items, huff_idx_blk.items, huff_name_blk.items }) |blk| {
+        var dec = Decoder.init(testing.allocator, 4096);
+        defer dec.deinit();
+        dec.max_list_size = 256;
+        var failing_arena = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+        try testing.expectError(Error.HeaderListTooLarge, dec.decode(failing_arena.allocator(), blk));
+        try testing.expectEqual(@as(usize, 0), failing_arena.alloc_index);
+
+        var failing_gpa = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+        var dec_d = Decoder.init(failing_gpa.allocator(), 4096);
+        defer dec_d.deinit();
+        dec_d.max_list_size = 256;
+        try testing.expectError(Error.HeaderListTooLarge, dec_d.decodeDiscard(blk));
+        try testing.expectEqual(@as(usize, 0), failing_gpa.alloc_index);
+    }
+
+    // 3. Small literal name ("x-big") + oversized 4 KiB Huffman value:
+    //    decode() allocates only the 5-byte name (freed by errdefer) and never allocates the 4 KiB value;
+    //    decodeDiscard() decodes the small name onto stack scratch -> ZERO heap allocations.
+    var lit_huff_blk: std.ArrayList(u8) = .empty;
+    defer lit_huff_blk.deinit(testing.allocator);
+    try lit_huff_blk.append(testing.allocator, 0x40);
+    try hp.encodeString("x-big", true, testing.allocator, &lit_huff_blk);
+    try hp.encodeString(&big_val, true, testing.allocator, &lit_huff_blk);
+    {
+        var dec = Decoder.init(testing.allocator, 4096);
+        defer dec.deinit();
+        dec.max_list_size = 256;
+        var failing_arena = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 1 });
+        try testing.expectError(Error.HeaderListTooLarge, dec.decode(failing_arena.allocator(), lit_huff_blk.items));
+        try testing.expectEqual(@as(usize, 1), failing_arena.alloc_index);
+
+        var failing_gpa = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+        var dec_d = Decoder.init(failing_gpa.allocator(), 4096);
+        defer dec_d.deinit();
+        dec_d.max_list_size = 256;
+        try testing.expectError(Error.HeaderListTooLarge, dec_d.decodeDiscard(lit_huff_blk.items));
+        try testing.expectEqual(@as(usize, 0), failing_gpa.alloc_index);
+    }
+
+    // 4. Invalid Huffman bits inside an oversized-candidate literal still report Truncated (compression error).
+    var bad_huff: std.ArrayList(u8) = .empty;
+    defer bad_huff.deinit(testing.allocator);
+    try bad_huff.append(testing.allocator, 0x00);
+    try hp.encodeString("x-k", false, testing.allocator, &bad_huff);
+    // 200 bytes of 0xff (all-ones EOS pattern -> InvalidHuffmanCode).
+    try bad_huff.append(testing.allocator, 0x80 | 0x7f);
+    try bad_huff.append(testing.allocator, 200 - 127);
+    try bad_huff.appendNTimes(testing.allocator, 0xff, 200);
+    var dec_bad = Decoder.init(testing.allocator, 4096);
+    defer dec_bad.deinit();
+    dec_bad.max_list_size = 128;
+    try testing.expectError(Error.Truncated, dec_bad.decode(testing.allocator, bad_huff.items));
+    try testing.expectError(Error.Truncated, dec_bad.decodeDiscard(bad_huff.items));
 }

@@ -358,6 +358,20 @@ pub const Response = struct {
         // RFC 9110 §15 / RFC 9113 §8.1: final response status MUST be 200..599.
         if (code < 200 or code > 599) return error.InvalidHeader;
         if (!proto.isValidFieldValue(content_type)) return error.InvalidHeader;
+
+        // Snapshot mutable head metadata so pre-head sink failures (e.g.
+        // `DeadlineExceeded` before HEADERS are emitted) roll back cleanly and
+        // never leave a stale `content-length` or duplicate `content-type` for
+        // subsequent gRPC Trailers-Only / 504 error recovery.
+        const prev_status = self.status_code;
+        const prev_extra_len = self.extra.items.len;
+        const prev_cl = self.content_length;
+        errdefer if (!self.head_sent) {
+            self.status_code = prev_status;
+            self.extra.items.len = prev_extra_len;
+            self.content_length = prev_cl;
+        };
+
         self.status(code);
         try self.header("content-type", content_type);
         // RFC 9110 §8.6: MUST NOT emit `content-length` on 204 responses.
@@ -384,12 +398,19 @@ pub const Response = struct {
                     return;
                 } else if (total_len <= response_cork_watermark) {
                     const prev_len = self.cork_buf.items.len;
-                    // Preserve pre-head cork_buf on append/pre-head failure, but clear
-                    // already-committed bytes if `sendComplete` set `head_sent = true`
-                    // and failed mid-body (e.g. gRPC DeadlineExceeded trailer recovery).
-                    errdefer self.cork_buf.items.len = if (self.head_sent) 0 else prev_len;
-                    if (body.len > 0) try self.cork_buf.appendSlice(self.arena, body);
-                    try send_complete(self.sink.ctx, self, self.cork_buf.items);
+                    if (body.len > 0) {
+                        self.cork_buf.appendSlice(self.arena, body) catch |err| {
+                            self.cork_buf.items.len = prev_len;
+                            return err;
+                        };
+                    }
+                    // Preserve pre-head cork_buf on transient write failure, but clear
+                    // on `head_sent == true` or `DeadlineExceeded` so recovery `finish()`
+                    // / `send(504, ..., "")` never retries expired corked bytes.
+                    send_complete(self.sink.ctx, self, self.cork_buf.items) catch |err| {
+                        self.cork_buf.items.len = if (self.head_sent or err == error.DeadlineExceeded) 0 else prev_len;
+                        return err;
+                    };
                     self.cork_buf.items.len = 0;
                     self.body_bytes +|= total_len;
                     self.head_sent = true;
@@ -417,10 +438,12 @@ pub const Response = struct {
         if (!self.head_sent and (self.trailers.items.len == 0 or self.status_code == 204 or self.status_code == 304)) {
             if (self.sink.vtable.sendComplete) |send_complete| {
                 const body = if (suppressed) "" else self.cork_buf.items;
-                errdefer if (self.head_sent) {
-                    self.cork_buf.items.len = 0;
+                send_complete(self.sink.ctx, self, body) catch |err| {
+                    if (self.head_sent or err == error.DeadlineExceeded) {
+                        self.cork_buf.items.len = 0;
+                    }
+                    return err;
                 };
-                try send_complete(self.sink.ctx, self, body);
                 self.cork_buf.items.len = 0;
                 if (!suppressed) self.body_bytes +|= @as(u64, body.len);
                 self.head_sent = true;
@@ -1066,5 +1089,101 @@ test "R4: flushCorkBuf/writeVec clear cork_buf on DeadlineExceeded, body_bytes s
         try res.print("id={d}, ok={s}", .{ 42, "yes" });
         try std.testing.expectEqualStrings("id=42, ok=yes", ds.out.items);
         try std.testing.expectEqual(@as(usize, 0), failing.alloc_index);
+    }
+}
+
+test "R5: Response.send/finish roll back pre-head metadata and clear cork_buf on pre-head DeadlineExceeded" {
+    const PreHeadDeadlineSink = struct {
+        seen_status: u16 = 0,
+        seen_cl: ?u64 = null,
+        seen_ct_count: usize = 0,
+        seen_body_len: usize = 0,
+        fn sendHead(_: *anyopaque, _: *Response) anyerror!void {}
+        fn writeBody(_: *anyopaque, _: *Response, _: []const u8) anyerror!void {
+            return error.DeadlineExceeded;
+        }
+        fn sendComplete(ctx: *anyopaque, res: *Response, body: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            // Mirror H2Sink.sendComplete: reject non-empty body pre-head on deadline,
+            // allow header-only completion (`body.len == 0`) for gRPC Trailers-Only / 504.
+            if (body.len > 0) return error.DeadlineExceeded;
+            self.seen_status = res.status_code;
+            self.seen_cl = res.content_length;
+            self.seen_body_len = body.len;
+            self.seen_ct_count = 0;
+            for (res.extra.items) |h| {
+                if (std.ascii.eqlIgnoreCase(h.name, "content-type")) self.seen_ct_count += 1;
+            }
+        }
+        fn finish(_: *anyopaque, _: *Response) anyerror!void {}
+    };
+    const vtable: Sink.Vtable = .{
+        .sendHead = PreHeadDeadlineSink.sendHead,
+        .writeBody = PreHeadDeadlineSink.writeBody,
+        .sendComplete = PreHeadDeadlineSink.sendComplete,
+        .finish = PreHeadDeadlineSink.finish,
+    };
+
+    // 1. Pre-head DeadlineExceeded in Response.send() rolls back status, content-type,
+    //    and content_length so subsequent gRPC Trailers-Only finish() or 504 send() is valid.
+    {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var s: PreHeadDeadlineSink = .{};
+        var res: Response = .{ .arena = arena.allocator(), .sink = .{ .ctx = &s, .vtable = &vtable } };
+
+        try std.testing.expectError(error.DeadlineExceeded, res.send(201, "application/grpc", "payload"));
+        try std.testing.expect(!res.head_sent);
+        try std.testing.expectEqual(@as(u16, 200), res.status_code);
+        try std.testing.expectEqual(@as(usize, 0), res.extra.items.len);
+        try std.testing.expectEqual(@as(?u64, null), res.content_length);
+
+        try res.header("grpc-status", "4");
+        try res.finish();
+        try std.testing.expectEqual(@as(u16, 200), s.seen_status);
+        try std.testing.expectEqual(@as(?u64, null), s.seen_cl);
+        try std.testing.expectEqual(@as(usize, 0), s.seen_ct_count);
+    }
+
+    // 2. Pre-head DeadlineExceeded in Response.send() with corked bytes clears cork_buf
+    //    and rolls back metadata so recovery `send(504, "text/plain", "")` has a single content-type.
+    {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var s: PreHeadDeadlineSink = .{};
+        var res: Response = .{ .arena = arena.allocator(), .sink = .{ .ctx = &s, .vtable = &vtable } };
+
+        try res.setCork(true);
+        try res.write("corked-");
+        try std.testing.expectError(error.DeadlineExceeded, res.send(200, "application/grpc", "tail"));
+        try std.testing.expect(!res.head_sent);
+        try std.testing.expectEqual(@as(usize, 0), res.cork_buf.items.len);
+        try std.testing.expectEqual(@as(usize, 0), res.extra.items.len);
+        try std.testing.expectEqual(@as(?u64, null), res.content_length);
+
+        try res.send(504, "text/plain", "");
+        try std.testing.expectEqual(@as(u16, 504), s.seen_status);
+        try std.testing.expectEqual(@as(?u64, 0), s.seen_cl);
+        try std.testing.expectEqual(@as(usize, 1), s.seen_ct_count);
+    }
+
+    // 3. Pre-head DeadlineExceeded in Response.finish() with corked bytes clears cork_buf
+    //    so subsequent header-only recovery finish() succeeds.
+    {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var s: PreHeadDeadlineSink = .{};
+        var res: Response = .{ .arena = arena.allocator(), .sink = .{ .ctx = &s, .vtable = &vtable } };
+
+        try res.setCork(true);
+        try res.write("buffered-body");
+        try std.testing.expectError(error.DeadlineExceeded, res.finish());
+        try std.testing.expect(!res.head_sent);
+        try std.testing.expectEqual(@as(usize, 0), res.cork_buf.items.len);
+
+        try res.header("grpc-status", "4");
+        try res.finish();
+        try std.testing.expect(res.finished);
+        try std.testing.expectEqual(@as(usize, 0), s.seen_body_len);
     }
 }
