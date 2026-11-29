@@ -354,13 +354,14 @@ const H2Stream = struct {
         const conn = self.conn;
         self.deadline_mu.lockUncancelable(conn.io);
         self.deadline = deadline; // write the deadline (source of truth) first
-        self.deadline_mu.unlock(conn.io);
-        if (!self.armed) {
-            self.armed = true;
-            if (!spawnTask(conn, deadlineWaiter, .{self})) self.armed = false;
-        } else {
-            self.wake_event.set(conn.io); // wake the existing watchdog to re-read the (possibly earlier) deadline
+        if (self.armed) {
+            self.wake_event.set(conn.io); // wake the existing watchdog under `deadline_mu`
+            self.deadline_mu.unlock(conn.io);
+            return;
         }
+        self.deadline_mu.unlock(conn.io);
+        self.armed = true;
+        if (!spawnTask(conn, deadlineWaiter, .{self})) self.armed = false;
     }
 
     fn arena(self: *H2Stream) std.mem.Allocator {
@@ -623,7 +624,16 @@ fn deadlineWaiter(st: *H2Stream) void {
     const conn = st.conn;
     while (true) {
         st.deadline_mu.lockUncancelable(conn.io);
+        if (st.done.load(.acquire)) {
+            st.deadline_mu.unlock(conn.io);
+            break;
+        }
         const dl = st.deadline.?;
+        // Safe: `deadlineWaiter` is the sole waiter on `wake_event`, and every
+        // producer (`armDeadline`, `runStream`) calls `wake_event.set()` while
+        // holding `deadline_mu`. Resetting under `deadline_mu` eliminates both
+        // concurrent `reset()`/`set()` races and StoreLoad lost wakeups.
+        st.wake_event.reset();
         st.deadline_mu.unlock(conn.io);
 
         st.wake_event.waitTimeout(conn.io, .{ .deadline = dl.withClock(.awake) }) catch |err| switch (err) {
@@ -631,8 +641,10 @@ fn deadlineWaiter(st: *H2Stream) void {
                 // Timer fired or spurious wakeup: re-check against the current deadline.
                 const now = Io.Timestamp.now(conn.io, .awake);
                 st.deadline_mu.lockUncancelable(conn.io);
+                const done = st.done.load(.acquire);
                 const cur = st.deadline.?;
                 st.deadline_mu.unlock(conn.io);
+                if (done) break;
                 if (now.nanoseconds >= cur.nanoseconds) {
                     fireDeadline(st);
                     break;
@@ -641,12 +653,6 @@ fn deadlineWaiter(st: *H2Stream) void {
             },
             else => break, // error.Canceled → exit without firing
         };
-
-        // wake_event was set: worker finished, or we were re-armed.
-        if (st.done.load(.acquire)) break; // worker finished → do not fire
-        st.wake_event.reset(); // claim this wakeup (not currently waiting, so reset's precondition holds)
-        if (st.done.load(.acquire)) break; // re-check: don't lose a `done` racing the reset
-        // otherwise this was a re-arm (tighten/extend) → loop back with the new dl
     }
     st.watchdog_done.set(conn.io); // the watchdog's last touch of `st`
     // The watchdog is also a spawnTask-counted task; give back the count on exit
@@ -681,7 +687,7 @@ const H2Sink = struct {
         const st = self.stream;
         if (st.timed_out.load(.acquire)) return error.DeadlineExceeded;
         if (st.reset.load(.acquire) or st.conn.closing.load(.acquire)) return error.StreamReset;
-        try st.conn.encodeAndWriteResponse(st, status_code, headers, null, "", false);
+        _ = try st.conn.encodeAndWriteResponse(st, status_code, headers, null, true, "", false, false);
     }
 
     fn isValidFinalStatus(status_code: u16) bool {
@@ -692,13 +698,21 @@ const H2Sink = struct {
         return std.mem.eql(u8, st.req.method, "HEAD") or status_code == 204 or status_code == 304;
     }
 
+    /// RFC 9110 §8.6: `content-length` MUST NOT be sent on `1xx`, `204`, or any
+    /// `2xx` response to a `CONNECT` request.
+    fn contentLengthForbidden(st: *const H2Stream, status_code: u16) bool {
+        return status_code < 200 or status_code == 204 or
+            (std.mem.eql(u8, st.req.method, "CONNECT") and status_code >= 200 and status_code <= 299);
+    }
+
     fn sendHead(ctx: *anyopaque, res: *types.Response) anyerror!void {
         const self: *H2Sink = @ptrCast(@alignCast(ctx));
         const st = self.stream;
         if (st.reset.load(.acquire) or st.conn.closing.load(.acquire)) return error.StreamReset;
         if (!isValidFinalStatus(res.status_code)) return error.InvalidHeader;
-        const cl = if (res.status_code == 204) null else res.content_length;
-        try st.conn.encodeAndWriteResponse(st, res.status_code, res.extra.items, cl, "", false);
+        const forbid_cl = contentLengthForbidden(st, res.status_code);
+        const cl = if (forbid_cl) null else res.content_length;
+        _ = try st.conn.encodeAndWriteResponse(st, res.status_code, res.extra.items, cl, forbid_cl, "", false, false);
     }
 
     fn writeBody(ctx: *anyopaque, res: *types.Response, bytes: []const u8) anyerror!void {
@@ -723,8 +737,8 @@ const H2Sink = struct {
 
     /// Coalesced fast path for known-length / empty responses (#41): encodes
     /// response headers with the connection's stateful `EncoderContext` under
-    /// `cw.mu` and emits `HEADERS(END_STREAM)` (or `HEADERS` + first `DATA`
-    /// batch) in a single lock acquisition and single `flush()`.
+    /// `cw.mu` (after draining queued `SETTINGS(ACK)` / `RST_STREAM`) and emits
+    /// `HEADERS(END_STREAM)` (or `HEADERS` + first `DATA` batch) in one flush.
     fn sendComplete(ctx: *anyopaque, res: *types.Response, body: []const u8) anyerror!void {
         const self: *H2Sink = @ptrCast(@alignCast(ctx));
         const st = self.stream;
@@ -733,56 +747,18 @@ const H2Sink = struct {
         if (st.reset.load(.acquire) or conn.closing.load(.acquire)) return error.StreamReset;
         if (!isValidFinalStatus(res.status_code)) return error.InvalidHeader;
 
-        const cl = if (res.status_code == 204) null else res.content_length;
+        const forbid_cl = contentLengthForbidden(st, res.status_code);
+        const cl = if (forbid_cl) null else res.content_length;
         if (body.len == 0 or bodyForbidden(st, res.status_code)) {
-            try conn.encodeAndWriteResponse(st, res.status_code, res.extra.items, cl, "", true);
+            _ = try conn.encodeAndWriteResponse(st, res.status_code, res.extra.items, cl, forbid_cl, "", true, false);
             st.response_finished.store(true, .release);
             return;
         }
 
-        const max_frame: usize = conn.peer.max_frame_size.load(.acquire);
-        const batch_cap: i64 = @intCast(@max(max_write_batch, max_frame));
-        var first_n: usize = 0;
-        conn.send_mu.lockUncancelable(conn.io);
-        if (st.timed_out.load(.acquire)) {
-            conn.send_mu.unlock(conn.io);
-            return error.DeadlineExceeded;
-        }
-        if (st.reset.load(.acquire) or conn.closing.load(.acquire)) {
-            conn.send_mu.unlock(conn.io);
-            return error.StreamReset;
-        }
-        const avail = @min(st.send_window, conn.send_window);
-        if (avail > 0 and conn.canSendImmediateLocked(st)) {
-            const cap: i64 = if (conn.sched.count > 0) @intCast(max_frame) else batch_cap;
-            const want: i64 = @intCast(@min(body.len, @as(usize, @intCast(@min(avail, cap)))));
-            st.send_window -= want;
-            conn.send_window -= want;
-            first_n = @intCast(want);
-        }
-        conn.send_mu.unlock(conn.io);
-
-        if (first_n > 0) {
-            const fits_all = first_n == body.len;
-            conn.encodeAndWriteResponse(st, res.status_code, res.extra.items, cl, body[0..first_n], fits_all) catch |err| {
-                if (err == error.StreamReset or err == error.InvalidHeader) {
-                    conn.send_mu.lockUncancelable(conn.io);
-                    st.send_window = @min(@as(i64, 0x7fff_ffff), st.send_window + @as(i64, @intCast(first_n)));
-                    conn.send_window = @min(@as(i64, 0x7fff_ffff), conn.send_window + @as(i64, @intCast(first_n)));
-                    conn.send_cond.broadcast(conn.io);
-                    conn.sched.wakeNext(conn.io, conn.send_window);
-                    conn.send_mu.unlock(conn.io);
-                }
-                return err;
-            };
-            res.head_sent = true;
-            if (!fits_all) {
-                try st.sendBodyImpl(body[first_n..], true);
-            }
-        } else {
-            try conn.encodeAndWriteResponse(st, res.status_code, res.extra.items, cl, "", false);
-            res.head_sent = true;
-            try st.sendBodyImpl(body, true);
+        const first_n = try conn.encodeAndWriteResponse(st, res.status_code, res.extra.items, cl, forbid_cl, body, true, true);
+        res.head_sent = true;
+        if (first_n < body.len) {
+            try st.sendBodyImpl(body[first_n..], true);
         }
         st.response_finished.store(true, .release);
     }
@@ -798,6 +774,11 @@ const H2Sink = struct {
         }
         st.response_finished.store(true, .release);
     }
+};
+
+const EarlyClosedSlot = struct {
+    sid: u31 = 0,
+    recv_window: i64 = 0,
 };
 
 const PendingPriority = struct {
@@ -859,7 +840,7 @@ const Connection = struct {
     // from the client closing that half-closed stream is normal HTTP/2 cleanup
     // rather than a rapid-reset attack. Entries evicted past the 256-stream
     // backlog fall back to normal reset counting. Guarded by streams_mu.
-    early_closed: [256]u31 = @splat(0),
+    early_closed: [256]EarlyClosedSlot = @splat(.{}),
     early_closed_pos: usize = 0,
 
     // Worker accounting (for graceful drain).
@@ -1159,11 +1140,25 @@ const Connection = struct {
         byte_count: usize,
         end_stream: bool,
     ) anyerror!void {
-        try cw.drainCtrlToBufferLocked();
-        // Reload peer `SETTINGS_MAX_FRAME_SIZE` AFTER draining queued `SETTINGS(ACK)`
-        // so a concurrent max-frame reduction never emits an oversized DATA frame.
+        // Do NOT drain `ctrl_buf` before writing `DATA`: a concurrently queued
+        // `SETTINGS(ACK)` (for a lowered `INITIAL_WINDOW_SIZE`) or `RST_STREAM(sid)`
+        // MUST land on the wire AFTER this pre-reserved `DATA` batch (RFC 9113 §5.1 / §6.9.2).
         const max_frame: usize = peer_max_frame.load(.acquire);
         try cw.writeDataVecWindowLocked(sid, slices, start_idx, start_off, byte_count, end_stream, max_frame);
+        try cw.drainCtrlToBufferLocked();
+        try cw.flushLocked();
+    }
+
+    fn writeStreamSingleFrameThunk(
+        cw: *ConnWriter,
+        ftype: FrameType,
+        flags: u8,
+        sid: u31,
+        payload: []const u8,
+    ) anyerror!void {
+        // Emit stream frame before draining `ctrl_buf` so a concurrent `RST_STREAM(sid)`
+        // or `SETTINGS(ACK)` cannot jump ahead of this frame on the wire.
+        try cw.frameLocked(ftype, flags, sid, payload);
         try cw.drainCtrlToBufferLocked();
         try cw.flushLocked();
     }
@@ -1209,7 +1204,7 @@ const Connection = struct {
         if (flags & flag_end_stream != 0) {
             self.markStreamHalfClosed(st, H2Stream.close_flag_tx);
         }
-        const err_opt: ?anyerror = if (runTimed(self.io, self.cw.write_timeout_ms, ConnWriter.writeSingleFrameThunk, .{ &self.cw, ftype, flags, st.id, payload })) |_|
+        const err_opt: ?anyerror = if (runTimed(self.io, self.cw.write_timeout_ms, writeStreamSingleFrameThunk, .{ &self.cw, ftype, flags, st.id, payload })) |_|
             null
         else |e|
             e;
@@ -1284,17 +1279,21 @@ const Connection = struct {
 
     /// Encodes response headers with `self.cw.enc` **under `cw.mu`** (after
     /// draining queued control frames and verifying the stream was not reset)
-    /// and emits `HEADERS` (+ `CONTINUATION` / `DATA` if any) in one flush.
-    /// Guarantees `EncoderContext` state never diverges from on-wire `HEADERS` order.
+    /// and emits `HEADERS` (+ `CONTINUATION` / first `DATA` batch if
+    /// `reserve_body_window` is true) in one flush.
+    /// Guarantees `EncoderContext` state, `SETTINGS(ACK)` flow-control updates,
+    /// and `RST_STREAM` never diverge from on-wire `HEADERS`/`DATA` order.
     fn encodeAndWriteResponse(
         self: *Connection,
         st: *H2Stream,
         status_code: u16,
         headers: []const types.Header,
         auto_cl: ?u64,
-        data: []const u8,
+        forbid_cl: bool,
+        body: []const u8,
         end_stream: bool,
-    ) !void {
+        reserve_body_window: bool,
+    ) !usize {
         const sid = st.id;
         const alloc = self.cw.gpa orelse self.gpa;
         self.cw.lock();
@@ -1302,31 +1301,61 @@ const Connection = struct {
             self.cw.unlock();
             return error.WriteFailed;
         }
+        // Drain queued control frames BEFORE checking `st.reset`/`closing` or
+        // reserving `send_window` so a concurrent `RST_STREAM(sid)` or
+        // `SETTINGS(ACK)` (lowering `INITIAL_WINDOW_SIZE` / `MAX_FRAME_SIZE`)
+        // cannot land ahead of an already-checked or already-sized response.
+        self.cw.drainCtrlTimedLocked() catch |err| {
+            self.cw.finishAndUnlock(err) catch {};
+            return err;
+        };
+        if (reserve_body_window and st.timed_out.load(.acquire)) {
+            try self.cw.finishAndUnlock(null);
+            return error.DeadlineExceeded;
+        }
         if (st.reset.load(.acquire) or self.closing.load(.acquire)) {
             try self.cw.finishAndUnlock(null);
             return error.StreamReset;
         }
-        self.cw.drainCtrlTimedLocked() catch |err| {
-            return self.cw.finishAndUnlock(err);
-        };
         // Reload peer `SETTINGS_MAX_FRAME_SIZE` AFTER draining queued `SETTINGS(ACK)`.
         const max: usize = self.peer.max_frame_size.load(.acquire);
         self.cw.hpack_buf.clearRetainingCapacity();
-        self.cw.enc.encodeResponse(alloc, &self.cw.hpack_buf, status_code, headers, auto_cl) catch |err| {
+        self.cw.enc.encodeResponseEx(alloc, &self.cw.hpack_buf, status_code, headers, auto_cl, forbid_cl) catch |err| {
             if (err == error.InvalidHeader) {
                 try self.cw.finishAndUnlock(null);
                 return err;
             }
-            return self.cw.finishAndUnlock(err);
+            self.cw.finishAndUnlock(err) catch {};
+            return err;
         };
-        if (end_stream) {
+
+        var data_slice: []const u8 = body;
+        var chunk_end_stream = end_stream;
+        if (reserve_body_window) {
+            const batch_cap: i64 = @intCast(@max(max_write_batch, max));
+            var first_n: usize = 0;
+            self.send_mu.lockUncancelable(self.io);
+            const avail = @min(st.send_window, self.send_window);
+            if (avail > 0 and self.canSendImmediateLocked(st)) {
+                const cap: i64 = if (self.sched.count > 0) @intCast(max) else batch_cap;
+                const want: i64 = @intCast(@min(body.len, @as(usize, @intCast(@min(avail, cap)))));
+                st.send_window -= want;
+                self.send_window -= want;
+                first_n = @intCast(want);
+            }
+            self.send_mu.unlock(self.io);
+            data_slice = body[0..first_n];
+            chunk_end_stream = end_stream and (first_n == body.len);
+        }
+        if (chunk_end_stream) {
             self.markStreamHalfClosed(st, H2Stream.close_flag_tx);
         }
-        const err_opt: ?anyerror = if (runTimed(self.io, self.cw.write_timeout_ms, writeHeadersAndDataThunk, .{ &self.cw, sid, max, self.cw.hpack_buf.items, data, end_stream })) |_|
+        const err_opt: ?anyerror = if (runTimed(self.io, self.cw.write_timeout_ms, writeHeadersAndDataThunk, .{ &self.cw, sid, max, self.cw.hpack_buf.items, data_slice, chunk_end_stream })) |_|
             null
         else |e|
             e;
         try self.cw.finishAndUnlock(err_opt);
+        return data_slice.len;
     }
 
     fn encodeAndWriteTrailers(
@@ -1341,13 +1370,15 @@ const Connection = struct {
             self.cw.unlock();
             return error.WriteFailed;
         }
+        // Drain queued control frames BEFORE checking `st.reset`/`closing` so a
+        // concurrent `RST_STREAM(sid)` is flushed and aborts trailer emission.
+        self.cw.drainCtrlTimedLocked() catch |err| {
+            return self.cw.finishAndUnlock(err);
+        };
         if (st.reset.load(.acquire) or self.closing.load(.acquire)) {
             try self.cw.finishAndUnlock(null);
             return error.StreamReset;
         }
-        self.cw.drainCtrlTimedLocked() catch |err| {
-            return self.cw.finishAndUnlock(err);
-        };
         const max: usize = self.peer.max_frame_size.load(.acquire);
         self.cw.hpack_buf.clearRetainingCapacity();
         self.cw.enc.encodeTrailers(alloc, &self.cw.hpack_buf, trailers) catch |err| {
@@ -2341,10 +2372,17 @@ fn handleData(conn: *Connection, fh: ParsedHeader, payload: []const u8) bool {
     conn.streams_mu.lockUncancelable(conn.io);
     const s = conn.streams.get(fh.sid) orelse {
         var half_closed_local = false;
+        var early_fc_overflow = false;
         for (&conn.early_closed) |*slot| {
-            if (slot.* == fh.sid) {
+            if (slot.sid == fh.sid) {
                 half_closed_local = true;
-                if (end_stream) slot.* = 0; // peer now closed its send half too
+                slot.recv_window -= @as(i64, @intCast(payload.len));
+                if (slot.recv_window < 0) {
+                    early_fc_overflow = true;
+                    slot.* = .{};
+                } else if (end_stream) {
+                    slot.* = .{}; // peer now closed its send half too
+                }
                 break;
             }
         }
@@ -2359,15 +2397,19 @@ fn handleData(conn: *Connection, fh: ParsedHeader, payload: []const u8) bool {
             return false;
         }
         // The frame still consumed connection-level window even though no
-        // stream will ever read it — flush the credit immediately.
+        // stream will ever read it; batch credit unless `end_stream` closes the
+        // stream so 1-byte DATA floods cannot trigger per-frame WU amplification.
         if (payload.len > 0) {
-            const d = creditConnEx(conn, @intCast(payload.len), true);
+            const d = creditConnEx(conn, @intCast(payload.len), end_stream);
             if (d > 0) sendWindowUpdate(conn, 0, d);
         }
         // If we responded early without reading the request body, the stream is
         // still half-closed (local) from the client's perspective, so in-flight
-        // DATA is valid and silently discarded instead of reset (RFC 9113 §5.1).
-        if (!half_closed_local) {
+        // DATA within its stream window is valid and silently discarded (RFC 9113 §5.1).
+        if (early_fc_overflow) {
+            rstStreamCode(conn, fh.sid, .flow_control_error);
+            if (recordServerResetFlood(conn)) return false;
+        } else if (!half_closed_local) {
             rstStreamCode(conn, fh.sid, .stream_closed);
             if (recordServerResetFlood(conn)) return false;
         }
@@ -2387,12 +2429,12 @@ fn handleData(conn: *Connection, fh: ParsedHeader, payload: []const u8) bool {
     if (s.reset.load(.acquire)) {
         // Stream was already reset (e.g. peer RST_STREAM or earlier stream error)
         // while its worker is still unwinding: discard DATA without buffering,
-        // return connection-level flow-control credit immediately, and keep
-        // empty-DATA flood accounting active.
+        // return connection-level flow-control credit (batched to avoid 1B WU
+        // amplification), and keep empty-DATA flood accounting active.
         s.rx_mu.unlock(conn.io);
         conn.streams_mu.unlock(conn.io);
         if (fc_len > 0) {
-            const dc = creditConnEx(conn, fc_len, true);
+            const dc = creditConnEx(conn, fc_len, end_stream);
             if (dc > 0) sendWindowUpdate(conn, 0, dc);
         }
         if (data.len == 0 and !end_stream) {
@@ -2530,8 +2572,8 @@ fn resetStream(conn: *Connection, sid: u31) bool {
         // Consume one-shot exemption for a stream whose response already
         // finished early while the client's request half remained open.
         for (&conn.early_closed) |*slot| {
-            if (slot.* == sid) {
-                slot.* = 0;
+            if (slot.sid == sid) {
+                slot.* = .{};
                 excused = true;
                 break;
             }
@@ -2683,8 +2725,8 @@ fn handleHeaders(conn: *Connection, r: *Io.Reader, fh: ParsedHeader, first: []co
         var was_early_closed = false;
         conn.streams_mu.lockUncancelable(conn.io);
         for (&conn.early_closed) |*slot| {
-            if (slot.* == fh.sid) {
-                slot.* = 0; // one-shot exemption for a single late trailer block; clear so floods on `sid` are counted
+            if (slot.sid == fh.sid) {
+                slot.* = .{}; // one-shot exemption for a single late trailer block; clear so floods on `sid` are counted
                 was_early_closed = true;
                 break;
             }
@@ -2897,8 +2939,8 @@ fn handleTrailingHeaders(conn: *Connection, fh: ParsedHeader, block: []const u8)
     const s = conn.streams.get(fh.sid) orelse {
         var was_early_closed = false;
         for (&conn.early_closed) |*slot| {
-            if (slot.* == fh.sid) {
-                slot.* = 0;
+            if (slot.sid == fh.sid) {
+                slot.* = .{};
                 was_early_closed = true;
                 break;
             }
@@ -3247,9 +3289,13 @@ fn runStream(st: *H2Stream) void {
     const conn = st.conn;
     defer {
         // Stop the deadline watchdog first and reap it before freeing `st`.
-        st.done.store(true, .release); // one-way set, before the wakeup
+        // Set `done` and `wake_event` under `deadline_mu` so `deadlineWaiter`'s
+        // locked `reset()` can never race with or overwrite this wakeup.
+        st.deadline_mu.lockUncancelable(conn.io);
+        st.done.store(true, .release);
+        if (st.armed) st.wake_event.set(conn.io);
+        st.deadline_mu.unlock(conn.io);
         if (st.armed) {
-            st.wake_event.set(conn.io); // wake the watchdog so it observes `done`
             // Must be uncancelable: if `wait` returned early due to cancellation,
             // the watchdog could still be touching `st`, and freeing it afterward
             // would be a use-after-free. Equivalent to the old `thread.join()`.
@@ -3335,7 +3381,7 @@ fn removeCompletedStream(conn: *Connection, st: *H2Stream) void {
     // After streams.remove, the reader can no longer deliver DATA/trailers to
     // `st`, so `rx_eof` is stable here.
     if (st.response_finished.load(.acquire) and !st.reset.load(.acquire) and !st.rx_eof) {
-        conn.early_closed[conn.early_closed_pos] = st.id;
+        conn.early_closed[conn.early_closed_pos] = .{ .sid = st.id, .recv_window = st.recv_window };
         conn.early_closed_pos = (conn.early_closed_pos + 1) % conn.early_closed.len;
     }
     conn.streams_mu.unlock(conn.io);
@@ -7755,17 +7801,20 @@ test "server discards DATA, trailers, and WINDOW_UPDATE on an already-reset stre
     try conn.streams.put(testing.allocator, 1, st);
 
     // 1. DATA on the already-reset stream must NOT buffer into rx_buf or shrink
-    //    st.recv_window, and MUST immediately return connection window credit.
+    //    st.recv_window; non-END_STREAM DATA batches connection credit (preventing
+    //    1-byte WU amplification), and END_STREAM flushes the accumulated credit.
     var body: [1024]u8 = @splat('x');
     try testing.expect(handleData(&conn, .{ .length = body.len, .ftype = .data, .flags = 0, .sid = 1 }, &body));
     try testing.expectEqual(@as(usize, 0), st.rx_buf.len);
     try testing.expectEqual(@as(i64, 65535), st.recv_window);
+    try testing.expectEqual(@as(i64, 1024), conn.conn_recv_pending);
+    try testing.expect(handleData(&conn, .{ .length = body.len, .ftype = .data, .flags = flag_end_stream, .sid = 1 }, &body));
     try testing.expectEqual(@as(i64, 1 << 20), conn.conn_recv_window);
     var wu = try readFrameAlloc(testing.allocator, &reader.interface);
     defer wu.deinit(testing.allocator);
     try testing.expectEqual(FrameType.window_update, wu.header.ftype);
     try testing.expectEqual(@as(u31, 0), wu.header.sid);
-    try testing.expectEqual(@as(u32, 1024), std.mem.readInt(u32, wu.payload[0..4], .big) & 0x7fff_ffff);
+    try testing.expectEqual(@as(u32, 2048), std.mem.readInt(u32, wu.payload[0..4], .big) & 0x7fff_ffff);
 
     // 2. Trailing HEADERS on the already-reset stream must advance HPACK without
     //    setting rx_eof or emitting another RST_STREAM.
@@ -8273,7 +8322,7 @@ test "server stateful HPACK EncoderContext compresses repeated headers and skips
         st.reset.store(true, .release);
 
         const hdrs = [_]types.Header{.{ .name = "x-should-not-index", .value = "nope" }};
-        try testing.expectError(error.StreamReset, conn.encodeAndWriteResponse(&st, 200, &hdrs, 0, "", true));
+        try testing.expectError(error.StreamReset, conn.encodeAndWriteResponse(&st, 200, &hdrs, 0, false, "", true, false));
         try testing.expectEqual(@as(usize, 0), conn.cw.enc.dyn.len());
     }
 
@@ -9975,5 +10024,187 @@ test "Batch 3 server regressions: unknown-frame and unsolicited ACK flood guards
         try testing.expectEqual(@as(usize, 96 * 1024), big.len);
         conn.releaseScratch();
         try testing.expectEqual(@as(usize, 0), conn.rx_scratch.capacity); // > 64 KiB freed
+    }
+}
+
+test "R2 Batch 1 server regressions: 2xx CONNECT omits CL, early_closed enforces recv_window without 1B WU amplification, and DATA/trailers respect control-frame order" {
+    // 1. 2xx response to CONNECT MUST NOT emit content-length (RFC 9110 §8.6).
+    {
+        const ConnectHandler = struct {
+            fn handle(ctx: *types.Context) anyerror!void {
+                ctx.res.status(200);
+                try ctx.res.header("content-length", "0");
+                ctx.res.setContentLength(0);
+                try ctx.res.flushHead();
+                try ctx.res.finish();
+            }
+        };
+        const fds = try newSocketPair();
+        var th_spawned = false;
+        errdefer if (!th_spawned) {
+            _ = c.close(fds[0]);
+            _ = c.close(fds[1]);
+        };
+        var srv: Server = .{ .io = testing.io, .gpa = testing.allocator, .handler = ConnectHandler.handle };
+        const th = try std.Thread.spawn(.{}, serveRawH2OnFd, .{ &srv, fds[0] });
+        th_spawned = true;
+        defer {
+            _ = c.close(fds[1]);
+            th.join();
+        }
+        var rbuf: [4096]u8 = undefined;
+        var wbuf: [4096]u8 = undefined;
+        var reader = peerStream(fds[1]).reader(testing.io, &rbuf);
+        var writer = peerStream(fds[1]).writer(testing.io, &wbuf);
+        try rawHandshake(&reader.interface, &writer.interface);
+
+        var req_enc: std.ArrayList(u8) = .empty;
+        defer req_enc.deinit(testing.allocator);
+        try hpack.Encoder.encodeRequestEx(testing.allocator, &req_enc, "CONNECT", "", "", "tunnel.example:443", null, &.{});
+        try writeFrame(&writer.interface, .headers, flag_end_headers, 1, req_enc.items);
+
+        var dec = hpack.Decoder.init(testing.allocator, 4096);
+        defer dec.deinit();
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        var saw_status_200 = false;
+        var saw_cl = false;
+        while (true) {
+            var f = try readFrameAlloc(testing.allocator, &reader.interface);
+            defer f.deinit(testing.allocator);
+            if (f.header.sid != 1) continue;
+            if (f.header.ftype == .headers) {
+                const hs = try dec.decode(arena_state.allocator(), f.payload);
+                for (hs) |h| {
+                    if (std.mem.eql(u8, h.name, ":status") and std.mem.eql(u8, h.value, "200")) saw_status_200 = true;
+                    if (std.mem.eql(u8, h.name, "content-length")) saw_cl = true;
+                }
+            }
+            if (f.header.flags & flag_end_stream != 0) break;
+        }
+        try testing.expect(saw_status_200);
+        try testing.expect(!saw_cl);
+    }
+
+    // 2. early_closed enforces stream recv_window (RFC 9113 §6.9) and batches conn WU credit (no 1B WU flood).
+    {
+        const fds = try newSocketPair();
+        var th_spawned = false;
+        errdefer if (!th_spawned) {
+            _ = c.close(fds[0]);
+            _ = c.close(fds[1]);
+        };
+        var srv: Server = .{
+            .io = testing.io,
+            .gpa = testing.allocator,
+            .handler = earlyRespondHandler,
+            .config = .{
+                .initial_window_size = 64,
+                .connection_window_size = 65535,
+            },
+        };
+        const th = try std.Thread.spawn(.{}, serveRawH2OnFd, .{ &srv, fds[0] });
+        th_spawned = true;
+        defer {
+            _ = c.close(fds[1]);
+            th.join();
+        }
+        var rbuf: [4096]u8 = undefined;
+        var wbuf: [4096]u8 = undefined;
+        var reader = peerStream(fds[1]).reader(testing.io, &rbuf);
+        var writer = peerStream(fds[1]).writer(testing.io, &wbuf);
+        try rawHandshake(&reader.interface, &writer.interface);
+
+        // Open stream 1 without END_STREAM -> server responds early -> sid=1 enters early_closed with recv_window=64.
+        try writeFrame(&writer.interface, .headers, flag_end_headers, 1, &trailers_req_block);
+        while (true) {
+            var f = try readFrameAlloc(testing.allocator, &reader.interface);
+            const es = f.header.sid == 1 and (f.header.flags & flag_end_stream != 0);
+            f.deinit(testing.allocator);
+            if (es) break;
+        }
+        Io.sleep(testing.io, .{ .nanoseconds = 15 * std.time.ns_per_ms }, .awake) catch {};
+
+        // Send 32 x 1-byte DATA frames (<= 64B stream window) + PING fence:
+        // must emit 0 stream-0 WINDOW_UPDATEs and 0 RST_STREAMs.
+        const one_b = [_]u8{'a'};
+        for (0..32) |_| try writeFrame(&writer.interface, .data, 0, 1, &one_b);
+        const ping1 = [_]u8{ 'e', 'c', 'f', 'c', '0', '0', '0', '1' };
+        try writeFrame(&writer.interface, .ping, 0, 0, &ping1);
+        var wu_count: usize = 0;
+        var rst_early = false;
+        while (true) {
+            var f = try readFrameAlloc(testing.allocator, &reader.interface);
+            defer f.deinit(testing.allocator);
+            if (f.header.ftype == .window_update and f.header.sid == 0) wu_count += 1;
+            if (f.header.ftype == .rst_stream and f.header.sid == 1) rst_early = true;
+            if (f.header.ftype == .ping and (f.header.flags & flag_ack) != 0 and std.mem.eql(u8, f.payload, &ping1)) break;
+        }
+        try testing.expectEqual(@as(usize, 0), wu_count);
+        try testing.expect(!rst_early);
+
+        // Now send 40 more bytes (32 + 40 = 72 > 64) -> MUST emit RST_STREAM(FLOW_CONTROL_ERROR).
+        const overflow_b: [40]u8 = @splat('b');
+        try writeFrame(&writer.interface, .data, 0, 1, &overflow_b);
+        var rst_code: ?u32 = null;
+        while (rst_code == null) {
+            var f = try readFrameAlloc(testing.allocator, &reader.interface);
+            defer f.deinit(testing.allocator);
+            if (f.header.ftype == .rst_stream and f.header.sid == 1) {
+                rst_code = std.mem.readInt(u32, f.payload[0..4], .big);
+            }
+        }
+        try testing.expectEqual(@as(?u32, @backingInt(ErrorCode.flow_control_error)), rst_code);
+    }
+
+    // 3. Wire order: queued SETTINGS(ACK) in ctrl_buf lands AFTER pre-reserved DATA,
+    //    and queued RST_STREAM(sid) + st.reset aborts encodeAndWriteTrailers cleanly.
+    {
+        var wire_buf: [256]u8 = undefined;
+        var fixed_w = Io.Writer.fixed(&wire_buf);
+        var srv: Server = .{ .io = testing.io, .gpa = testing.allocator, .handler = h2TestHandler };
+        var conn: Connection = .{
+            .srv = &srv,
+            .gpa = testing.allocator,
+            .io = testing.io,
+            .cw = .{ .io = testing.io, .w = &fixed_w, .gpa = testing.allocator },
+            .decoder = hpack.Decoder.init(testing.allocator, 4096),
+        };
+        defer conn.deinit();
+        const st = conn.acquireStream(1, false).?;
+        defer conn.recycleStream(st);
+
+        // Pre-queue a SETTINGS(ACK) frame into ctrl_buf.
+        var ack_hdr: [9]u8 = undefined;
+        proto2.putHeader(&ack_hdr, 0, .settings, flag_ack, 0);
+        try conn.cw.ctrl_buf.appendSlice(testing.allocator, &ack_hdr);
+
+        const slices = [_][]const u8{"abc"};
+        var idx: usize = 0;
+        var off: usize = 0;
+        try conn.writeDataVecBatchForStream(st, &slices, &idx, &off, 3, false);
+
+        // First frame on wire MUST be DATA(sid=1, len=3), second frame MUST be SETTINGS(ACK).
+        const written = fixed_w.buffered();
+        try testing.expectEqual(@as(usize, 9 + 3 + 9), written.len);
+        const f1 = parseHeader(written[0..9]);
+        const f2 = parseHeader(written[12..21]);
+        try testing.expectEqual(FrameType.data, f1.ftype);
+        try testing.expectEqual(@as(u32, 3), f1.length);
+        try testing.expectEqual(FrameType.settings, f2.ftype);
+        try testing.expectEqual(flag_ack, f2.flags);
+
+        // Queue RST_STREAM(1) and mark st.reset = true: encodeAndWriteTrailers must flush
+        // RST_STREAM(1) and return error.StreamReset without emitting trailers.
+        fixed_w.end = 0;
+        var rst_frame: [13]u8 = undefined;
+        proto2.putHeader(rst_frame[0..9], 4, .rst_stream, 0, 1);
+        std.mem.writeInt(u32, rst_frame[9..13], @backingInt(ErrorCode.cancel), .big);
+        try conn.cw.ctrl_buf.appendSlice(testing.allocator, &rst_frame);
+        st.reset.store(true, .release);
+        try testing.expectError(error.StreamReset, conn.encodeAndWriteTrailers(st, &.{.{ .name = "x-tr", .value = "1" }}));
+        const written2 = fixed_w.buffered();
+        try testing.expectEqual(@as(usize, 13), written2.len);
+        try testing.expectEqual(FrameType.rst_stream, parseHeader(written2[0..9]).ftype);
     }
 }

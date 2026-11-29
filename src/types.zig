@@ -230,8 +230,8 @@ pub const Response = struct {
     /// flushes any buffered body bytes to the underlying sink.
     pub fn setCork(self: *Response, enabled: bool) !void {
         if (self.finished) return error.ResponseFinished;
-        self.corked = enabled;
         if (!enabled) try self.flushCorkBuf();
+        self.corked = enabled;
     }
 
     /// Flushes any corked body bytes (and the response head if pending) to the
@@ -248,18 +248,19 @@ pub const Response = struct {
     pub fn write(self: *Response, bytes: []const u8) !void {
         if (self.finished) return error.ResponseFinished;
         if (bytes.len == 0) {
-            if (!self.corked) try self.ensureHead();
+            if (!self.corked) {
+                try self.flushCorkBuf();
+                try self.ensureHead();
+            }
             return;
         }
-        if (self.corked) {
-            if (self.cork_buf.items.len + bytes.len < response_cork_watermark) {
-                try self.cork_buf.appendSlice(self.arena, bytes);
-                return;
-            }
-            if (self.cork_buf.items.len > 0) {
-                const one = [_][]const u8{bytes};
-                return self.writeVec(&one);
-            }
+        if (self.corked and self.cork_buf.items.len + bytes.len < response_cork_watermark) {
+            try self.cork_buf.appendSlice(self.arena, bytes);
+            return;
+        }
+        if (self.cork_buf.items.len > 0) {
+            const one = [_][]const u8{bytes};
+            return self.writeVec(&one);
         }
         try self.ensureHead();
         try self.sink.vtable.writeBody(self.sink.ctx, self, bytes);
@@ -273,7 +274,10 @@ pub const Response = struct {
         var total: usize = 0;
         for (slices) |s| total += s.len;
         if (total == 0) {
-            if (!self.corked) try self.ensureHead();
+            if (!self.corked) {
+                try self.flushCorkBuf();
+                try self.ensureHead();
+            }
             return;
         }
         if (self.cork_buf.items.len > 0) {
@@ -739,4 +743,51 @@ test "Batch 2: Response state machine guards, 204 content-length suppression, wr
     try std.testing.expectEqual(@as(u64, 6 + big_slice.len + 1), res3.body_bytes);
     try std.testing.expect(std.mem.startsWith(u8, ts.out.items, "hello-"));
     try std.testing.expect(std.mem.endsWith(u8, ts.out.items, "!"));
+}
+
+test "R2 Batch 1: Response.setCork(false) failure preserves body ordering across subsequent writes" {
+    const TestSink = struct {
+        fail: bool = false,
+        out: std.ArrayList(u8) = .empty,
+        fn sendHead(_: *anyopaque, _: *Response) anyerror!void {}
+        fn writeBody(ctx: *anyopaque, _: *Response, b: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.fail) return error.WriteFailed;
+            try self.out.appendSlice(std.testing.allocator, b);
+        }
+        fn writeBodyVec(ctx: *anyopaque, _: *Response, slices: []const []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.fail) return error.WriteFailed;
+            for (slices) |s| try self.out.appendSlice(std.testing.allocator, s);
+        }
+        fn finish(_: *anyopaque, _: *Response) anyerror!void {}
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var ts: TestSink = .{};
+    defer ts.out.deinit(std.testing.allocator);
+    const vtable: Sink.Vtable = .{
+        .sendHead = TestSink.sendHead,
+        .writeBody = TestSink.writeBody,
+        .writeBodyVec = TestSink.writeBodyVec,
+        .finish = TestSink.finish,
+    };
+
+    var res: Response = .{
+        .arena = arena_state.allocator(),
+        .sink = .{ .ctx = &ts, .vtable = &vtable },
+    };
+    try res.setCork(true);
+    try res.write("FIRST-");
+    ts.fail = true;
+    try std.testing.expectError(error.WriteFailed, res.setCork(false));
+    try std.testing.expect(res.corked); // failure must not flip corked to false
+    try std.testing.expectEqualStrings("FIRST-", res.cork_buf.items);
+
+    // Even if corked is cleared externally, write() must still emit cork_buf BEFORE new bytes.
+    res.corked = false;
+    ts.fail = false;
+    try res.write("SECOND");
+    try res.finish();
+    try std.testing.expectEqualStrings("FIRST-SECOND", ts.out.items);
 }
