@@ -139,6 +139,35 @@ pub fn runTimed(io: std.Io, ms: u64, f: anytype, args: anytype) anyerror!void {
     return runTimedNs(io, @as(i96, ms) * std.time.ns_per_ms, f, args);
 }
 
+/// Reads at least 1 byte (up to `dst.len`) from `r` into `dst`.
+///
+/// Unlike a bare `r.readVec(&.{dst})`, this handles `.stream`-only `Io.Reader`
+/// implementations (such as TLS adapters whose `defaultReadVec` fills `r.buffer`
+/// and returns `0` whenever `dst.len < r.buffer.len - r.end`). If `r.readVec`
+/// returns `0` without advancing `r.bufferedLen()`, returns `error.ReadFailed`
+/// immediately rather than spinning so callers' deadlines, stop flags, and
+/// cancellation checks stay responsive. Real EOF always surfaces as
+/// `error.EndOfStream`.
+pub fn readSome(r: *std.Io.Reader, dst: []u8) std.Io.Reader.Error!usize {
+    if (dst.len == 0) return 0;
+    const avail = r.buffered();
+    if (avail.len > 0) {
+        const take = @min(avail.len, dst.len);
+        @memcpy(dst[0..take], avail[0..take]);
+        r.toss(take);
+        return take;
+    }
+    var bufs = [_][]u8{dst};
+    const n = try r.readVec(&bufs);
+    if (n > 0) return n;
+    const filled = r.buffered();
+    if (filled.len == 0) return error.ReadFailed;
+    const take = @min(filled.len, dst.len);
+    @memcpy(dst[0..take], filled[0..take]);
+    r.toss(take);
+    return take;
+}
+
 /// Bounded circular byte buffer for inbound HTTP/2 stream DATA (`O(window_size)`
 /// across sustained streaming reads even when never drained completely to zero).
 pub const RxRing = struct {
@@ -1147,4 +1176,68 @@ test "R2 Batch 2: strict RFC 3986 authority/CONNECT-port and RFC 8941 SF base64/
     const neg_one = tryParsePriorityField("u=-1, i").?;
     try testing.expectEqual(@as(u3, 3), neg_one.urgency);
     try testing.expect(neg_one.incremental);
+}
+
+test "readSome drains .stream-only buffered readers and fails fast on zero progress" {
+    const testing = std.testing;
+
+    // 1. `.stream`-only reader with a 4 KiB buffer: `defaultReadVec` fills
+    //    `r.buffer` and returns 0 when `dst.len` (9B) < buffer free space.
+    const ChunkedStreamReader = struct {
+        data: []const u8,
+        pos: usize = 0,
+        interface: std.Io.Reader,
+
+        fn streamImpl(io_r: *std.Io.Reader, io_w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+            const self: *@This() = @alignCast(@fieldParentPtr("interface", io_r));
+            if (self.pos >= self.data.len) return error.EndOfStream;
+            const dst = limit.slice(try io_w.writableSliceGreedy(1));
+            const n = @min(dst.len, self.data.len - self.pos);
+            @memcpy(dst[0..n], self.data[self.pos..][0..n]);
+            self.pos += n;
+            io_w.advance(n);
+            return n;
+        }
+    };
+    var rbuf: [4096]u8 = undefined;
+    var cr = ChunkedStreamReader{
+        .data = "hello-h2-header!",
+        .interface = .{
+            .vtable = &.{ .stream = ChunkedStreamReader.streamImpl },
+            .buffer = &rbuf,
+            .seek = 0,
+            .end = 0,
+        },
+    };
+    var hdr: [9]u8 = undefined;
+    try testing.expectEqual(@as(usize, 9), try readSome(&cr.interface, &hdr));
+    try testing.expectEqualStrings("hello-h2-", &hdr);
+    var rest: [9]u8 = undefined;
+    try testing.expectEqual(@as(usize, 7), try readSome(&cr.interface, &rest));
+    try testing.expectEqualStrings("header!", rest[0..7]);
+    try testing.expectError(error.EndOfStream, readSome(&cr.interface, &rest));
+
+    // 2. Zero-progress `.stream` returning 0 without advancing buffer must
+    //    return `error.ReadFailed` in a single call (never spin).
+    const ZeroProgressReader = struct {
+        calls: usize = 0,
+        interface: std.Io.Reader,
+
+        fn streamImpl(io_r: *std.Io.Reader, _: *std.Io.Writer, _: std.Io.Limit) std.Io.Reader.StreamError!usize {
+            const self: *@This() = @alignCast(@fieldParentPtr("interface", io_r));
+            self.calls += 1;
+            return 0;
+        }
+    };
+    var zbuf: [4096]u8 = undefined;
+    var zr = ZeroProgressReader{
+        .interface = .{
+            .vtable = &.{ .stream = ZeroProgressReader.streamImpl },
+            .buffer = &zbuf,
+            .seek = 0,
+            .end = 0,
+        },
+    };
+    try testing.expectError(error.ReadFailed, readSome(&zr.interface, &hdr));
+    try testing.expectEqual(@as(usize, 1), zr.calls);
 }

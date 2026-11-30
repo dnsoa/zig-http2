@@ -53,7 +53,10 @@ pub const Handler = types.Handler;
 
 pub const Server = server_mod.Server;
 pub const Config = server_mod.Config;
+pub const ConnOptions = server_mod.ConnOptions;
+pub const ReadDeadline = server_mod.ReadDeadline;
 pub const serveConn = server_mod.serveConn;
+pub const serveConnWithOptions = server_mod.serveConnWithOptions;
 
 pub const Client = client_mod.Client;
 pub const ClientConfig = client_mod.Config;
@@ -81,6 +84,9 @@ test "Stream re-export names the client stream type" {
     // re-export must be exactly the type openStream hands out.
     if (Stream != client_mod.Stream) @compileError("h2.Stream must be the client stream type");
     if (HeaderValueIterator != types.HeaderValueIterator) @compileError("h2.HeaderValueIterator must be types.HeaderValueIterator");
+    if (ConnOptions != server_mod.ConnOptions) @compileError("h2.ConnOptions must be server_mod.ConnOptions");
+    if (ReadDeadline != server_mod.ReadDeadline) @compileError("h2.ReadDeadline must be server_mod.ReadDeadline");
+    _ = serveConnWithOptions;
 }
 
 test "client close() after early server response does not trip rapid-reset limit (#23)" {
@@ -854,4 +860,126 @@ test "Phase 4 end-to-end: Response corking, scatter-gather writeVec & sendVec, R
     } else |err| {
         try testing.expect(err == error.GoingAway or err == error.ConnectionClosed);
     }
+}
+
+test "Server and Client operate end-to-end over .stream-only Io.Reader (defaultReadVec returning 0)" {
+    const std = @import("std");
+    const testing = std.testing;
+    const Io = std.Io;
+
+    // Mimics TLS adapters (mbedTLS/BoringSSL) that implement only `.stream` with
+    // a buffer larger than a 9-byte H2 frame header so `defaultReadVec` fills
+    // `r.buffer` and returns `0` instead of copying directly into `data[0]`.
+    const StreamOnlyReader = struct {
+        io: Io,
+        fd: std.posix.fd_t,
+        interface: Io.Reader,
+
+        fn init(io: Io, fd: std.posix.fd_t, buf: []u8) @This() {
+            return .{
+                .io = io,
+                .fd = fd,
+                .interface = .{
+                    .vtable = &.{ .stream = streamImpl },
+                    .buffer = buf,
+                    .seek = 0,
+                    .end = 0,
+                },
+            };
+        }
+
+        fn streamImpl(io_r: *Io.Reader, io_w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
+            const self: *@This() = @alignCast(@fieldParentPtr("interface", io_r));
+            const dest = limit.slice(try io_w.writableSliceGreedy(1));
+            if (dest.len == 0) return 0;
+            var vec = [_][]u8{dest};
+            const res = self.io.operate(.{ .net_read = .{
+                .socket_handle = self.fd,
+                .data = &vec,
+            } }) catch return error.ReadFailed;
+            const rr = res.net_read catch return error.ReadFailed;
+            if (rr.data_len == 0) return error.EndOfStream;
+            io_w.advance(rr.data_len);
+            return rr.data_len;
+        }
+    };
+
+    const Helper = struct {
+        fn handle(ctx: *Context) anyerror!void {
+            var body: [64]u8 = undefined;
+            var total: usize = 0;
+            if (ctx.body_reader) |br| {
+                while (true) {
+                    const n = try br.read(body[total..]);
+                    if (n == 0) break;
+                    total += n;
+                }
+            }
+            try ctx.res.send(200, "text/plain", body[0..total]);
+        }
+
+        fn serve(srv: *Server, fd: std.posix.fd_t) void {
+            defer _ = std.c.close(fd);
+            const s: Io.net.Stream = .{ .socket = .{
+                .handle = fd,
+                .address = Io.net.IpAddress.parse("127.0.0.1", 0) catch unreachable,
+            } };
+            var rbuf: [4096]u8 = undefined;
+            var wbuf: [4096]u8 = undefined;
+            var sr = StreamOnlyReader.init(srv.io, fd, &rbuf);
+            var sw = s.writer(srv.io, &wbuf);
+            serveConn(srv, &sr.interface, &sw.interface, "127.0.0.1", "https");
+        }
+    };
+
+    var fds: [2]c_int = undefined;
+    if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds) != 0) return error.SocketPairFailed;
+
+    var srv: Server = .{
+        .io = testing.io,
+        .gpa = testing.allocator,
+        .handler = Helper.handle,
+        .config = .{ .idle_timeout_ms = 5_000, .head_timeout_ms = 5_000 },
+    };
+    const th = try std.Thread.spawn(.{}, Helper.serve, .{ &srv, fds[0] });
+    defer th.join();
+    defer _ = std.c.close(fds[1]);
+
+    const peer: Io.net.Stream = .{ .socket = .{
+        .handle = fds[1],
+        .address = Io.net.IpAddress.parse("127.0.0.1", 0) catch unreachable,
+    } };
+    var rbuf: [4096]u8 = undefined;
+    var wbuf: [4096]u8 = undefined;
+    var cr = StreamOnlyReader.init(testing.io, fds[1], &rbuf);
+    var cw = peer.writer(testing.io, &wbuf);
+
+    var client: Client = undefined;
+    try client.init(testing.io, testing.allocator, &cr.interface, &cw.interface);
+    defer {
+        peer.shutdown(testing.io, .both) catch {};
+        client.deinit();
+    }
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+
+    const st = try client.openStreamWithBody(.{
+        .method = "POST",
+        .scheme = "https",
+        .authority = "example.com",
+        .path = "/stream-only",
+    }, "hello-tls-adapter", true);
+    defer st.close();
+
+    const ev = try st.readEvent(arena_state.allocator());
+    try testing.expect(ev == .headers);
+    var out: [64]u8 = undefined;
+    var out_n: usize = 0;
+    while (true) {
+        const n = try st.readBody(out[out_n..]);
+        if (n == 0) break;
+        out_n += n;
+    }
+    try testing.expectEqualStrings("hello-tls-adapter", out[0..out_n]);
 }

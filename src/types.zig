@@ -482,6 +482,10 @@ pub const Context = struct {
     io: std.Io,
     /// Opaque pointer to shared application state (set via Server.userdata).
     userdata: ?*anyopaque,
+    /// Optional per-connection opaque context supplied via `serveConnWithOptions`
+    /// (e.g. negotiated TLS fingerprint, ALPN, or mTLS peer identity). Null for
+    /// plain `serveConn`.
+    conn_userdata: ?*anyopaque = null,
     /// Streaming request-body reader. The HTTP/2 driver sets this so the handler
     /// can pull the body incrementally; null when there is no body.
     body_reader: ?BodyReader = null,
