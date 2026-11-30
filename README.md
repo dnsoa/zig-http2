@@ -81,9 +81,14 @@ h2.serveConnWithOptions(&srv, &reader, &writer, .{
     .write_timeout_ms = 0, // delegate write timeout to TLS writer
 });
 
-// For graceful shutdown (wakes idle connections immediately):
+// For graceful shutdown (wakes idle connections immediately — including
+// `ReadDeadline` connections that supply a non-blocking `wake_read`; when
+// `wake_read` is null or only signal-safe `srv.stop` is set, wakeup latency is
+// bounded by `poll_slice_ms`):
 srv.requestStop();
 ```
+
+> **Transport-managed `ReadDeadline` note**: Because an in-flight C `poll()` cannot be interrupted directly by `std.Io` task cancellation, `serveConnWithOptions` with `read_deadline != null` winds down via `srv.requestStop()`, read deadlines, and `wake_read` (with `io.checkCancel()` checked between transport read slices). Positive durations passed to `set_deadline_ns` are clamped to at least `1 ms`.
 
 ### Client
 
