@@ -139,6 +139,29 @@ pub fn runTimed(io: std.Io, ms: u64, f: anytype, args: anytype) anyerror!void {
     return runTimedNs(io, @as(i96, ms) * std.time.ns_per_ms, f, args);
 }
 
+/// Reads at least 1 byte (up to `dst.len`) from `r` into `dst`.
+///
+/// Unlike a bare `r.readVec(&.{dst})`, this handles `.stream`-only `Io.Reader`
+/// implementations (such as TLS adapters whose `defaultReadVec` fills `r.buffer`
+/// and returns `0` whenever `dst.len < r.buffer.len - r.end`), as well as
+/// transient 0-byte `stream` returns (e.g. `WANT_READ`). Real EOF always
+/// surfaces as `error.EndOfStream`.
+pub fn readSome(r: *std.Io.Reader, dst: []u8) std.Io.Reader.Error!usize {
+    if (dst.len == 0) return 0;
+    while (true) {
+        const avail = r.buffered();
+        if (avail.len > 0) {
+            const take = @min(avail.len, dst.len);
+            @memcpy(dst[0..take], avail[0..take]);
+            r.toss(take);
+            return take;
+        }
+        var bufs = [_][]u8{dst};
+        const n = try r.readVec(&bufs);
+        if (n > 0) return n;
+    }
+}
+
 /// Bounded circular byte buffer for inbound HTTP/2 stream DATA (`O(window_size)`
 /// across sustained streaming reads even when never drained completely to zero).
 pub const RxRing = struct {

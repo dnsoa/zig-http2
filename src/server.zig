@@ -236,6 +236,67 @@ pub const Server = struct {
     }
 };
 
+/// Transport-managed read deadline hooks for readers whose blocking waits live
+/// outside `std.Io` cancellation (for example, BoringSSL/OpenSSL C shims backed
+/// by non-blocking sockets + `poll()`).
+///
+/// When supplied via `ConnOptions.read_deadline`, the server enforces preface,
+/// frame, `CONTINUATION`, idle, keepalive, and graceful-drain read bounds via
+/// `set_deadline_ns` instead of racing `r` inside `std.Io.Select` (where
+/// canceling an uninterruptible C `poll()` would hang until the socket returns).
+pub const ReadDeadline = struct {
+    ctx: *anyopaque,
+    /// Arms a relative monotonic read deadline (`duration_ns > 0`) or clears it
+    /// (`duration_ns == 0`, unbounded) on the underlying `Io.Reader`.
+    /// Called exclusively from the connection reader thread.
+    /// Millisecond-resolution transports MUST round any `duration_ns > 0` up to
+    /// at least `1 ms` rather than truncating to `0` (unbounded).
+    set_deadline_ns: *const fn (ctx: *anyopaque, duration_ns: u64) void,
+    /// Returns `true` (and clears the latched flag) if the most recent
+    /// `error.ReadFailed` from `r` was caused by the armed read deadline
+    /// expiring or a `wake_read` interruption (so the read is recoverable and
+    /// framing remains intact), and `false` for genuine fatal transport errors.
+    /// Called exclusively from the connection reader thread.
+    take_timeout: *const fn (ctx: *anyopaque) bool,
+    /// Optional thread-safe, non-blocking callback invoked from worker threads
+    /// to unblock an in-progress transport read immediately on write failure
+    /// (`closing`) or graceful drain completion (`active_workers == 0`).
+    /// Must not block or re-enter `zig-http2` (e.g. write 1 byte to a wakeup
+    /// pipe/eventfd polled alongside the socket).
+    wake_read: ?*const fn (ctx: *anyopaque) void = null,
+    /// Maximum duration (ms) of a single transport read slice while waiting in
+    /// preface, idle, or drain states so `Server.requestStop()`, bare
+    /// `Server.stop`, drain completion, and write aborts are observed promptly
+    /// even when `wake_read` is null. `0` defaults to `200`.
+    poll_slice_ms: u64 = 200,
+
+    inline fn effectivePollSliceNs(self: ReadDeadline) i96 {
+        const ms: u64 = if (self.poll_slice_ms > 0) self.poll_slice_ms else 200;
+        return @as(i96, ms) * std.time.ns_per_ms;
+    }
+
+    inline fn wakeRead(self: ReadDeadline) void {
+        if (self.wake_read) |f| f(self.ctx);
+    }
+};
+
+/// Per-connection options for `serveConnWithOptions`.
+pub const ConnOptions = struct {
+    client_ip: ?[]const u8 = null,
+    scheme: []const u8 = "https",
+    /// Optional per-connection opaque context forwarded to every stream's
+    /// `Context.conn_userdata` (e.g. negotiated TLS fingerprint or mTLS peer info).
+    conn_userdata: ?*anyopaque = null,
+    /// Optional transport-managed read deadline hooks (see `ReadDeadline`).
+    read_deadline: ?ReadDeadline = null,
+    /// Optional per-connection override for `Server.config.write_timeout_ms`.
+    /// Pass `0` when the underlying `Io.Writer` enforces its own write timeout
+    /// outside `std.Io` cancellation so `FrameWriter` flushes inline without
+    /// wrapping `w.flush()` in `std.Io.Select`. `null` inherits
+    /// `srv.config.write_timeout_ms`.
+    write_timeout_ms: ?u64 = null,
+};
+
 pub const runTimed = proto2.runTimed;
 
 const HtsUpdate = frame_writer.HtsUpdate;
@@ -839,6 +900,8 @@ const Connection = struct {
     /// Client IP + scheme for X-Forwarded-* (connection-wide, immutable).
     client_ip: ?[]const u8 = null,
     scheme: []const u8 = "http",
+    conn_userdata: ?*anyopaque = null,
+    read_deadline: ?ReadDeadline = null,
 
     // Flow control & RFC 9218 priority scheduler for DATA we send (guarded by `send_mu`).
     send_mu: Io.Mutex = .init,
@@ -1139,6 +1202,7 @@ const Connection = struct {
     fn noteWriteFailure(self: *Connection) void {
         if (!self.closing.swap(true, .acq_rel)) {
             self.close_event.set(self.io);
+            if (self.read_deadline) |rd| rd.wakeRead();
             self.workers_mu.lockUncancelable(self.io);
             self.workers_cond.broadcast(self.io);
             self.drain_wake.set(self.io);
@@ -1181,7 +1245,12 @@ const Connection = struct {
     fn notePeerWaitBegin(self: *Connection) void {
         const now = Io.Timestamp.now(self.io, .awake).nanoseconds;
         self.workers_mu.lockUncancelable(self.io);
-        if (self.peer_waiters == 0) self.peer_wait_since_ns = now;
+        if (self.peer_waiters == 0) {
+            self.peer_wait_since_ns = now;
+            if (self.drain_started_ns != null) {
+                if (self.read_deadline) |rd| rd.wakeRead();
+            }
+        }
         self.peer_waiters += 1;
         self.workers_cond.broadcast(self.io);
         self.drain_wake.set(self.io);
@@ -1598,14 +1667,60 @@ fn readSliceThunk(r: *Io.Reader, buf: []u8) anyerror!void {
 }
 
 fn readVecThunk(r: *Io.Reader, buf: []u8) anyerror!usize {
-    var bufs = [_][]u8{buf};
-    return r.readVec(&bufs);
+    return proto2.readSome(r, buf);
+}
+
+/// Transport-managed whole-slice deadline read for readers outside `std.Io`
+/// cancellation (`ConnOptions.read_deadline`). Anchors one total deadline across
+/// the full `buf` so 1-byte slowloris trickles cannot reset the timer, while
+/// tolerating spurious `wake_read` interruptions and aborting immediately on
+/// `conn.closing`.
+fn readSliceTimedTransport(conn: *Connection, rd: ReadDeadline, r: *Io.Reader, buf: []u8, budget_ns: i96) !void {
+    const total_dl_ns: ?i96 = if (budget_ns > 0)
+        Io.Timestamp.now(conn.io, .awake).nanoseconds + budget_ns
+    else
+        null;
+    defer rd.set_deadline_ns(rd.ctx, 0);
+    var got: usize = 0;
+    while (got < buf.len) {
+        if (conn.closing.load(.acquire)) return error.WriteFailed;
+        const avail = r.buffered();
+        if (avail.len > 0) {
+            const take = @min(avail.len, buf.len - got);
+            @memcpy(buf[got..][0..take], avail[0..take]);
+            r.toss(take);
+            got += take;
+            continue;
+        }
+        const dur_u64: u64 = if (total_dl_ns) |dl| blk: {
+            const rem_ns = dl - Io.Timestamp.now(conn.io, .awake).nanoseconds;
+            if (rem_ns <= 0) return error.Timeout;
+            break :blk @intCast(@min(rem_ns, @as(i96, std.math.maxInt(u64))));
+        } else 0;
+        _ = rd.take_timeout(rd.ctx);
+        rd.set_deadline_ns(rd.ctx, dur_u64);
+        const n = proto2.readSome(r, buf[got..]) catch |err| {
+            if (err == error.ReadFailed and rd.take_timeout(rd.ctx)) {
+                if (conn.closing.load(.acquire)) return error.WriteFailed;
+                if (total_dl_ns) |dl| {
+                    if (Io.Timestamp.now(conn.io, .awake).nanoseconds >= dl) return error.Timeout;
+                }
+                continue;
+            }
+            return err;
+        };
+        got += n;
+    }
 }
 
 /// Deadline-bounded readSliceAll; skips the timer when the bytes are already
 /// buffered (the common case for a payload right after its frame header).
 fn readSliceTimed(conn: *Connection, r: *Io.Reader, buf: []u8, ms: u64) !void {
     if (r.bufferedLen() >= buf.len) return r.readSliceAll(buf);
+    if (conn.read_deadline) |rd| {
+        const budget_ns: i96 = if (ms > 0) @as(i96, ms) * std.time.ns_per_ms else 0;
+        return readSliceTimedTransport(conn, rd, r, buf, budget_ns);
+    }
     return runTimed(conn.io, ms, readSliceThunk, .{ r, buf });
 }
 
@@ -1614,6 +1729,9 @@ fn readSliceTimed(conn: *Connection, r: *Io.Reader, buf: []u8, ms: u64) !void {
 /// rounded up across frames.
 fn readSliceTimedNs(conn: *Connection, r: *Io.Reader, buf: []u8, ns: i96) !void {
     if (r.bufferedLen() >= buf.len) return r.readSliceAll(buf);
+    if (conn.read_deadline) |rd| {
+        return readSliceTimedTransport(conn, rd, r, buf, ns);
+    }
     return proto2.runTimedNs(conn.io, ns, readSliceThunk, .{ r, buf });
 }
 
@@ -1805,6 +1923,100 @@ fn idleWaitThunk(conn: *Connection, idle_timeout_ms: u64, allow_keepalive: bool)
     }
 }
 
+fn readIdleHeaderTransport(
+    conn: *Connection,
+    rd: ReadDeadline,
+    r: *Io.Reader,
+    hb: *[9]u8,
+    timeout_ms: u64,
+    allow_keepalive: bool,
+) !IdleHeaderResult {
+    const srv = conn.srv;
+    const cfg = srv.config;
+    const slice_ns = rd.effectivePollSliceNs();
+    const start_ns = Io.Timestamp.now(srv.io, .awake).nanoseconds;
+    const idle_ns: ?i96 = if (timeout_ms > 0)
+        @as(i96, timeout_ms) * std.time.ns_per_ms
+    else
+        null;
+    const ka_time_ns: ?i96 = if (allow_keepalive and cfg.keepalive_time_ms > 0)
+        @as(i96, cfg.keepalive_time_ms) * std.time.ns_per_ms
+    else
+        null;
+    const ka_to_ms: u64 = if (cfg.keepalive_timeout_ms > 0)
+        cfg.keepalive_timeout_ms
+    else if (cfg.keepalive_time_ms > 0)
+        @min(cfg.keepalive_time_ms, 20_000)
+    else
+        20_000;
+    const ka_timeout_ns: i96 = @as(i96, ka_to_ms) * std.time.ns_per_ms;
+
+    defer rd.set_deadline_ns(rd.ctx, 0);
+    while (true) {
+        if (broadcastIfStopped(srv)) return .stopped;
+        if (conn.closing.load(.acquire)) return error.WriteFailed;
+
+        const now0 = Io.Timestamp.now(srv.io, .awake).nanoseconds;
+        var deadline_ns: ?i96 = if (idle_ns) |ins| blk: {
+            const act_raw = conn.last_activity_ns.load(.acquire);
+            const anchor_ns: i96 = if (act_raw > 0) @as(i96, act_raw) else start_ns;
+            break :blk anchor_ns + ins;
+        } else null;
+        if (deadline_ns) |dl| {
+            if (now0 >= dl) {
+                if (conn.hasActiveNonPeerBlockedWork()) {
+                    deadline_ns = now0 + @min(idle_ns.?, slice_ns);
+                } else {
+                    return error.Timeout;
+                }
+            }
+        }
+
+        var next_ka_ns: ?i96 = null;
+        if (ka_time_ns) |kt| {
+            if (conn.ka_ping_outstanding.load(.acquire)) {
+                const ping_dl = @as(i96, conn.ka_ping_sent_ns.load(.acquire)) + ka_timeout_ns;
+                if (now0 >= ping_dl) return error.Timeout;
+                next_ka_ns = ping_dl;
+            } else {
+                const probe_dl = @as(i96, conn.last_rx_ns.load(.acquire)) + kt;
+                if (now0 >= probe_dl) {
+                    conn.ka_ping_sent_ns.store(clampAwakeNs64(now0), .release);
+                    conn.ka_ping_outstanding.store(true, .release);
+                    _ = conn.unacked_ka_pings.fetchAdd(1, .acq_rel);
+                    conn.cw.frame(.ping, 0, 0, &keepalive_ping_payload) catch return error.WriteFailed;
+                    const sent_ns = Io.Timestamp.now(srv.io, .awake).nanoseconds;
+                    conn.ka_ping_sent_ns.store(clampAwakeNs64(sent_ns), .release);
+                    next_ka_ns = sent_ns + ka_timeout_ns;
+                } else {
+                    next_ka_ns = probe_dl;
+                }
+            }
+        }
+
+        const earliest_dl: ?i96 = if (deadline_ns) |dl|
+            (if (next_ka_ns) |ka| @min(dl, ka) else dl)
+        else
+            next_ka_ns;
+
+        var wait_ns: i96 = slice_ns;
+        if (earliest_dl) |dl| {
+            const rem = dl - Io.Timestamp.now(srv.io, .awake).nanoseconds;
+            if (rem <= 0) continue;
+            wait_ns = @min(wait_ns, rem);
+        }
+
+        _ = rd.take_timeout(rd.ctx);
+        rd.set_deadline_ns(rd.ctx, @intCast(@min(wait_ns, @as(i96, std.math.maxInt(u64)))));
+        const n = proto2.readSome(r, hb[0..]) catch |err| {
+            if (err == error.ReadFailed and rd.take_timeout(rd.ctx)) continue;
+            return err;
+        };
+        if (n < hb.len) try readSliceTimed(conn, r, hb[n..], cfg.head_timeout_ms);
+        return .frame;
+    }
+}
+
 /// Reads the next 9-byte frame header while idle, racing `Server.stop_event`
 /// (with optional `idle_timeout_ms` and O(1) leader-elected `Server.stop` checks)
 /// so both `Server.requestStop()` and bare signal-safe `Server.stop.store(true)`
@@ -1825,6 +2037,9 @@ fn readIdleHeader(conn: *Connection, r: *Io.Reader, hb: *[9]u8, timeout_ms: u64,
         r.toss(got);
         try readSliceTimed(conn, r, hb[got..], conn.srv.config.head_timeout_ms);
         return .frame;
+    }
+    if (conn.read_deadline) |rd| {
+        return readIdleHeaderTransport(conn, rd, r, hb, timeout_ms, allow_keepalive);
     }
 
     var buf: [3]IdleReadOp = undefined;
@@ -1998,6 +2213,64 @@ fn drainTimerThunk(conn: *Connection) bool {
     return false;
 }
 
+fn drainPartialHeaderBudgetNs(conn: *Connection) !i96 {
+    const head_ns: ?i96 = if (conn.srv.config.head_timeout_ms > 0)
+        @as(i96, conn.srv.config.head_timeout_ms) * std.time.ns_per_ms
+    else
+        null;
+    conn.workers_mu.lockUncancelable(conn.io);
+    const drain_dl = nextDrainDeadlineNsLocked(conn);
+    conn.workers_mu.unlock(conn.io);
+    if (drain_dl) |dl| {
+        const rem = dl - Io.Timestamp.now(conn.io, .awake).nanoseconds;
+        if (rem <= 0) return error.Timeout;
+        return if (head_ns) |h| @min(h, rem) else rem;
+    }
+    return head_ns orelse 0;
+}
+
+fn readDrainHeaderTransport(conn: *Connection, rd: ReadDeadline, r: *Io.Reader, hb: *[9]u8) !bool {
+    const slice_ns = rd.effectivePollSliceNs();
+    const buffered = r.buffered();
+    if (buffered.len > 0) {
+        const got = @min(buffered.len, hb.len);
+        @memcpy(hb[0..got], buffered[0..got]);
+        r.toss(got);
+        if (got < hb.len) {
+            try readSliceTimedNs(conn, r, hb[got..], try drainPartialHeaderBudgetNs(conn));
+        }
+        return true;
+    }
+
+    defer rd.set_deadline_ns(rd.ctx, 0);
+    while (true) {
+        if (conn.closing.load(.acquire)) return error.WriteFailed;
+        conn.workers_mu.lockUncancelable(conn.io);
+        const done_now = conn.active_workers == 0;
+        const drain_dl = if (!done_now) nextDrainDeadlineNsLocked(conn) else null;
+        conn.workers_mu.unlock(conn.io);
+        if (done_now) return false;
+
+        var wait_ns: i96 = slice_ns;
+        if (drain_dl) |dl| {
+            const rem = dl - Io.Timestamp.now(conn.io, .awake).nanoseconds;
+            if (rem <= 0) return error.Timeout;
+            wait_ns = @min(wait_ns, rem);
+        }
+
+        _ = rd.take_timeout(rd.ctx);
+        rd.set_deadline_ns(rd.ctx, @intCast(@min(wait_ns, @as(i96, std.math.maxInt(u64)))));
+        const n = proto2.readSome(r, hb[0..]) catch |err| {
+            if (err == error.ReadFailed and rd.take_timeout(rd.ctx)) continue;
+            return err;
+        };
+        if (n < hb.len) {
+            try readSliceTimedNs(conn, r, hb[n..], try drainPartialHeaderBudgetNs(conn));
+        }
+        return true;
+    }
+}
+
 /// While draining, reads the next frame header so in-flight streams can still
 /// receive DATA/trailers/WINDOW_UPDATE/RST_STREAM, while exiting promptly the
 /// moment `active_workers` reaches 0 or `conn.closing` flips (write failure).
@@ -2025,6 +2298,9 @@ fn readDrainHeader(conn: *Connection, r: *Io.Reader, hb: *[9]u8) !bool {
     if (r.bufferedLen() >= hb.len) {
         try r.readSliceAll(hb);
         return true;
+    }
+    if (conn.read_deadline) |rd| {
+        return readDrainHeaderTransport(conn, rd, r, hb);
     }
 
     var buf: [3]DrainOp = undefined;
@@ -2136,11 +2412,54 @@ fn prefaceWaitThunk(srv: *Server) PrefaceWait {
     }
 }
 
+fn readPrefaceTransport(srv: *Server, rd: ReadDeadline, r: *Io.Reader, pf: *[preface.len]u8) !void {
+    const slice_ns = rd.effectivePollSliceNs();
+    const total_dl_ns: ?i96 = if (srv.config.head_timeout_ms > 0)
+        Io.Timestamp.now(srv.io, .awake).nanoseconds + @as(i96, srv.config.head_timeout_ms) * std.time.ns_per_ms
+    else
+        null;
+    defer rd.set_deadline_ns(rd.ctx, 0);
+    var got: usize = 0;
+    while (got < pf.len) {
+        if (broadcastIfStopped(srv)) return error.Stopped;
+        const avail = r.buffered();
+        if (avail.len > 0) {
+            const take = @min(avail.len, pf.len - got);
+            @memcpy(pf[got..][0..take], avail[0..take]);
+            r.toss(take);
+            got += take;
+            continue;
+        }
+        var wait_ns: i96 = slice_ns;
+        if (total_dl_ns) |dl| {
+            const rem = dl - Io.Timestamp.now(srv.io, .awake).nanoseconds;
+            if (rem <= 0) return error.Timeout;
+            wait_ns = @min(wait_ns, rem);
+        }
+        _ = rd.take_timeout(rd.ctx);
+        rd.set_deadline_ns(rd.ctx, @intCast(@min(wait_ns, @as(i96, std.math.maxInt(u64)))));
+        const n = proto2.readSome(r, pf[got..]) catch |err| {
+            if (err == error.ReadFailed and rd.take_timeout(rd.ctx)) {
+                if (broadcastIfStopped(srv)) return error.Stopped;
+                if (total_dl_ns) |dl| {
+                    if (Io.Timestamp.now(srv.io, .awake).nanoseconds >= dl) return error.Timeout;
+                }
+                continue;
+            }
+            return err;
+        };
+        got += n;
+    }
+}
+
 /// Reads the 24-byte HTTP/2 client connection preface bounded by `head_timeout_ms`
 /// while waking promptly on `Server.requestStop()` / `Server.stop`.
-fn readPreface(srv: *Server, r: *Io.Reader, pf: *[preface.len]u8) !void {
+fn readPreface(srv: *Server, read_deadline: ?ReadDeadline, r: *Io.Reader, pf: *[preface.len]u8) !void {
     if (broadcastIfStopped(srv)) return error.Stopped;
     if (r.bufferedLen() >= pf.len) return r.readSliceAll(pf);
+    if (read_deadline) |rd| {
+        return readPrefaceTransport(srv, rd, r, pf);
+    }
     var buf: [2]PrefaceOp = undefined;
     var sel = Io.Select(PrefaceOp).init(srv.io, &buf);
     errdefer while (sel.cancel()) |_| {};
@@ -2184,8 +2503,20 @@ fn readPreface(srv: *Server, r: *Io.Reader, pf: *[preface.len]u8) !void {
 
 /// Entry point: drive an HTTP/2 connection over `r`/`w` (any duplex transport).
 pub fn serveConn(srv: *Server, r: *Io.Reader, w: *Io.Writer, client_ip: ?[]const u8, scheme: []const u8) void {
+    serveConnWithOptions(srv, r, w, .{
+        .client_ip = client_ip,
+        .scheme = scheme,
+    });
+}
+
+/// Entry point with per-connection options: supplies per-connection
+/// `conn_userdata` (forwarded onto `Context.conn_userdata`), optional
+/// transport-managed `ReadDeadline` hooks for readers outside `std.Io`
+/// cancellation (e.g. BoringSSL/OpenSSL C `poll()` shims), and an optional
+/// per-connection `write_timeout_ms` override.
+pub fn serveConnWithOptions(srv: *Server, r: *Io.Reader, w: *Io.Writer, opts: ConnOptions) void {
     var pf: [preface.len]u8 = undefined;
-    readPreface(srv, r, &pf) catch return;
+    readPreface(srv, opts.read_deadline, r, &pf) catch return;
     if (!std.mem.eql(u8, &pf, preface)) {
         log.warn("bad HTTP/2 preface", .{});
         return;
@@ -2204,12 +2535,14 @@ pub fn serveConn(srv: *Server, r: *Io.Reader, w: *Io.Writer, client_ip: ?[]const
             .io = srv.io,
             .w = w,
             .gpa = srv.gpa,
-            .write_timeout_ms = srv.config.write_timeout_ms,
+            .write_timeout_ms = opts.write_timeout_ms orelse srv.config.write_timeout_ms,
             .enc = hpack.EncoderContext.initWithMaxSize(srv.config.max_encoder_table_size),
         },
         .decoder = dec,
-        .client_ip = client_ip,
-        .scheme = scheme,
+        .client_ip = opts.client_ip,
+        .scheme = opts.scheme,
+        .conn_userdata = opts.conn_userdata,
+        .read_deadline = opts.read_deadline,
         .last_activity_ns = .init(init_now_ns),
         .last_rx_ns = .init(if (srv.config.keepalive_time_ms > 0) init_now_ns else 0),
     };
@@ -3803,6 +4136,9 @@ fn runStream(st: *H2Stream) void {
         conn.recycleStream(st);
         conn.workers_mu.lockUncancelable(conn.io);
         conn.active_workers -= 1;
+        if (conn.active_workers == 0 and conn.drain_started_ns != null) {
+            if (conn.read_deadline) |rd| rd.wakeRead();
+        }
         conn.workers_cond.broadcast(conn.io);
         conn.drain_wake.set(conn.io);
         conn.workers_mu.unlock(conn.io);
@@ -3821,6 +4157,7 @@ fn runStream(st: *H2Stream) void {
         .arena = st.arena(),
         .io = conn.io,
         .userdata = conn.srv.userdata,
+        .conn_userdata = conn.conn_userdata,
         .body_reader = st.bodyReader(),
         .has_body = st.has_body,
         .client_ip = conn.client_ip,
@@ -12123,4 +12460,716 @@ test "RFC 9113 §5.1.1: HEADERS on never-opened smaller stream ID is GOAWAY(PROT
         try testing.expectEqual(@as(u31, 5), @as(u31, @truncate(std.mem.readInt(u32, goaway.payload[0..4], .big))));
         try testing.expectEqual(@backingInt(ErrorCode.protocol_error), std.mem.readInt(u32, goaway.payload[4..8], .big));
     }
+}
+
+/// Non-blocking C `poll()` + `read()` transport reader modeled after BoringSSL /
+/// OpenSSL C TLS shims whose blocking waits live outside `std.Io` cancellation.
+/// Supports millisecond-rounded relative deadlines (matching C `poll(2)`),
+/// optional wakeup pipe (`wake_read`), and fatal-error injection.
+const PollDeadlineReader = struct {
+    io: Io,
+    fd: std.posix.fd_t,
+    wake_r: std.posix.fd_t = -1,
+    wake_w: std.posix.fd_t = -1,
+    deadline_ns: ?i96 = null,
+    timed_out: bool = false,
+    inject_fatal: std.atomic.Value(bool) = .init(false),
+    last_armed_ns: u64 = std.math.maxInt(u64),
+    interface: Io.Reader,
+
+    fn init(io: Io, fd: std.posix.fd_t, buf: []u8, with_wake_pipe: bool) !PollDeadlineReader {
+        // Put socket in non-blocking mode so `read(2)` never blocks past `poll()`.
+        const flags = std.c.fcntl(fd, std.posix.F.GETFL, @as(c_int, 0));
+        if (flags < 0) return error.FcntlFailed;
+        const o_nonblock: c_int = @bitCast(std.posix.O{ .NONBLOCK = true });
+        if (std.c.fcntl(fd, std.posix.F.SETFL, flags | o_nonblock) < 0) return error.FcntlFailed;
+
+        var wr: std.posix.fd_t = -1;
+        var ww: std.posix.fd_t = -1;
+        if (with_wake_pipe) {
+            var p: [2]c_int = undefined;
+            if (std.c.pipe(&p) != 0) return error.PipeFailed;
+            for (p) |pfd| {
+                const pf = std.c.fcntl(pfd, std.posix.F.GETFL, @as(c_int, 0));
+                if (pf >= 0) _ = std.c.fcntl(pfd, std.posix.F.SETFL, pf | o_nonblock);
+            }
+            wr = p[0];
+            ww = p[1];
+        }
+        return .{
+            .io = io,
+            .fd = fd,
+            .wake_r = wr,
+            .wake_w = ww,
+            .interface = .{
+                .vtable = &.{ .stream = streamImpl },
+                .buffer = buf,
+                .seek = 0,
+                .end = 0,
+            },
+        };
+    }
+
+    fn deinit(self: *PollDeadlineReader) void {
+        if (self.wake_r >= 0) _ = c.close(self.wake_r);
+        if (self.wake_w >= 0) _ = c.close(self.wake_w);
+        self.wake_r = -1;
+        self.wake_w = -1;
+    }
+
+    fn hooks(self: *PollDeadlineReader, poll_slice_ms: u64) ReadDeadline {
+        return .{
+            .ctx = self,
+            .set_deadline_ns = setDeadlineNs,
+            .take_timeout = takeTimeout,
+            .wake_read = if (self.wake_w >= 0) wakeRead else null,
+            .poll_slice_ms = poll_slice_ms,
+        };
+    }
+
+    fn setDeadlineNs(raw: *anyopaque, duration_ns: u64) void {
+        const self: *PollDeadlineReader = @ptrCast(@alignCast(raw));
+        self.last_armed_ns = duration_ns;
+        if (duration_ns == 0) {
+            self.deadline_ns = null;
+            return;
+        }
+        // Round up to >= 1ms like a millisecond-resolution C poll() transport.
+        const ms = std.math.divCeil(u64, duration_ns, std.time.ns_per_ms) catch std.math.maxInt(u64);
+        const now = Io.Timestamp.now(self.io, .awake).nanoseconds;
+        self.deadline_ns = now + @as(i96, ms) * std.time.ns_per_ms;
+    }
+
+    fn takeTimeout(raw: *anyopaque) bool {
+        const self: *PollDeadlineReader = @ptrCast(@alignCast(raw));
+        const was = self.timed_out;
+        self.timed_out = false;
+        return was;
+    }
+
+    fn wakeRead(raw: *anyopaque) void {
+        const self: *PollDeadlineReader = @ptrCast(@alignCast(raw));
+        if (self.wake_w >= 0) {
+            const b = [1]u8{1};
+            _ = std.c.write(self.wake_w, &b, 1);
+        }
+    }
+
+    fn drainWakePipe(self: *PollDeadlineReader) void {
+        if (self.wake_r < 0) return;
+        var tmp: [16]u8 = undefined;
+        while (std.c.read(self.wake_r, &tmp, tmp.len) > 0) {}
+    }
+
+    fn streamImpl(io_r: *Io.Reader, io_w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
+        const self: *PollDeadlineReader = @alignCast(@fieldParentPtr("interface", io_r));
+        if (self.inject_fatal.load(.acquire)) return error.ReadFailed;
+        const dest = limit.slice(try io_w.writableSliceGreedy(1));
+        if (dest.len == 0) return 0;
+
+        while (true) {
+            if (self.inject_fatal.load(.acquire)) return error.ReadFailed;
+            const n = std.c.read(self.fd, dest.ptr, dest.len);
+            if (n > 0) {
+                io_w.advance(@intCast(n));
+                return @intCast(n);
+            }
+            if (n == 0) return error.EndOfStream;
+            const eno: std.posix.E = @enumFromInt(std.c._errno().*);
+            if (eno == .INTR) continue;
+            if (eno != .AGAIN) return error.ReadFailed;
+
+            var timeout_ms: c_int = -1;
+            if (self.deadline_ns) |dl| {
+                const rem_ns = dl - Io.Timestamp.now(self.io, .awake).nanoseconds;
+                if (rem_ns <= 0) {
+                    self.timed_out = true;
+                    return error.ReadFailed;
+                }
+                const rem_ms = std.math.divCeil(u64, @intCast(rem_ns), std.time.ns_per_ms) catch std.math.maxInt(u64);
+                timeout_ms = @intCast(@min(rem_ms, @as(u64, std.math.maxInt(c_int))));
+            }
+            var pfds: [2]std.posix.pollfd = .{
+                .{ .fd = self.fd, .events = std.posix.POLL.IN, .revents = 0 },
+                .{ .fd = self.wake_r, .events = std.posix.POLL.IN, .revents = 0 },
+            };
+            const nfds: std.posix.nfds_t = if (self.wake_r >= 0) 2 else 1;
+            const rc = std.c.poll(&pfds, nfds, timeout_ms);
+            if (rc < 0) {
+                const poll_eno: std.posix.E = @enumFromInt(std.c._errno().*);
+                if (poll_eno == .INTR) continue;
+                return error.ReadFailed;
+            }
+            if (rc == 0) {
+                self.timed_out = true;
+                return error.ReadFailed;
+            }
+            if (nfds == 2 and (pfds[1].revents & std.posix.POLL.IN) != 0) {
+                self.drainWakePipe();
+                self.timed_out = true;
+                return error.ReadFailed;
+            }
+            if ((pfds[0].revents & std.posix.POLL.NVAL) != 0) return error.ReadFailed;
+        }
+    }
+};
+
+test "serveConnWithOptions: isolates per-connection conn_userdata on shared Server with ReadDeadline" {
+    const SharedState = struct { tag: []const u8 };
+    const PerConnState = struct { fp: u64 };
+    const Handler = struct {
+        fn handle(ctx: *types.Context) anyerror!void {
+            const shared: *const SharedState = @ptrCast(@alignCast(ctx.userdata.?));
+            const per_conn: *const PerConnState = @ptrCast(@alignCast(ctx.conn_userdata.?));
+            var buf: [64]u8 = undefined;
+            const body = try std.fmt.bufPrint(&buf, "{s}:{x}", .{ shared.tag, per_conn.fp });
+            try ctx.res.send(200, "text/plain", body);
+        }
+    };
+
+    var shared: SharedState = .{ .tag = "edge" };
+    var srv: Server = .{
+        .io = testing.io,
+        .gpa = testing.allocator,
+        .handler = Handler.handle,
+        .userdata = &shared,
+        .config = .{ .head_timeout_ms = 2_000, .idle_timeout_ms = 2_000 },
+    };
+
+    const Runner = struct {
+        fn run(s: *Server, fd: std.posix.fd_t, per: *PerConnState, final_armed: *u64) void {
+            defer _ = c.close(fd);
+            var rbuf: [4096]u8 = undefined;
+            var wbuf: [4096]u8 = undefined;
+            var pr = PollDeadlineReader.init(s.io, fd, &rbuf, false) catch return;
+            defer pr.deinit();
+            var sw = peerStream(fd).writer(s.io, &wbuf);
+            serveConnWithOptions(s, &pr.interface, &sw.interface, .{
+                .client_ip = "198.51.100.7",
+                .scheme = "https",
+                .conn_userdata = per,
+                .read_deadline = pr.hooks(20),
+                .write_timeout_ms = 0,
+            });
+            final_armed.* = pr.last_armed_ns;
+        }
+    };
+
+    var per1: PerConnState = .{ .fp = 0x1111_2222 };
+    var per2: PerConnState = .{ .fp = 0xaaaa_bbbb };
+    var armed1: u64 = 999;
+    var armed2: u64 = 999;
+
+    const fds1 = try newSocketPair();
+    const fds2 = try newSocketPair();
+    const th1 = try std.Thread.spawn(.{}, Runner.run, .{ &srv, fds1[0], &per1, &armed1 });
+    const th2 = try std.Thread.spawn(.{}, Runner.run, .{ &srv, fds2[0], &per2, &armed2 });
+
+    const expectReply = struct {
+        fn check(fd: std.posix.fd_t, want: []const u8) !void {
+            defer _ = c.close(fd);
+            var rbuf: [4096]u8 = undefined;
+            var wbuf: [4096]u8 = undefined;
+            var r = peerStream(fd).reader(testing.io, &rbuf);
+            var w = peerStream(fd).writer(testing.io, &wbuf);
+            try rawHandshake(&r.interface, &w.interface);
+            try writeFrame(&w.interface, .headers, flag_end_headers | flag_end_stream, 1, &trailers_req_block);
+            var body: std.ArrayList(u8) = .empty;
+            defer body.deinit(testing.allocator);
+            while (true) {
+                var f = try readFrameAlloc(testing.allocator, &r.interface);
+                defer f.deinit(testing.allocator);
+                if (f.header.sid != 1) continue;
+                if (f.header.ftype == .data) try body.appendSlice(testing.allocator, f.payload);
+                if ((f.header.flags & flag_end_stream) != 0) break;
+            }
+            try testing.expectEqualStrings(want, body.items);
+        }
+    }.check;
+
+    try expectReply(fds1[1], "edge:11112222");
+    try expectReply(fds2[1], "edge:aaaabbbb");
+    th1.join();
+    th2.join();
+    // Deadline must be cleared (0) before serveConnWithOptions returns.
+    try testing.expectEqual(@as(u64, 0), armed1);
+    try testing.expectEqual(@as(u64, 0), armed2);
+}
+
+test "serveConnWithOptions: ReadDeadline enforces whole-slice anti-slowloris deadlines on preface, header, payload, and CONTINUATION" {
+    const Runner = struct {
+        fn run(s: *Server, fd: std.posix.fd_t, done: *std.atomic.Value(bool)) void {
+            defer done.store(true, .release);
+            defer _ = c.close(fd);
+            var rbuf: [4096]u8 = undefined;
+            var wbuf: [4096]u8 = undefined;
+            var pr = PollDeadlineReader.init(s.io, fd, &rbuf, false) catch return;
+            defer pr.deinit();
+            var sw = peerStream(fd).writer(s.io, &wbuf);
+            serveConnWithOptions(s, &pr.interface, &sw.interface, .{
+                .scheme = "https",
+                .read_deadline = pr.hooks(20),
+                .write_timeout_ms = 0,
+            });
+        }
+    };
+
+    const budget_ms: u64 = 120;
+    const step_ns: i96 = 35 * std.time.ns_per_ms;
+
+    // 1. Preface 1-byte trickle: 24 * 35ms = 840ms >> 120ms budget. Must abort before byte 24.
+    {
+        const fds = try newSocketPair();
+        defer _ = c.close(fds[1]);
+        var srv: Server = .{
+            .io = testing.io,
+            .gpa = testing.allocator,
+            .handler = h2TestHandler,
+            .config = .{ .head_timeout_ms = budget_ms, .idle_timeout_ms = 5_000 },
+        };
+        var done: std.atomic.Value(bool) = .init(false);
+        const th = try std.Thread.spawn(.{}, Runner.run, .{ &srv, fds[0], &done });
+
+        var sent: usize = 0;
+        for (preface) |b| {
+            if (done.load(.acquire)) break;
+            const one = [1]u8{b};
+            if (std.c.write(fds[1], &one, 1) <= 0) break;
+            sent += 1;
+            Io.sleep(testing.io, .{ .nanoseconds = step_ns }, .awake) catch {};
+        }
+        th.join();
+        try testing.expect(sent < preface.len);
+    }
+
+    // 2. Partial 9-byte frame header trickle after handshake.
+    {
+        const fds = try newSocketPair();
+        defer _ = c.close(fds[1]);
+        var srv: Server = .{
+            .io = testing.io,
+            .gpa = testing.allocator,
+            .handler = h2TestHandler,
+            .config = .{ .head_timeout_ms = budget_ms, .idle_timeout_ms = 5_000 },
+        };
+        var done: std.atomic.Value(bool) = .init(false);
+        const th = try std.Thread.spawn(.{}, Runner.run, .{ &srv, fds[0], &done });
+
+        var rbuf: [4096]u8 = undefined;
+        var wbuf: [4096]u8 = undefined;
+        var r = peerStream(fds[1]).reader(testing.io, &rbuf);
+        var w = peerStream(fds[1]).writer(testing.io, &wbuf);
+        try rawHandshake(&r.interface, &w.interface);
+
+        const hdr = [9]u8{ 0, 0, 8, @intFromEnum(FrameType.ping), 0, 0, 0, 0, 0 };
+        var sent: usize = 0;
+        for (hdr) |b| {
+            if (done.load(.acquire)) break;
+            const one = [1]u8{b};
+            if (std.c.write(fds[1], &one, 1) <= 0) break;
+            sent += 1;
+            Io.sleep(testing.io, .{ .nanoseconds = step_ns }, .awake) catch {};
+        }
+        th.join();
+        try testing.expect(sent < hdr.len);
+    }
+
+    // 3. Declared frame payload 1-byte trickle (24B payload announced on stream 1 HEADERS).
+    {
+        const fds = try newSocketPair();
+        defer _ = c.close(fds[1]);
+        var srv: Server = .{
+            .io = testing.io,
+            .gpa = testing.allocator,
+            .handler = h2TestHandler,
+            .config = .{ .head_timeout_ms = budget_ms, .idle_timeout_ms = 5_000 },
+        };
+        var done: std.atomic.Value(bool) = .init(false);
+        const th = try std.Thread.spawn(.{}, Runner.run, .{ &srv, fds[0], &done });
+
+        var rbuf: [4096]u8 = undefined;
+        var wbuf: [4096]u8 = undefined;
+        var r = peerStream(fds[1]).reader(testing.io, &rbuf);
+        var w = peerStream(fds[1]).writer(testing.io, &wbuf);
+        try rawHandshake(&r.interface, &w.interface);
+
+        var hdr: [9]u8 = .{ 0, 0, 24, @intFromEnum(FrameType.headers), flag_end_headers | flag_end_stream, 0, 0, 0, 1 };
+        try w.interface.writeAll(&hdr);
+        try w.interface.flush();
+
+        var sent: usize = 0;
+        while (sent < 24) : (sent += 1) {
+            if (done.load(.acquire)) break;
+            const one = [1]u8{0x82};
+            if (std.c.write(fds[1], &one, 1) <= 0) break;
+            Io.sleep(testing.io, .{ .nanoseconds = step_ns }, .awake) catch {};
+        }
+        th.join();
+        try testing.expect(sent < 24);
+    }
+
+    // 4. Stalled CONTINUATION sequence exceeds head_timeout_ms.
+    {
+        const fds = try newSocketPair();
+        defer _ = c.close(fds[1]);
+        var srv: Server = .{
+            .io = testing.io,
+            .gpa = testing.allocator,
+            .handler = h2TestHandler,
+            .config = .{ .head_timeout_ms = budget_ms, .idle_timeout_ms = 5_000 },
+        };
+        var done: std.atomic.Value(bool) = .init(false);
+        const th = try std.Thread.spawn(.{}, Runner.run, .{ &srv, fds[0], &done });
+
+        var rbuf: [4096]u8 = undefined;
+        var wbuf: [4096]u8 = undefined;
+        var r = peerStream(fds[1]).reader(testing.io, &rbuf);
+        var w = peerStream(fds[1]).writer(testing.io, &wbuf);
+        try rawHandshake(&r.interface, &w.interface);
+
+        // HEADERS without END_HEADERS, then go silent -> CONTINUATION wait must time out.
+        const t0 = Io.Timestamp.now(testing.io, .awake).nanoseconds;
+        try writeFrame(&w.interface, .headers, flag_end_stream, 1, &trailers_req_block);
+        th.join();
+        const elapsed_ms = @divTrunc(Io.Timestamp.now(testing.io, .awake).nanoseconds - t0, std.time.ns_per_ms);
+        try testing.expect(elapsed_ms < 2_000);
+    }
+}
+
+test "serveConnWithOptions: ReadDeadline wakes promptly on Server.requestStop() during preface and idle" {
+    const Runner = struct {
+        fn run(s: *Server, fd: std.posix.fd_t) void {
+            defer _ = c.close(fd);
+            var rbuf: [4096]u8 = undefined;
+            var wbuf: [4096]u8 = undefined;
+            var pr = PollDeadlineReader.init(s.io, fd, &rbuf, false) catch return;
+            defer pr.deinit();
+            var sw = peerStream(fd).writer(s.io, &wbuf);
+            serveConnWithOptions(s, &pr.interface, &sw.interface, .{
+                .scheme = "https",
+                .read_deadline = pr.hooks(20),
+                .write_timeout_ms = 0,
+            });
+        }
+    };
+
+    var srv: Server = .{
+        .io = testing.io,
+        .gpa = testing.allocator,
+        .handler = h2TestHandler,
+        .config = .{ .head_timeout_ms = 60_000, .idle_timeout_ms = 60_000 },
+    };
+
+    // Connection 1: silent pre-preface.
+    const fds_pre = try newSocketPair();
+    defer _ = c.close(fds_pre[1]);
+    const th_pre = try std.Thread.spawn(.{}, Runner.run, .{ &srv, fds_pre[0] });
+
+    // Connection 2: completed handshake, parked idle.
+    const fds_idle = try newSocketPair();
+    defer _ = c.close(fds_idle[1]);
+    const th_idle = try std.Thread.spawn(.{}, Runner.run, .{ &srv, fds_idle[0] });
+
+    var rbuf: [4096]u8 = undefined;
+    var wbuf: [4096]u8 = undefined;
+    var r = peerStream(fds_idle[1]).reader(testing.io, &rbuf);
+    var w = peerStream(fds_idle[1]).writer(testing.io, &wbuf);
+    try rawHandshake(&r.interface, &w.interface);
+
+    // Let both connections settle into their wait loops, then stop the server.
+    Io.sleep(testing.io, .{ .nanoseconds = 40 * std.time.ns_per_ms }, .awake) catch {};
+    const t0 = Io.Timestamp.now(testing.io, .awake).nanoseconds;
+    srv.requestStop();
+
+    var goaway = try readFrameOfType(testing.allocator, &r.interface, .goaway);
+    defer goaway.deinit(testing.allocator);
+    try testing.expectEqual(@backingInt(ErrorCode.no_error), std.mem.readInt(u32, goaway.payload[4..8], .big));
+
+    th_pre.join();
+    th_idle.join();
+    const elapsed_ms = @divTrunc(Io.Timestamp.now(testing.io, .awake).nanoseconds - t0, std.time.ns_per_ms);
+    try testing.expect(elapsed_ms < 2_000);
+}
+
+test "serveConnWithOptions: ReadDeadline drives active server keepalive PING and closes on silent peer" {
+    const Runner = struct {
+        fn run(s: *Server, fd: std.posix.fd_t) void {
+            defer _ = c.close(fd);
+            var rbuf: [4096]u8 = undefined;
+            var wbuf: [4096]u8 = undefined;
+            var pr = PollDeadlineReader.init(s.io, fd, &rbuf, false) catch return;
+            defer pr.deinit();
+            var sw = peerStream(fd).writer(s.io, &wbuf);
+            serveConnWithOptions(s, &pr.interface, &sw.interface, .{
+                .scheme = "https",
+                .read_deadline = pr.hooks(15),
+                .write_timeout_ms = 0,
+            });
+        }
+    };
+
+    const fds = try newSocketPair();
+    defer _ = c.close(fds[1]);
+    var srv: Server = .{
+        .io = testing.io,
+        .gpa = testing.allocator,
+        .handler = h2TestHandler,
+        .config = .{
+            .head_timeout_ms = 5_000,
+            .idle_timeout_ms = 60_000,
+            .keepalive_time_ms = 60,
+            .keepalive_timeout_ms = 90,
+        },
+    };
+    const th = try std.Thread.spawn(.{}, Runner.run, .{ &srv, fds[0] });
+
+    var rbuf: [4096]u8 = undefined;
+    var wbuf: [4096]u8 = undefined;
+    var r = peerStream(fds[1]).reader(testing.io, &rbuf);
+    var w = peerStream(fds[1]).writer(testing.io, &wbuf);
+    try rawHandshake(&r.interface, &w.interface);
+
+    // 1. Expect server-initiated keepalive PING; answer with PING(ACK).
+    var ping = try readFrameOfType(testing.allocator, &r.interface, .ping);
+    defer ping.deinit(testing.allocator);
+    try testing.expectEqual(@as(u8, 0), ping.header.flags & flag_ack);
+    try writeFrame(&w.interface, .ping, flag_ack, 0, ping.payload);
+
+    // 2. Connection stays healthy and serves a request after ACK.
+    try writeFrame(&w.interface, .headers, flag_end_headers | flag_end_stream, 1, &trailers_req_block);
+    while (true) {
+        var f = try readFrameAlloc(testing.allocator, &r.interface);
+        const es = f.header.sid == 1 and (f.header.flags & flag_end_stream) != 0;
+        f.deinit(testing.allocator);
+        if (es) break;
+    }
+
+    // 3. Now ignore the next keepalive PING -> server closes connection promptly.
+    const t0 = Io.Timestamp.now(testing.io, .awake).nanoseconds;
+    var ping2 = try readFrameOfType(testing.allocator, &r.interface, .ping);
+    ping2.deinit(testing.allocator);
+    th.join();
+    const elapsed_ms = @divTrunc(Io.Timestamp.now(testing.io, .awake).nanoseconds - t0, std.time.ns_per_ms);
+    try testing.expect(elapsed_ms < 2_000);
+}
+
+test "serveConnWithOptions: wake_read unblocks graceful drain and write-abort immediately without waiting for poll_slice_ms" {
+    // 1. Graceful drain: client sends GOAWAY(NO_ERROR) while a handler is in flight.
+    //    `poll_slice_ms = 10_000` proves wakeup comes from `wake_read`, not slice expiry.
+    {
+        const SlowState = struct {
+            started: Io.Event = .unset,
+            release: Io.Event = .unset,
+        };
+        const Handler = struct {
+            fn handle(ctx: *types.Context) anyerror!void {
+                const st: *SlowState = @ptrCast(@alignCast(ctx.userdata.?));
+                st.started.set(ctx.io);
+                st.release.waitUncancelable(ctx.io);
+                try ctx.res.send(200, "text/plain", "drained");
+            }
+        };
+        const Runner = struct {
+            fn run(s: *Server, fd: std.posix.fd_t) void {
+                defer _ = c.close(fd);
+                var rbuf: [4096]u8 = undefined;
+                var wbuf: [4096]u8 = undefined;
+                var pr = PollDeadlineReader.init(s.io, fd, &rbuf, true) catch return;
+                defer pr.deinit();
+                var sw = peerStream(fd).writer(s.io, &wbuf);
+                serveConnWithOptions(s, &pr.interface, &sw.interface, .{
+                    .scheme = "https",
+                    .read_deadline = pr.hooks(10_000),
+                    .write_timeout_ms = 0,
+                });
+            }
+        };
+
+        var state: SlowState = .{};
+        var srv: Server = .{
+            .io = testing.io,
+            .gpa = testing.allocator,
+            .handler = Handler.handle,
+            .userdata = &state,
+            .config = .{ .head_timeout_ms = 10_000, .idle_timeout_ms = 10_000, .drain_timeout_ms = 10_000 },
+        };
+        const fds = try newSocketPair();
+        defer _ = c.close(fds[1]);
+        const th = try std.Thread.spawn(.{}, Runner.run, .{ &srv, fds[0] });
+
+        var rbuf: [4096]u8 = undefined;
+        var wbuf: [4096]u8 = undefined;
+        var r = peerStream(fds[1]).reader(testing.io, &rbuf);
+        var w = peerStream(fds[1]).writer(testing.io, &wbuf);
+        try rawHandshake(&r.interface, &w.interface);
+
+        try writeFrame(&w.interface, .headers, flag_end_headers | flag_end_stream, 1, &trailers_req_block);
+        state.started.waitUncancelable(testing.io);
+
+        // Peer initiates graceful GOAWAY(NO_ERROR) -> server enters draining read loop.
+        var gp: [8]u8 = @splat(0);
+        try writeFrame(&w.interface, .goaway, 0, 0, &gp);
+        Io.sleep(testing.io, .{ .nanoseconds = 30 * std.time.ns_per_ms }, .awake) catch {};
+
+        const t0 = Io.Timestamp.now(testing.io, .awake).nanoseconds;
+        state.release.set(testing.io);
+        // Drain response on stream 1; server must exit immediately via wake_read (not 10s!).
+        while (true) {
+            var f = try readFrameAlloc(testing.allocator, &r.interface);
+            const es = f.header.sid == 1 and (f.header.flags & flag_end_stream) != 0;
+            f.deinit(testing.allocator);
+            if (es) break;
+        }
+        th.join();
+        const elapsed_ms = @divTrunc(Io.Timestamp.now(testing.io, .awake).nanoseconds - t0, std.time.ns_per_ms);
+        try testing.expect(elapsed_ms < 2_000);
+    }
+
+    // 2. Write abort: failing writer triggers `noteWriteFailure` -> `wake_read`
+    //    unblocks `readIdleHeaderTransport` immediately despite `poll_slice_ms = 10_000`.
+    {
+        const FailWriter = struct {
+            fail_now: std.atomic.Value(bool) = .init(false),
+            inner: *Io.Writer,
+            interface: Io.Writer,
+
+            fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
+                const self: *@This() = @alignCast(@fieldParentPtr("interface", w));
+                if (self.fail_now.load(.acquire)) return error.WriteFailed;
+                if (w.end > 0) {
+                    try self.inner.writeAll(w.buffer[0..w.end]);
+                    w.end = 0;
+                }
+                var n: usize = 0;
+                if (data.len > 0) {
+                    for (data[0 .. data.len - 1]) |d| {
+                        try self.inner.writeAll(d);
+                        n += d.len;
+                    }
+                    const last = data[data.len - 1];
+                    for (0..splat) |_| {
+                        try self.inner.writeAll(last);
+                        n += last.len;
+                    }
+                }
+                try self.inner.flush();
+                return n;
+            }
+        };
+        const AbortState = struct {
+            trigger: Io.Event = .unset,
+            fw: *FailWriter = undefined,
+        };
+        const Handler = struct {
+            fn handle(ctx: *types.Context) anyerror!void {
+                const st: *AbortState = @ptrCast(@alignCast(ctx.userdata.?));
+                st.trigger.waitUncancelable(ctx.io);
+                st.fw.fail_now.store(true, .release);
+                try ctx.res.send(200, "text/plain", "boom");
+            }
+        };
+        const Runner = struct {
+            fn run(s: *Server, fd: std.posix.fd_t, st: *AbortState) void {
+                defer _ = c.close(fd);
+                var rbuf: [4096]u8 = undefined;
+                var raw_wbuf: [4096]u8 = undefined;
+                var fw_buf: [4096]u8 = undefined;
+                var pr = PollDeadlineReader.init(s.io, fd, &rbuf, true) catch return;
+                defer pr.deinit();
+                var raw_sw = peerStream(fd).writer(s.io, &raw_wbuf);
+                var fw = FailWriter{
+                    .inner = &raw_sw.interface,
+                    .interface = .{
+                        .vtable = &.{ .drain = FailWriter.drain },
+                        .buffer = &fw_buf,
+                        .end = 0,
+                    },
+                };
+                st.fw = &fw;
+                serveConnWithOptions(s, &pr.interface, &fw.interface, .{
+                    .scheme = "https",
+                    .read_deadline = pr.hooks(10_000),
+                    .write_timeout_ms = 0,
+                });
+            }
+        };
+
+        var state: AbortState = .{};
+        var srv: Server = .{
+            .io = testing.io,
+            .gpa = testing.allocator,
+            .handler = Handler.handle,
+            .userdata = &state,
+            .config = .{ .head_timeout_ms = 10_000, .idle_timeout_ms = 10_000 },
+        };
+        const fds = try newSocketPair();
+        defer _ = c.close(fds[1]);
+        const th = try std.Thread.spawn(.{}, Runner.run, .{ &srv, fds[0], &state });
+
+        var rbuf: [4096]u8 = undefined;
+        var wbuf: [4096]u8 = undefined;
+        var r = peerStream(fds[1]).reader(testing.io, &rbuf);
+        var w = peerStream(fds[1]).writer(testing.io, &wbuf);
+        try rawHandshake(&r.interface, &w.interface);
+
+        try writeFrame(&w.interface, .headers, flag_end_headers | flag_end_stream, 1, &trailers_req_block);
+        Io.sleep(testing.io, .{ .nanoseconds = 30 * std.time.ns_per_ms }, .awake) catch {};
+
+        const t0 = Io.Timestamp.now(testing.io, .awake).nanoseconds;
+        state.trigger.set(testing.io);
+        th.join();
+        const elapsed_ms = @divTrunc(Io.Timestamp.now(testing.io, .awake).nanoseconds - t0, std.time.ns_per_ms);
+        try testing.expect(elapsed_ms < 2_000);
+    }
+}
+
+test "serveConnWithOptions: fatal ReadFailed with take_timeout == false tears down immediately instead of retrying" {
+    const State = struct {
+        pr: ?*PollDeadlineReader = null,
+        ready: Io.Event = .unset,
+    };
+    const Runner = struct {
+        fn run(s: *Server, fd: std.posix.fd_t, st: *State) void {
+            defer _ = c.close(fd);
+            var rbuf: [4096]u8 = undefined;
+            var wbuf: [4096]u8 = undefined;
+            var pr = PollDeadlineReader.init(s.io, fd, &rbuf, true) catch return;
+            defer pr.deinit();
+            st.pr = &pr;
+            st.ready.set(s.io);
+            var sw = peerStream(fd).writer(s.io, &wbuf);
+            serveConnWithOptions(s, &pr.interface, &sw.interface, .{
+                .scheme = "https",
+                .read_deadline = pr.hooks(20),
+                .write_timeout_ms = 0,
+            });
+        }
+    };
+
+    var st: State = .{};
+    var srv: Server = .{
+        .io = testing.io,
+        .gpa = testing.allocator,
+        .handler = h2TestHandler,
+        .config = .{ .head_timeout_ms = 10_000, .idle_timeout_ms = 60_000 },
+    };
+    const fds = try newSocketPair();
+    defer _ = c.close(fds[1]);
+    const th = try std.Thread.spawn(.{}, Runner.run, .{ &srv, fds[0], &st });
+
+    var rbuf: [4096]u8 = undefined;
+    var wbuf: [4096]u8 = undefined;
+    var r = peerStream(fds[1]).reader(testing.io, &rbuf);
+    var w = peerStream(fds[1]).writer(testing.io, &wbuf);
+    try rawHandshake(&r.interface, &w.interface);
+
+    st.ready.waitUncancelable(testing.io);
+    Io.sleep(testing.io, .{ .nanoseconds = 30 * std.time.ns_per_ms }, .awake) catch {};
+    const t0 = Io.Timestamp.now(testing.io, .awake).nanoseconds;
+    // Inject a genuine ReadFailed (take_timeout stays false) and wake the poll.
+    st.pr.?.inject_fatal.store(true, .release);
+    PollDeadlineReader.wakeRead(st.pr.?);
+    th.join();
+    const elapsed_ms = @divTrunc(Io.Timestamp.now(testing.io, .awake).nanoseconds - t0, std.time.ns_per_ms);
+    try testing.expect(elapsed_ms < 2_000);
 }

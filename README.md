@@ -69,6 +69,18 @@ var srv: h2.Server = .{
 // Call per accepted connection (e.g. after TLS ALPN negotiates "h2"):
 h2.serveConn(&srv, &reader, &writer, client_ip, "https");
 
+// Or supply per-connection context (`ctx.conn_userdata`), transport-managed
+// read deadlines (`h2.ReadDeadline` for C TLS shims such as BoringSSL/OpenSSL
+// using non-blocking `poll()` outside `std.Io` cancellation), and an optional
+// per-connection `write_timeout_ms` override:
+h2.serveConnWithOptions(&srv, &reader, &writer, .{
+    .client_ip = client_ip,
+    .scheme = "https",
+    .conn_userdata = per_conn_ctx,
+    .read_deadline = read_deadline_hooks,
+    .write_timeout_ms = 0, // delegate write timeout to TLS writer
+});
+
 // For graceful shutdown (wakes idle connections immediately):
 srv.requestStop();
 ```

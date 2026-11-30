@@ -3235,8 +3235,7 @@ pub const Client = struct {
     }
 
     fn readChunkThunk(self: *Client, dst: []u8) anyerror!usize {
-        var bufs = [_][]u8{dst};
-        return self.r.readVec(&bufs);
+        return p2.readSome(self.r, dst);
     }
 
     fn waitReadChunk(self: *Client, dst: []u8, mid_frame: bool, wait_start_ns: i96) !usize {
@@ -3247,13 +3246,11 @@ pub const Client = struct {
         // slot is available and `.work` fails to spawn), `.work` is never
         // cancelled mid-flight and no read result/error is discarded.
         sel.concurrent(.wake, keepaliveAndStopWaiter, .{ self, mid_frame, wait_start_ns }) catch {
-            var bufs = [_][]u8{dst};
-            return self.r.readVec(&bufs);
+            return p2.readSome(self.r, dst);
         };
         sel.concurrent(.work, readChunkThunk, .{ self, dst }) catch {
             while (sel.cancel()) |_| {}
-            var bufs = [_][]u8{dst};
-            return self.r.readVec(&bufs);
+            return p2.readSome(self.r, dst);
         };
         const first = try sel.await();
         var got_n: ?usize = switch (first) {
