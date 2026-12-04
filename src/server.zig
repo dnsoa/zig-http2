@@ -167,6 +167,11 @@ pub const Config = struct {
     /// uploading clients to stop sending remaining body bytes instead of stalling
     /// on the stream receive window.
     reset_early_response_streams: bool = false,
+    /// Per-connection warm recycled `H2Stream` + `Arena` pool size (`0..=16`).
+    /// Defaults to `4` to bound idle RAM across 100k+ CDN edge connections;
+    /// set to `0` to disable per-connection retention or up to `16` for bursty
+    /// low-connection-count deployments.
+    stream_pool_cap: u16 = 4,
 };
 
 /// Effective inbound/advertised MAX_FRAME_SIZE, clamped to the RFC 7540 §6.5.2
@@ -175,6 +180,12 @@ fn effectiveMaxFrameSize(cfg: Config) u32 {
     return clampMaxFrameSize(cfg.max_frame_size);
 }
 
+const server_shard_count: usize = 16;
+
+const AlignedStreamCounter = struct {
+    count: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
+};
+
 const ReadWakerNode = struct {
     rd: ReadDeadline,
     prev: ?*ReadWakerNode = null,
@@ -182,6 +193,17 @@ const ReadWakerNode = struct {
     linked: bool = false,
     waking: u32 = 0,
 };
+
+const ReadWakerShard = struct {
+    mu: Io.Mutex align(std.atomic.cache_line) = .init,
+    cond: Io.Condition = .init,
+    head: ?*ReadWakerNode = null,
+};
+
+inline fn serverShardIndex(ptr_val: usize) u8 {
+    const mixed: u64 = @as(u64, ptr_val) *% 0x9e37_79b9_7f4a_7c15;
+    return @intCast((mixed >> 56) & (server_shard_count - 1));
+}
 
 /// A server value the caller fills in; `serveConn` reads its fields. There is no
 /// accept loop and no TLS here — wrap your own transport and call `serveConn`
@@ -193,11 +215,10 @@ pub const Server = struct {
     config: Config = .{},
     /// Opaque shared state handed to each handler via Context.userdata.
     userdata: ?*anyopaque = null,
-    /// Signal-safe stop flag. When set, new streams are refused (RST
-    /// REFUSED_STREAM) and idle connections wake promptly (within `stop_poll_ms`)
-    /// to emit GOAWAY(NO_ERROR) and drain in-flight workers. Prefer
+    /// Signal-safe stop flag. Placed on its own cache line away from per-request
+    /// stream counters to eliminate cross-core false sharing. Prefer
     /// `requestStop()` outside async signal handlers for immediate wakeup.
-    stop: std.atomic.Value(bool) = .init(false),
+    stop: std.atomic.Value(bool) align(std.atomic.cache_line) = .init(false),
     /// Signaled by `requestStop()` to wake all idle connections blocked on
     /// `idle_timeout_ms` instantaneously (`Io.Event.set` broadcasts all waiters
     /// and remains set).
@@ -208,84 +229,102 @@ pub const Server = struct {
     /// Futex word bumped on `requestStop()`, connection write abort, or leader
     /// handoff so `N - 1` idle connections sleep with zero periodic wakeups.
     stop_wake: std.atomic.Value(u32) = .init(0),
-    /// Live count of active HTTP/2 streams across all connections on this `Server`.
-    global_active_streams: std.atomic.Value(u32) = .init(0),
-    /// Active `ReadDeadline` connections with `wake_read != null` registered so
-    /// `requestStop()` wakes them immediately without waiting for `poll_slice_ms`.
-    read_wakers_mu: Io.Mutex = .init,
-    read_wakers_cond: Io.Condition = .init,
-    read_wakers_head: ?*ReadWakerNode = null,
     read_wakers_notified: std.atomic.Value(bool) = .init(false),
+    /// Live count of active HTTP/2 streams when `max_global_streams > 0`
+    /// (isolated on its own cache line to prevent false sharing with `stop`/`config`).
+    global_active_streams: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
+    /// Sharded per-connection active stream counters used when `max_global_streams == 0`
+    /// so high-RPS multi-core CDN workloads avoid global atomic cache-line bouncing.
+    global_stream_shards: [server_shard_count]AlignedStreamCounter = @splat(.{}),
+    /// Sharded active `ReadDeadline` connection lists (`wake_read != null`) so
+    /// high-CPS accept/close does not contend on a single global mutex.
+    read_waker_shards: [server_shard_count]ReadWakerShard = @splat(.{}),
 
     /// Returns the live count of active in-flight HTTP/2 streams across all connections.
     pub fn activeStreams(self: *const Server) u32 {
-        return self.global_active_streams.load(.acquire);
+        var total = self.global_active_streams.load(.acquire);
+        for (&self.global_stream_shards) |*sh| {
+            total +|= sh.count.load(.acquire);
+        }
+        return total;
     }
 
-    fn tryAcquireGlobalStream(self: *Server) bool {
+    /// Acquires a global stream slot, returning a shard index (`0..15`) when
+    /// `max_global_streams == 0`, `maxInt(u8)` when counted in `global_active_streams`,
+    /// or `null` when `max_global_streams` is reached.
+    fn tryAcquireGlobalStream(self: *Server, conn_addr: usize) ?u8 {
         const cap = self.config.max_global_streams;
         if (cap == 0) {
-            _ = self.global_active_streams.fetchAdd(1, .acq_rel);
-            return true;
+            const idx = serverShardIndex(conn_addr);
+            _ = self.global_stream_shards[idx].count.fetchAdd(1, .acq_rel);
+            return idx;
         }
         var cur = self.global_active_streams.load(.monotonic);
         while (true) {
-            if (cur >= cap) return false;
-            cur = self.global_active_streams.cmpxchgWeak(cur, cur + 1, .acq_rel, .monotonic) orelse return true;
+            if (cur >= cap) return null;
+            cur = self.global_active_streams.cmpxchgWeak(cur, cur + 1, .acq_rel, .monotonic) orelse return std.math.maxInt(u8);
         }
     }
 
-    fn releaseGlobalStream(self: *Server) void {
-        _ = self.global_active_streams.fetchSub(1, .acq_rel);
+    fn releaseGlobalStream(self: *Server, shard: u8) void {
+        if (shard < server_shard_count) {
+            _ = self.global_stream_shards[shard].count.fetchSub(1, .acq_rel);
+        } else {
+            _ = self.global_active_streams.fetchSub(1, .acq_rel);
+        }
     }
 
     fn registerReadWaker(self: *Server, node: *ReadWakerNode) void {
-        self.read_wakers_mu.lockUncancelable(self.io);
+        const sh = &self.read_waker_shards[serverShardIndex(@intFromPtr(node))];
+        sh.mu.lockUncancelable(self.io);
         node.prev = null;
-        node.next = self.read_wakers_head;
-        if (self.read_wakers_head) |h| h.prev = node;
-        self.read_wakers_head = node;
+        node.next = sh.head;
+        if (sh.head) |h| h.prev = node;
+        sh.head = node;
         node.linked = true;
-        self.read_wakers_mu.unlock(self.io);
+        sh.mu.unlock(self.io);
     }
 
     fn unregisterReadWaker(self: *Server, node: *ReadWakerNode) void {
-        self.read_wakers_mu.lockUncancelable(self.io);
+        const sh = &self.read_waker_shards[serverShardIndex(@intFromPtr(node))];
+        sh.mu.lockUncancelable(self.io);
         while (node.waking > 0) {
-            self.read_wakers_cond.waitUncancelable(self.io, &self.read_wakers_mu);
+            sh.cond.waitUncancelable(self.io, &sh.mu);
         }
         if (node.linked) {
             if (node.prev) |p| {
                 p.next = node.next;
             } else {
-                self.read_wakers_head = node.next;
+                sh.head = node.next;
             }
             if (node.next) |n| n.prev = node.prev;
             node.prev = null;
             node.next = null;
             node.linked = false;
         }
-        self.read_wakers_mu.unlock(self.io);
+        sh.mu.unlock(self.io);
     }
 
     fn notifyReadWakers(self: *Server) void {
         if (self.read_wakers_notified.swap(true, .acq_rel)) return;
-        self.read_wakers_mu.lockUncancelable(self.io);
-        var cur = self.read_wakers_head;
-        while (cur) |node| {
-            node.waking += 1;
-            const rd = node.rd;
-            self.read_wakers_mu.unlock(self.io);
-            rd.wakeRead();
-            self.read_wakers_mu.lockUncancelable(self.io);
-            const next = node.next;
-            node.waking -= 1;
-            if (node.waking == 0) {
-                self.read_wakers_cond.broadcast(self.io);
+        for (&self.read_waker_shards) |*sh| {
+            sh.mu.lockUncancelable(self.io);
+            var cur = sh.head;
+            while (cur) |node| {
+                node.waking += 1;
+                const rd = node.rd;
+                sh.mu.unlock(self.io);
+                rd.wakeRead();
+                sh.mu.lockUncancelable(self.io);
+                const next = node.next;
+                node.waking -= 1;
+                if (node.waking == 0) {
+                    sh.cond.broadcast(self.io);
+                }
+                cur = next;
             }
-            cur = next;
+            sh.mu.unlock(self.io);
         }
-        self.read_wakers_mu.unlock(self.io);
     }
 
     /// Requests graceful shutdown: marks `stop = true` and wakes all idle
@@ -396,7 +435,7 @@ const H2Stream = struct {
     /// concurrency slot exactly once.
     close_flags: std.atomic.Value(u8) = .init(0),
     slot_counted: bool = false,
-    global_counted: bool = false,
+    global_shard: ?u8 = null,
     slot_released: std.atomic.Value(bool) = .init(false),
 
     /// Request-body channel. The worker is spawned as soon as HEADERS decode;
@@ -434,9 +473,11 @@ const H2Stream = struct {
     /// Merged wakeup: set when the worker finishes (after setting `done`) or
     /// when `armDeadline` re-arms; the watchdog `reset`s it after handling.
     wake_event: Io.Event = .unset,
-    /// Set by the watchdog just before it exits; the worker waits on this
-    /// before freeing `self` (replaces the old `deadline_thread.join()`).
-    watchdog_done: Io.Event = .unset,
+    /// Ownership reference count: `1` for the stream worker (`runStream`),
+    /// incremented to `2` when `deadlineWaiter` spawns. Whichever task drops
+    /// `refs` from `1 -> 0` calls `conn.recycleStream(st)`, completely
+    /// eliminating post-signal `Event.set` / `futexWake` UAF on `st`.
+    refs: std.atomic.Value(u32) = .init(1),
 
     /// Total response DATA bytes written to the wire and optional committed
     /// `content-length` header value (`null` when omitted or body forbidden).
@@ -468,9 +509,15 @@ const H2Stream = struct {
             self.deadline_mu.unlock(conn.io);
             return;
         }
-        self.deadline_mu.unlock(conn.io);
         self.armed = true;
-        if (!spawnTask(conn, deadlineWaiter, .{self})) self.armed = false;
+        _ = self.refs.fetchAdd(1, .acq_rel);
+        self.deadline_mu.unlock(conn.io);
+        if (!spawnTask(conn, deadlineWaiter, .{self})) {
+            self.deadline_mu.lockUncancelable(conn.io);
+            self.armed = false;
+            self.deadline_mu.unlock(conn.io);
+            _ = self.refs.fetchSub(1, .acq_rel);
+        }
     }
 
     fn isDeadlineExpired(self: *H2Stream) bool {
@@ -702,7 +749,10 @@ const H2Stream = struct {
                     // Keep `self` at `sched.heads[u]` across `writeDataVecBatchForStream`
                     // so lower-priority or next-turn peers cannot barge `cw.mu` ahead
                     // of this frame on the wire; rotate/leave once the write completes.
-                    const quantum: i64 = if (conn.sched.count > 1) @intCast(max_frame) else batch_cap;
+                    // Only yield per single `max_frame` when sharing this urgency bucket
+                    // with an incremental peer; sequential top-priority streams coalesce
+                    // up to full `batch_cap` (64 KiB) to avoid 4x flush amplification.
+                    const quantum: i64 = if (conn.sched.shouldYieldPerFrame(self)) @intCast(max_frame) else batch_cap;
                     const avail = @min(self.send_window, conn.send_window);
                     const want: i64 = @intCast(@min(remaining, @as(usize, @intCast(@min(avail, quantum)))));
                     self.send_window -= want;
@@ -817,7 +867,9 @@ fn deadlineWaiter(st: *H2Stream) void {
             else => break, // error.Canceled → exit without firing
         };
     }
-    st.watchdog_done.set(conn.io); // the watchdog's last touch of `st`
+    // Drop our reference to `st` (recycling/destroying only if `runStream` has
+    // already finished and dropped its own reference): zero futexWake UAF.
+    conn.releaseStreamRef(st);
     // The watchdog is also a spawnTask-counted task; give back the count on exit
     // (touches only `conn`):
     conn.decrementActiveWorkers();
@@ -1241,13 +1293,13 @@ const Connection = struct {
         if (!st.slot_counted) return;
         if (!st.slot_released.swap(true, .acq_rel)) {
             _ = self.active_stream_slots.fetchSub(1, .acq_rel);
-            if (st.global_counted) {
-                self.srv.releaseGlobalStream();
+            if (st.global_shard) |shard| {
+                self.srv.releaseGlobalStream(shard);
             }
         }
     }
 
-    fn acquireStream(self: *Connection, sid: u31, global_counted: bool) ?*H2Stream {
+    fn acquireStream(self: *Connection, sid: u31, global_shard: ?u8) ?*H2Stream {
         var pooled: ?*H2Stream = null;
         self.streams_mu.lockUncancelable(self.io);
         if (self.stream_pool_len > 0) {
@@ -1269,7 +1321,7 @@ const Connection = struct {
             .recv_window = @intCast(clampInitialWindow(self.srv.config.initial_window_size)),
             .rx_buf = saved_rx,
             .slot_counted = true,
-            .global_counted = global_counted,
+            .global_shard = global_shard,
         };
         return st;
     }
@@ -1278,15 +1330,27 @@ const Connection = struct {
         return @max(proto2.rx_ring_retain_cap, @as(usize, effectiveMaxFrameSize(self.srv.config)) * 2);
     }
 
+    inline fn effectiveStreamPoolCap(self: *const Connection) usize {
+        return @min(@as(usize, self.srv.config.stream_pool_cap), stream_pool_cap);
+    }
+
+    inline fn releaseStreamRef(self: *Connection, st: *H2Stream) void {
+        if (st.refs.fetchSub(1, .acq_rel) == 1) {
+            self.recycleStream(st);
+        }
+    }
+
     fn recycleStream(self: *Connection, st: *H2Stream) void {
-        self.releaseStreamSlot(st);
-        const now_ns = clampAwakeNs64(Io.Timestamp.now(self.io, .awake).nanoseconds);
-        self.last_stream_progress_ns.store(now_ns, .release);
-        if (self.srv.config.idle_timeout_ms > 0) {
-            self.last_activity_ns.store(now_ns, .release);
+        if (!st.slot_released.load(.acquire)) {
+            self.releaseStreamSlot(st);
+            const now_ns = clampAwakeNs64(Io.Timestamp.now(self.io, .awake).nanoseconds);
+            self.last_stream_progress_ns.store(now_ns, .release);
+            if (self.srv.config.idle_timeout_ms > 0) {
+                self.last_activity_ns.store(now_ns, .release);
+            }
         }
         st.slot_counted = false;
-        st.global_counted = false;
+        st.global_shard = null;
         if (st.rx_trailers.len > 0) {
             hpack.freeHeaders(self.gpa, st.rx_trailers);
             st.rx_trailers = &.{};
@@ -1296,14 +1360,15 @@ const Connection = struct {
         if (st.rx_buf.buf.len > self.rxRetainCap()) {
             st.rx_buf.deinit(self.gpa);
         }
-        if (!self.closing.load(.acquire)) {
+        const pool_limit = self.effectiveStreamPoolCap();
+        if (pool_limit > 0 and !self.closing.load(.acquire)) {
             // Retain up to 32 KiB (> 16 KiB `response_cork_watermark` + headers)
             // so corked responses reuse the warm arena block without gpa churn.
             if (!st.arena_state.reset(.{ .retain_with_limit = 32 * 1024 })) {
                 _ = st.arena_state.reset(.free_all);
             }
             self.streams_mu.lockUncancelable(self.io);
-            if (self.stream_pool_len < stream_pool_cap) {
+            if (self.stream_pool_len < pool_limit) {
                 self.stream_pool[self.stream_pool_len] = st;
                 self.stream_pool_len += 1;
                 self.streams_mu.unlock(self.io);
@@ -1373,16 +1438,27 @@ const Connection = struct {
     fn borrowScratch(self: *Connection, needed: usize) ![]u8 {
         if (needed == 0) return &.{};
         if (self.rx_scratch.capacity < needed) {
-            try self.rx_scratch.ensureTotalCapacity(self.gpa, @max(@as(usize, our_max_frame_size), needed));
+            const target = @max(@as(usize, our_max_frame_size), needed);
+            const max_f: usize = effectiveMaxFrameSize(self.srv.config);
+            // Clamp growth via `ensureTotalCapacityPrecise` when approaching
+            // `max_f` so `ArrayList`'s 1.5x growth factor never overshoots
+            // `releaseScratch`'s retention ceiling on full-sized frames.
+            if (target >= max_f / 2) {
+                try self.rx_scratch.ensureTotalCapacityPrecise(self.gpa, @max(target, max_f));
+            } else {
+                try self.rx_scratch.ensureTotalCapacity(self.gpa, target);
+            }
         }
         self.rx_scratch.items.len = needed;
         return self.rx_scratch.items;
     }
 
-    /// Releases oversized transient `rx_scratch` capacity (> 64 KiB) after large
-    /// frame bursts so idle connections do not pin megabyte frame buffers.
+    /// Releases oversized transient `rx_scratch` capacity above
+    /// `max(64 KiB, effectiveMaxFrameSize)` so high-throughput frames up to the
+    /// configured `max_frame_size` reuse `rx_scratch` without per-frame realloc.
     fn releaseScratch(self: *Connection) void {
-        if (self.rx_scratch.capacity > proto2.rx_ring_retain_cap) {
+        const retain = @max(proto2.rx_ring_retain_cap, @as(usize, effectiveMaxFrameSize(self.srv.config)));
+        if (self.rx_scratch.capacity > retain) {
             self.rx_scratch.clearAndFree(self.gpa);
         }
     }
@@ -1555,6 +1631,7 @@ const Connection = struct {
             }
         }
         if (end_stream) {
+            self.noteOutboundActivity();
             self.markStreamHalfClosed(st, H2Stream.close_flag_tx);
         }
         const err_opt: ?anyerror = if (runTimed(self.io, self.cw.write_timeout_ms, writeStreamDataVecBatchThunk, .{ &self.cw, &self.peer.max_frame_size, st.id, slices, start_idx, start_off, byte_count, end_stream })) |_|
@@ -1578,6 +1655,7 @@ const Connection = struct {
             return error.StreamReset;
         }
         if (flags & flag_end_stream != 0) {
+            self.noteOutboundActivity();
             self.markStreamHalfClosed(st, H2Stream.close_flag_tx);
         }
         const err_opt: ?anyerror = if (runTimed(self.io, self.cw.write_timeout_ms, writeStreamSingleFrameThunk, .{ &self.cw, ftype, flags, st.id, payload })) |_|
@@ -1726,6 +1804,7 @@ const Connection = struct {
             chunk_end_stream = end_stream and (first_n == body.len);
         }
         if (chunk_end_stream) {
+            self.noteOutboundActivity();
             self.markStreamHalfClosed(st, H2Stream.close_flag_tx);
         }
         const hdr_frames = @max(@as(usize, 1), (self.cw.hpack_buf.items.len + max - 1) / max);
@@ -1747,7 +1826,7 @@ const Connection = struct {
         try self.cw.finishAndUnlock(err_opt);
         if (status_code >= 200) {
             var resolved_cl: ?u64 = if (forbid_cl) null else auto_cl;
-            if (!forbid_cl) {
+            if (!forbid_cl and resolved_cl == null) {
                 for (headers) |h| {
                     if (std.ascii.eqlIgnoreCase(h.name, "content-length")) {
                         if (proto2.parseContentLength(h.value)) |pcl| resolved_cl = pcl;
@@ -1792,6 +1871,7 @@ const Connection = struct {
             }
             return self.cw.finishAndUnlock(err);
         };
+        self.noteOutboundActivity();
         self.markStreamHalfClosed(st, H2Stream.close_flag_tx);
         const err_opt: ?anyerror = if (runTimed(self.io, self.cw.write_timeout_ms, writeHeadersAndDataThunk, .{ &self.cw, sid, max, self.cw.hpack_buf.items, "", true })) |_|
             null
@@ -1896,14 +1976,18 @@ fn readSliceTimedTransport(conn: *Connection, rd: ReadDeadline, r: *Io.Reader, b
         if (drain_dl_ns) |ddl| {
             earliest_dl = if (earliest_dl) |edl| @min(edl, ddl) else ddl;
         }
-        var wait_ns: i96 = slice_ns;
+        var wait_ns_opt: ?i96 = slice_ns;
         if (earliest_dl) |dl| {
             const rem_ns = dl - Io.Timestamp.now(conn.io, .awake).nanoseconds;
             if (rem_ns <= 0) return error.Timeout;
-            wait_ns = @min(wait_ns, rem_ns);
+            wait_ns_opt = if (wait_ns_opt) |w| @min(w, rem_ns) else rem_ns;
         }
         _ = rd.take_timeout(rd.ctx);
-        rd.setDeadlineNs(@intCast(@min(wait_ns, @as(i96, std.math.maxInt(u64)))));
+        if (wait_ns_opt) |wait_ns| {
+            rd.setDeadlineNs(@intCast(@min(wait_ns, @as(i96, std.math.maxInt(u64)))));
+        } else {
+            rd.setDeadlineNs(0);
+        }
         const n = proto2.readSome(r, buf[got..]) catch |err| {
             if (err == error.ReadFailed and rd.take_timeout(rd.ctx)) continue;
             return err;
@@ -2385,7 +2469,7 @@ fn readIdleHeaderTransport(
             continue;
         }
 
-        var earliest_dl: ?i96 = if (got == 0) switch (mon.step(conn, slice_ns)) {
+        var earliest_dl: ?i96 = if (got == 0) switch (mon.step(conn, slice_ns orelse stop_poll_ns)) {
             .wait => |dl| dl,
             .timeout => return error.Timeout,
             .aborted => return error.WriteFailed,
@@ -2397,18 +2481,22 @@ fn readIdleHeaderTransport(
             }
         }
 
-        var wait_ns: i96 = slice_ns;
+        var wait_ns_opt: ?i96 = slice_ns;
         if (earliest_dl) |dl| {
             const rem = dl - Io.Timestamp.now(conn.io, .awake).nanoseconds;
             if (rem <= 0) {
                 if (got == 0) continue;
                 return error.Timeout;
             }
-            wait_ns = @min(wait_ns, rem);
+            wait_ns_opt = if (wait_ns_opt) |w| @min(w, rem) else rem;
         }
 
         _ = rd.take_timeout(rd.ctx);
-        rd.setDeadlineNs(@intCast(@min(wait_ns, @as(i96, std.math.maxInt(u64)))));
+        if (wait_ns_opt) |wait_ns| {
+            rd.setDeadlineNs(@intCast(@min(wait_ns, @as(i96, std.math.maxInt(u64)))));
+        } else {
+            rd.setDeadlineNs(0);
+        }
         const n = proto2.readSome(r, hb[got..]) catch |err| {
             if (err == error.ReadFailed and rd.take_timeout(rd.ctx)) continue;
             return err;
@@ -2667,15 +2755,19 @@ fn readDrainHeaderTransport(conn: *Connection, rd: ReadDeadline, r: *Io.Reader, 
         if (partial_dl_ns) |pdl| {
             earliest_dl = if (earliest_dl) |edl| @min(edl, pdl) else pdl;
         }
-        var wait_ns: i96 = slice_ns;
+        var wait_ns_opt: ?i96 = slice_ns;
         if (earliest_dl) |dl| {
             const rem = dl - Io.Timestamp.now(conn.io, .awake).nanoseconds;
             if (rem <= 0) return error.Timeout;
-            wait_ns = @min(wait_ns, rem);
+            wait_ns_opt = if (wait_ns_opt) |w| @min(w, rem) else rem;
         }
 
         _ = rd.take_timeout(rd.ctx);
-        rd.setDeadlineNs(@intCast(@min(wait_ns, @as(i96, std.math.maxInt(u64)))));
+        if (wait_ns_opt) |wait_ns| {
+            rd.setDeadlineNs(@intCast(@min(wait_ns, @as(i96, std.math.maxInt(u64)))));
+        } else {
+            rd.setDeadlineNs(0);
+        }
         const n = proto2.readSome(r, hb[got..]) catch |err| {
             if (err == error.ReadFailed and rd.take_timeout(rd.ctx)) continue;
             return err;
@@ -2898,14 +2990,18 @@ fn readPrefaceTransport(srv: *Server, rd: ReadDeadline, r: *Io.Reader, pf: *[pre
             got += take;
             continue;
         }
-        var wait_ns: i96 = slice_ns;
+        var wait_ns_opt: ?i96 = slice_ns;
         if (total_dl_ns) |dl| {
             const rem = dl - Io.Timestamp.now(srv.io, .awake).nanoseconds;
             if (rem <= 0) return error.Timeout;
-            wait_ns = @min(wait_ns, rem);
+            wait_ns_opt = if (wait_ns_opt) |w| @min(w, rem) else rem;
         }
         _ = rd.take_timeout(rd.ctx);
-        rd.setDeadlineNs(@intCast(@min(wait_ns, @as(i96, std.math.maxInt(u64)))));
+        if (wait_ns_opt) |wait_ns| {
+            rd.setDeadlineNs(@intCast(@min(wait_ns, @as(i96, std.math.maxInt(u64)))));
+        } else {
+            rd.setDeadlineNs(0);
+        }
         const n = proto2.readSome(r, pf[got..]) catch |err| {
             if (err == error.ReadFailed and rd.take_timeout(rd.ctx)) continue;
             return err;
@@ -4112,7 +4208,11 @@ fn handleHeaders(conn: *Connection, r: *Io.Reader, fh: ParsedHeader, first: []co
     // Concurrency cap (per-connection and server-wide): rate-limit overloaded
     // REFUSED_STREAM bursts so a peer pinning concurrency slots cannot flood HEADERS.
     const count = conn.active_stream_slots.load(.acquire);
-    if (count >= conn.srv.config.max_concurrent_streams or !conn.srv.tryAcquireGlobalStream()) {
+    const global_shard: ?u8 = if (count < conn.srv.config.max_concurrent_streams)
+        conn.srv.tryAcquireGlobalStream(@intFromPtr(conn))
+    else
+        null;
+    if (global_shard == null) {
         const now_ns = Io.Timestamp.now(conn.io, .awake).nanoseconds;
         if (conn.flood.recordReset(now_ns, conn.srv.config)) {
             sendGoaway(conn, .enhance_your_calm);
@@ -4126,9 +4226,9 @@ fn handleHeaders(conn: *Connection, r: *Io.Reader, fh: ParsedHeader, first: []co
     // Build or reuse a pooled stream (owns its warm request arena). Decode happens
     // on this (reader) thread so the HPACK decoder stays single-threaded.
     const pending_prio = conn.takePendingPriority(fh.sid);
-    const st = conn.acquireStream(fh.sid, true) orelse {
+    const st = conn.acquireStream(fh.sid, global_shard) orelse {
         _ = conn.active_stream_slots.fetchSub(1, .acq_rel);
-        conn.srv.releaseGlobalStream();
+        conn.srv.releaseGlobalStream(global_shard.?);
         recordRefusedSlot(conn, fh.sid, fh.flags);
         return refuseStream(conn, fh.sid, hdr_block, .internal_error);
     };
@@ -4712,19 +4812,13 @@ fn buildRequestEx(arena: std.mem.Allocator, decoded: []const hpack.Header, allow
 fn runStream(st: *H2Stream) void {
     const conn = st.conn;
     defer {
-        // Stop the deadline watchdog first and reap it before freeing `st`.
-        // Set `done` and `wake_event` under `deadline_mu` so `deadlineWaiter`'s
-        // locked `reset()` can never race with or overwrite this wakeup.
+        // Signal the deadline watchdog to exit (if armed). `st` stays alive via
+        // its 2-refcount (`st.refs`) until both `runStream` and `deadlineWaiter`
+        // have finished touching `st` and every sync primitive inside it.
         st.deadline_mu.lockUncancelable(conn.io);
         st.done.store(true, .release);
         if (st.armed) st.wake_event.set(conn.io);
         st.deadline_mu.unlock(conn.io);
-        if (st.armed) {
-            // Must be uncancelable: if `wait` returned early due to cancellation,
-            // the watchdog could still be touching `st`, and freeing it afterward
-            // would be a use-after-free. Equivalent to the old `thread.join()`.
-            st.watchdog_done.waitUncancelable(conn.io);
-        }
         const early_closed = removeCompletedStream(conn, st);
         // Optionally emit RFC 9113 §8.1 `RST_STREAM(NO_ERROR)` after an early
         // response whose request send half is still open so uploading clients
@@ -4747,7 +4841,15 @@ fn runStream(st: *H2Stream) void {
             conn.sched.leaveAndWake(conn.io, st, conn.send_window);
             conn.send_mu.unlock(conn.io);
         }
-        conn.recycleStream(st);
+        // Release the concurrency slot and bump idle/progress timestamps
+        // immediately rather than waiting for an exiting watchdog ref drop.
+        conn.releaseStreamSlot(st);
+        const now_ns = clampAwakeNs64(Io.Timestamp.now(conn.io, .awake).nanoseconds);
+        conn.last_stream_progress_ns.store(now_ns, .release);
+        if (conn.srv.config.idle_timeout_ms > 0) {
+            conn.last_activity_ns.store(now_ns, .release);
+        }
+        conn.releaseStreamRef(st);
         conn.decrementActiveWorkers();
     }
 
@@ -11262,7 +11364,7 @@ test "Batch 2 server regressions: plain CONNECT, strict authority, HEAD/204/304 
             .decoder = hpack.Decoder.init(testing.allocator, 4096),
         };
         defer conn.deinit();
-        const st = conn.acquireStream(1, false).?;
+        const st = conn.acquireStream(1, null).?;
         defer conn.recycleStream(st);
         st.send_window = 0x7fff_ff00;
         st.close_flags.store(H2Stream.close_flag_tx, .release);
@@ -11625,7 +11727,7 @@ test "R2 Batch 1 server regressions: 2xx CONNECT omits CL, early_closed enforces
             .decoder = hpack.Decoder.init(testing.allocator, 4096),
         };
         defer conn.deinit();
-        const st = conn.acquireStream(1, false).?;
+        const st = conn.acquireStream(1, null).?;
         defer conn.recycleStream(st);
 
         // Pre-queue a SETTINGS(ACK) frame into ctrl_buf.
@@ -11986,7 +12088,7 @@ test "R3 Batch 1 server regressions: drainWorkers cancel safety, receive-window 
             .send_window = 65535 - 16384,
         };
         defer conn.deinit();
-        const st = conn.acquireStream(1, false).?;
+        const st = conn.acquireStream(1, null).?;
         defer conn.recycleStream(st);
         st.send_window = 65535 - 16384;
         try conn.streams.put(testing.allocator, 1, st);
@@ -12390,7 +12492,7 @@ test "R3 Batch 2 server regressions: idle_timeout vs active streams, preface hea
         try testing.expectEqual(@as(?usize, 4096), conn.cw.enc.pending_target_size);
 
         // 4b. Late peer RST on already server-reset stream must NOT flip `st.peer_reset = true`.
-        const st = conn.acquireStream(1, false).?;
+        const st = conn.acquireStream(1, null).?;
         defer conn.recycleStream(st);
         st.reset.store(true, .release);
         try conn.streams.put(testing.allocator, 1, st);
@@ -14139,7 +14241,7 @@ test "Issues #66 & #69: server SETTINGS single-pass coalescing, ReadDeadline mid
         };
         defer conn.deinit();
 
-        const st = conn.acquireStream(1, false).?;
+        const st = conn.acquireStream(1, null).?;
         try conn.streams.put(testing.allocator, 1, st);
         defer {
             _ = conn.streams.remove(1);
@@ -14787,4 +14889,150 @@ test "Server R1-M2: nextDrainDeadlineNsLocked caps peer-wait extension from conc
     // 3. Indefinite concurrent stream progress is strictly capped at 4x peerWaitBoundMs (t0 + 400ms).
     conn.last_stream_progress_ns.store(@intCast(t0 + 10_000 * ms), .release);
     try testing.expectEqual(@as(?i96, t0 + 400 * ms), nextDrainDeadlineNsLocked(&conn));
+}
+
+test "CDN audit: H2Stream 2-refcount watchdog teardown (stream_pool_cap = 0, no UAF), sharded global counters/wakers, and releaseScratch > 64 KiB" {
+    const io = testing.io;
+
+    // 1. Stress `H2Stream` deadline watchdog exit racing `runStream` immediate `gpa.destroy(st)`
+    //    with `stream_pool_cap = 0` so every stream frees (and poisons under `testing.allocator`).
+    {
+        const DeadlineRaceHandler = struct {
+            fn handle(ctx: *types.Context) anyerror!void {
+                ctx.setDeadlineIn(2 * std.time.ns_per_ms);
+                // Alternate between completing immediately (racing watchdog wakeup)
+                // and sleeping right across the 2ms deadline boundary.
+                if (std.mem.endsWith(u8, ctx.req.target, "/expire")) {
+                    Io.sleep(ctx.io, .{ .nanoseconds = 4 * std.time.ns_per_ms }, .awake) catch {};
+                }
+                ctx.res.send(200, "text/plain", "ok") catch {};
+            }
+        };
+
+        const fds = try newSocketPair();
+        defer _ = c.close(fds[0]);
+        defer _ = c.close(fds[1]);
+
+        var srv: Server = .{
+            .io = io,
+            .gpa = testing.allocator,
+            .handler = DeadlineRaceHandler.handle,
+            .config = .{
+                .stream_pool_cap = 0,
+                .max_concurrent_streams = 64,
+                .max_global_streams = 0, // exercises sharded global stream counters
+                .max_stream_resets_per_window = 0,
+                .write_timeout_ms = 0,
+            },
+        };
+
+        const SrvCtx = struct {
+            srv: *Server,
+            fd: std.posix.fd_t,
+            fn run(self: *@This()) void {
+                const s: net.Stream = .{ .socket = .{
+                    .handle = self.fd,
+                    .address = net.IpAddress.parse("127.0.0.1", 0) catch unreachable,
+                } };
+                var rbuf: [8192]u8 = undefined;
+                var wbuf: [8192]u8 = undefined;
+                var sr = s.reader(self.srv.io, &rbuf);
+                var sw = s.writer(self.srv.io, &wbuf);
+                serveConn(self.srv, &sr.interface, &sw.interface, "127.0.0.1", "https");
+            }
+        };
+        var sctx: SrvCtx = .{ .srv = &srv, .fd = fds[0] };
+        const sth = try std.Thread.spawn(.{}, SrvCtx.run, .{&sctx});
+
+        const client_mod = @import("client.zig");
+        const cstream: net.Stream = .{ .socket = .{
+            .handle = fds[1],
+            .address = net.IpAddress.parse("127.0.0.1", 0) catch unreachable,
+        } };
+        var crbuf: [8192]u8 = undefined;
+        var cwbuf: [8192]u8 = undefined;
+        var csr = cstream.reader(io, &crbuf);
+        var csw = cstream.writer(io, &cwbuf);
+        var client: client_mod.Client = undefined;
+        try client.initWithConfig(io, testing.allocator, &csr.interface, &csw.interface, .{
+            .write_timeout_ms = 0,
+            .stream_pool_cap = 0,
+        });
+
+        var streams: [32]*client_mod.Stream = undefined;
+        for (0..streams.len) |i| {
+            const p = if (i % 3 == 0) "/wd/expire" else "/wd/fast";
+            streams[i] = try client.openStream(.{ .method = "GET", .path = p, .authority = "cdn.local" }, true);
+        }
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        for (streams) |st| {
+            defer st.close();
+            _ = arena_state.reset(.retain_capacity);
+            while (true) {
+                const ev = st.readEvent(arena_state.allocator()) catch break;
+                switch (ev) {
+                    .headers => |h| if (h.end_stream) break,
+                    .data => |d| if (d.end_stream) break,
+                    .rst, .goaway => break,
+                }
+            }
+        }
+        client.deinit();
+        srv.requestStop();
+        sth.join();
+
+        try testing.expectEqual(@as(u32, 0), srv.activeStreams());
+    }
+
+    // 2. `releaseScratch` retains `rx_scratch` up to configured `max_frame_size = 128 KiB`,
+    //    and `ReadDeadline` with `wake_read != null` + default `poll_slice_ms = 0` disables slicing.
+    {
+        var wire_buf: [64]u8 = undefined;
+        var fixed_w = Io.Writer.fixed(&wire_buf);
+        var srv: Server = .{
+            .io = io,
+            .gpa = testing.allocator,
+            .handler = h2TestHandler,
+            .config = .{ .max_frame_size = 128 * 1024, .stream_pool_cap = 4 },
+        };
+        var conn: Connection = .{
+            .srv = &srv,
+            .gpa = testing.allocator,
+            .io = io,
+            .cw = .{ .io = io, .w = &fixed_w, .gpa = testing.allocator },
+            .decoder = hpack.Decoder.init(testing.allocator, 4096),
+        };
+        defer conn.deinit();
+
+        const slice = try conn.borrowScratch(128 * 1024);
+        try testing.expectEqual(@as(usize, 128 * 1024), slice.len);
+        const cap_before = conn.rx_scratch.capacity;
+        conn.releaseScratch();
+        try testing.expectEqual(cap_before, conn.rx_scratch.capacity);
+
+        // Verify ReadDeadline default slicing semantics.
+        const Dummy = struct {
+            fn set(_: *anyopaque, _: u64) void {}
+            fn take(_: *anyopaque) bool {
+                return false;
+            }
+            fn wake(_: *anyopaque) void {}
+        };
+        var dummy: u8 = 0;
+        const rd_wake: ReadDeadline = .{
+            .ctx = &dummy,
+            .set_deadline_ns = Dummy.set,
+            .take_timeout = Dummy.take,
+            .wake_read = Dummy.wake,
+        };
+        try testing.expectEqual(@as(?i96, null), rd_wake.effectivePollSliceNs());
+        const rd_no_wake: ReadDeadline = .{
+            .ctx = &dummy,
+            .set_deadline_ns = Dummy.set,
+            .take_timeout = Dummy.take,
+            .wake_read = null,
+        };
+        try testing.expectEqual(@as(?i96, 200 * std.time.ns_per_ms), rd_no_wake.effectivePollSliceNs());
+    }
 }
