@@ -155,12 +155,22 @@ pub const ReadDeadline = struct {
     /// Optional thread-safe, non-blocking callback invoked outside connection
     /// locks to unblock an in-progress transport read immediately.
     wake_read: ?*const fn (ctx: *anyopaque) void = null,
-    /// Maximum duration (ms) of a single transport read slice (`0` defaults to `200`).
-    poll_slice_ms: u64 = 200,
+    /// Maximum duration (ms) of a single transport read slice.
+    /// When `0` (default):
+    ///   - if `wake_read != null`: disables artificial periodic slicing and sleeps
+    ///     directly until the next protocol deadline (`idle_timeout_ms`,
+    ///     `keepalive_time_ms`, `head_timeout_ms`, `drain_timeout_ms`) or an
+    ///     explicit `wake_read` signal (zero idle `poll()` wakeups at CDN scale);
+    ///   - if `wake_read == null`: defaults to `200` ms so shutdown/cancel checks
+    ///     still run promptly.
+    /// Set a positive value (e.g. `200`) with `wake_read != null` only if you
+    /// rely on bare signal-safe `Server.stop.store(true)` without `requestStop()`.
+    poll_slice_ms: u64 = 0,
 
-    pub inline fn effectivePollSliceNs(self: ReadDeadline) i96 {
-        const ms: u64 = if (self.poll_slice_ms > 0) self.poll_slice_ms else 200;
-        return @as(i96, ms) * std.time.ns_per_ms;
+    pub inline fn effectivePollSliceNs(self: ReadDeadline) ?i96 {
+        if (self.poll_slice_ms > 0) return @as(i96, self.poll_slice_ms) * std.time.ns_per_ms;
+        if (self.wake_read != null) return null;
+        return 200 * std.time.ns_per_ms;
     }
 
     pub inline fn setDeadlineNs(self: ReadDeadline, duration_ns: u64) void {
@@ -383,12 +393,33 @@ pub fn validateInboundFrame(fh: ParsedHeader, payload: []const u8) ?ErrorCode {
     return null;
 }
 
+const char_flag_tchar: u8 = 1 << 0;
+const char_flag_lower_tchar: u8 = 1 << 1;
+const char_flag_field_val: u8 = 1 << 2;
+
+const char_flags: [256]u8 = blk: {
+    var tbl: [256]u8 = @splat(0);
+    for (0..256) |i| {
+        const ch: u8 = @intCast(i);
+        const is_alnum = (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or (ch >= '0' and ch <= '9');
+        const is_tchar = is_alnum or switch (ch) {
+            '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~' => true,
+            else => false,
+        };
+        const is_upper = ch >= 'A' and ch <= 'Z';
+        const is_fval = (ch >= 0x20 or ch == '\t') and ch != 0x7f;
+        var f: u8 = 0;
+        if (is_tchar) f |= char_flag_tchar;
+        if (is_tchar and !is_upper) f |= char_flag_lower_tchar;
+        if (is_fval) f |= char_flag_field_val;
+        tbl[i] = f;
+    }
+    break :blk tbl;
+};
+
 /// RFC 9110 §5.6.2 `tchar`: allowed characters in an HTTP token / field name.
-pub fn isTokenChar(ch: u8) bool {
-    return std.ascii.isAlphanumeric(ch) or switch (ch) {
-        '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~' => true,
-        else => false,
-    };
+pub inline fn isTokenChar(ch: u8) bool {
+    return (char_flags[ch] & char_flag_tchar) != 0;
 }
 
 /// RFC 9113 §8.2.1 & RFC 9110 §5.1 / §5.6.2: regular HTTP/2 field names MUST
@@ -397,7 +428,7 @@ pub fn isTokenChar(ch: u8) bool {
 pub fn isValidFieldName(name: []const u8) bool {
     if (name.len == 0) return false;
     for (name) |ch| {
-        if (std.ascii.isUpper(ch) or !isTokenChar(ch)) return false;
+        if ((char_flags[ch] & char_flag_lower_tchar) == 0) return false;
     }
     return true;
 }
@@ -409,7 +440,7 @@ pub fn isValidFieldName(name: []const u8) bool {
 pub fn isValidOutboundHeaderName(name: []const u8) bool {
     if (name.len == 0) return false;
     for (name) |ch| {
-        if (!isTokenChar(ch)) return false;
+        if ((char_flags[ch] & char_flag_tchar) == 0) return false;
     }
     return true;
 }
@@ -422,18 +453,20 @@ pub fn isValidFieldValue(value: []const u8) bool {
     if (value[0] == ' ' or value[0] == '\t') return false;
     if (value[value.len - 1] == ' ' or value[value.len - 1] == '\t') return false;
     for (value) |ch| {
-        if ((ch < 0x20 and ch != '\t') or ch == 0x7f) return false;
+        if ((char_flags[ch] & char_flag_field_val) == 0) return false;
     }
     return true;
 }
 
 /// RFC 9113 §8.2.2: connection-specific header fields forbidden in HTTP/2.
 pub fn isConnectionSpecificHeader(name: []const u8) bool {
-    const banned = [_][]const u8{ "connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade" };
-    for (banned) |b| {
-        if (std.ascii.eqlIgnoreCase(name, b)) return true;
-    }
-    return false;
+    return switch (name.len) {
+        7 => std.ascii.eqlIgnoreCase(name, "upgrade"),
+        10 => std.ascii.eqlIgnoreCase(name, "connection") or std.ascii.eqlIgnoreCase(name, "keep-alive"),
+        16 => std.ascii.eqlIgnoreCase(name, "proxy-connection"),
+        17 => std.ascii.eqlIgnoreCase(name, "transfer-encoding"),
+        else => false,
+    };
 }
 
 /// RFC 9110 §5.6.2 token (`tchar+`): used to validate `:method`.

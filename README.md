@@ -19,7 +19,8 @@ A dependency-free, transport-agnostic HTTP/2 (RFC 9113) and HPACK (RFC 7541) ser
 - **Client Connection Window & Timeouts**: `Client.Config.connection_window_size` defaults to **`8 MiB`** paired with `initial_window_size = 512 KiB` (`16:1` ratio so slow-reading streams cannot starve shared origin pools), and `frame_read_timeout_ms` defaults to **`30_000`** ms to bound mid-frame / `CONTINUATION` stalls and slow-trickle `DATA` frames even when `keepalive_time_ms == 0`.
 - **Client Outbound RFC 9218 Scheduling**: `Stream.send`, `Stream.sendVec`, and body-carrying `openStreamWithBody` share the 8-bucket `PriorityScheduler`. Streams at the same `urgency` with `incremental = false` (RFC 9218 default) are served FIFO when contended; set `.priority = .{ .urgency = ..., .incremental = true }` for round-robin interleaving.
 - **Outbound Header Validation**: `Response.header`, `Response.trailer`, `Client.openStream*`, and stateful `hpack.EncoderContext` pre-validate header names, values, `:path`, and `:authority`, returning `error.InvalidHeader` locally without mutating connection HPACK tables.
-- **Server Warm Stream Pool**: Each server connection caches up to `16` recycled `H2Stream` objects, each retaining up to `32 KiB` of warm `Arena` capacity plus `max(64 KiB, 2 × max_frame_size)` of `RxRing` capacity once exercised (~`1.5 MiB` worst-case per connection at default frame size).
+- **Warm Stream Pool**: Both `Server.Config.stream_pool_cap` and `Client.Config.stream_pool_cap` default to **`4`** recycled streams per connection (configurable `0..=16`; `0` disables per-connection retention) to bound idle memory across 100k+ CDN connections. Each cached server stream retains up to `32 KiB` of warm `Arena` capacity plus `max(64 KiB, 2 × max_frame_size)` of `RxRing` capacity once exercised.
+- **CDN Edge Deployment Tips**: When wrapping non-blocking C TLS shims (BoringSSL/OpenSSL), supply `ReadDeadline` with `wake_read != null` and default `poll_slice_ms = 0` (zero periodic `poll()` wakeups on idle connections; shut down via `srv.requestStop()`), delegate outbound write timeouts to the transport with `write_timeout_ms = 0` (eliminating per-frame `std.Io.Select` task spawning), and lower `max_header_list_size` to `32–64 KiB` on public edge listeners.
 
 ## Requirements
 
@@ -88,7 +89,7 @@ h2.serveConnWithOptions(&srv, &reader, &writer, .{
 srv.requestStop();
 ```
 
-> **Transport-managed `ReadDeadline` note**: Because an in-flight C `poll()` cannot be interrupted directly by `std.Io` task cancellation, `serveConnWithOptions` with `read_deadline != null` winds down via `srv.requestStop()`, read deadlines, and `wake_read` (with `io.checkCancel()` checked between transport read slices). Positive durations passed to `set_deadline_ns` are clamped to at least `1 ms`.
+> **Transport-managed `ReadDeadline` note**: Because an in-flight C `poll()` cannot be interrupted directly by `std.Io` task cancellation, `serveConnWithOptions` with `read_deadline != null` winds down via `srv.requestStop()`, read deadlines, and `wake_read` (with `io.checkCancel()` checked between transport read slices). With `wake_read != null` and default `poll_slice_ms = 0`, idle reads sleep directly until the next protocol deadline or `wake_read` with zero periodic wakeups (set `poll_slice_ms = 200` only if shutting down via bare signal-safe `srv.stop.store(true)` without `requestStop()`). Positive durations passed to `set_deadline_ns` are clamped to at least `1 ms`.
 
 ### Client
 
@@ -132,7 +133,7 @@ if (ev == .headers and !ev.headers.end_stream) {
 }
 ```
 
-> **Note**: Always call `stream.close()` when finished with a `*h2.Stream` so completed streams are reclaimed on long-lived connections. Do not call any `Stream` method (including `stream.close()`) once `client.deinit()` has started — if separate threads hold `*h2.Stream` handles with `defer stream.close()`, cancel the streams and `join()` those threads before calling `client.deinit()`.
+> **Note**: Always call `stream.close()` when finished with a `*h2.Stream` so completed streams are reclaimed on long-lived connections. Do not call any `Stream` method (including `stream.close()`) once `client.deinit()` has started — if separate threads hold `*h2.Stream` handles with `defer stream.close()`, cancel them by ID via `client.cancelStream(sid)` (never `stream.cancel()` across threads) and `join()` those threads before calling `client.deinit()`.
 
 ## Building & Testing
 

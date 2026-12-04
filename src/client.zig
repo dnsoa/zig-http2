@@ -190,6 +190,10 @@ pub const Config = struct {
     /// Max consecutive empty non-`END_STREAM` `DATA` frames allowed from the
     /// origin before tearing down with `GOAWAY(ENHANCE_YOUR_CALM)`. `0` disables.
     max_empty_data_frames: u32 = 32,
+    /// Per-connection warm recycled `Stream` pool size (`0..=16`). Defaults to
+    /// `4` to bound idle RAM across large CDN origin pools; set to `0` to disable
+    /// per-connection retention or up to `16` for bursty connections.
+    stream_pool_cap: u16 = 4,
 };
 
 const ClientConfig = Config;
@@ -405,7 +409,7 @@ pub const Stream = struct {
                     }
                 }
 
-                const quantum: i64 = if (c.sched.count > 1) @intCast(max_frame) else batch_cap;
+                const quantum: i64 = if (c.sched.shouldYieldPerFrame(self)) @intCast(max_frame) else batch_cap;
                 const avail = @min(self.send_window, c.conn_send_window);
                 const want: i64 = @intCast(@min(remaining, @as(usize, @intCast(@min(avail, quantum)))));
                 self.send_window -= want;
@@ -742,20 +746,29 @@ pub const Stream = struct {
     }
 
     /// Cancels the stream: wakes any local reader/sender, then sends
-    /// RST_STREAM(CANCEL) so the peer tears down its half. Safe to call from
-    /// another thread than the one blocked in `readEvent`/`send`. Stop using
-    /// the stream afterwards.
+    /// RST_STREAM(CANCEL) so the peer tears down its half.
+    ///
+    /// Concurrency note: only call on a live `*Stream` whose lifetime is owned
+    /// by the caller (never race `Stream.cancel()` with another thread calling
+    /// `Stream.close()`). For cross-thread cancellation of a stream owned by a
+    /// worker with `defer s.close()`, use `Client.cancelStream(sid)` instead so
+    /// stream teardown/pooling cannot cause a UAF or ABA cross-stream cancel.
+    /// Stop using the stream afterwards.
     pub fn cancel(self: *Stream) !void {
         const c = self.client;
         if (!c.tryBeginOp()) return error.ConnectionClosed;
         defer c.endOp();
-        // Hold `c.streams_mu` across `abortLocalLocked`, `wakeStreamSender`, and
-        // `noteEnd` so a worker woken from `readEvent`/`readBody`/`send` that
-        // immediately runs `defer s.close()` -> `removeStream()` blocks on
-        // `streams_mu` instead of freeing `self` while `cancel()` still touches it.
-        // Lock order: `streams_mu -> {recv_mu, send_mu, admit_mu}`.
+        // Hold `c.streams_mu` across membership verification, `abortLocalLocked`,
+        // `wakeStreamSender`, and `noteEnd` so a worker woken from
+        // `readEvent`/`readBody`/`send` that runs `defer s.close()` -> `removeStream()`
+        // blocks on `streams_mu` instead of freeing `self` while `cancel()` still
+        // touches it. Lock order: `streams_mu -> {recv_mu, send_mu, admit_mu}`.
         c.streams_mu.lockUncancelable(c.io);
         const sid = self.id;
+        if (c.streams.get(sid) != self) {
+            c.streams_mu.unlock(c.io);
+            return;
+        }
         const res = self.abortLocalLocked();
         c.noteEnd(self, true, true); // reset closes both directions
         c.streams_mu.unlock(c.io);
@@ -886,9 +899,10 @@ pub const Stream = struct {
 
 const HtsUpdate = frame_writer.HtsUpdate;
 const CancelledSlot = struct { sid: u31 = 0, recv_window: i64 = 0 };
+const op_waking_bit: u32 = 1 << 29;
 const op_wait_bit: u32 = 1 << 30;
 const op_sealed_bit: u32 = 1 << 31;
-const op_count_mask: u32 = ~(op_wait_bit | op_sealed_bit);
+const op_count_mask: u32 = ~(op_waking_bit | op_wait_bit | op_sealed_bit);
 
 fn clampAwakeNs64(ns: i96) i64 {
     return @intCast(std.math.clamp(ns, 0, std.math.maxInt(i64)));
@@ -967,8 +981,9 @@ pub const Client = struct {
     recently_cancelled: [64]CancelledSlot = @splat(.{}),
     recently_cancelled_pos: usize = 0,
 
-    /// Lock-free active user op counter + `deinit` wait/seal state (#46):
-    ///   bits 0..29 : active in-flight op count
+    /// Lock-free active user op counter + `deinit` wait/waking/seal state (#46):
+    ///   bits 0..28 : active in-flight op count
+    ///   bit 29     : `op_waking_bit` (last `endOp` inside `futexWake`; holds `deinit`)
     ///   bit 30     : `op_wait_bit` (`deinit` waiting for count to reach 0)
     ///   bit 31     : `op_sealed_bit` (drained & sealed; rejects late `close()`)
     op_state: std.atomic.Value(u32) = .init(0),
@@ -1166,6 +1181,8 @@ pub const Client = struct {
     /// threads (the reader thread may already be running). `time_ms == 0`
     /// disables keepalive; `timeout_ms == 0` falls back to `time_ms`.
     pub fn setKeepalive(self: *Client, time_ms: u64, timeout_ms: u64) void {
+        if (!self.tryBeginOp()) return;
+        defer self.endOp();
         self.wake_mu.lockUncancelable(self.io);
         const prev_time = self.keepalive_time_ms.load(.acquire);
         self.keepalive_timeout_ms.store(timeout_ms, .release);
@@ -1366,8 +1383,8 @@ pub const Client = struct {
     /// to return. Once `deinit` has begun, callers MUST NOT start any new
     /// `Client` or `Stream` calls — including `Stream.close()` (`deinit` frees
     /// every remaining `*Stream` itself). When separate threads hold `*Stream`
-    /// handles with `defer s.close()`, unblock them first (e.g. `s.cancel()`),
-    /// `join` those threads, and only then call `deinit()`.
+    /// handles with `defer s.close()`, unblock them first via
+    /// `client.cancelStream(sid)`, `join` those threads, and only then call `deinit()`.
     ///
     /// On concurrent `std.Io` backends, `deinit` wakes the reader watcher and
     /// cancels the in-flight `readVec` so `reader_thread.join` returns promptly
@@ -1392,10 +1409,17 @@ pub const Client = struct {
         }
 
         // Lock-free drain & seal (#46): wait for any in-flight user op to
-        // finish, then atomically flip `op_sealed_bit` once count == 0 so no
-        // late `Stream.close` can enter `removeStream` during table teardown.
+        // finish (including the last `endOp()`'s `futexWake` under `op_waking_bit`
+        // so `self` / `self.io` / `&self.op_state` are never freed while `endOp()`
+        // is still waking us), then ensure `op_sealed_bit` is set.
         var cur_op = self.op_state.fetchOr(op_wait_bit, .acq_rel) | op_wait_bit;
         while (true) {
+            if (cur_op == op_sealed_bit) break;
+            if ((cur_op & op_waking_bit) != 0) {
+                std.atomic.spinLoopHint();
+                cur_op = self.op_state.load(.acquire);
+                continue;
+            }
             if ((cur_op & op_count_mask) == 0) {
                 if (self.op_state.cmpxchgWeak(cur_op, op_sealed_bit, .acq_rel, .acquire)) |actual| {
                     cur_op = actual;
@@ -1467,7 +1491,8 @@ pub const Client = struct {
     fn tryBeginOp(self: *Client) bool {
         var cur = self.op_state.load(.monotonic);
         while (true) {
-            if (cur & op_sealed_bit != 0) return false;
+            if (cur & (op_sealed_bit | op_waking_bit) != 0) return false;
+            if ((cur & op_count_mask) == op_count_mask) return false;
             if (self.op_state.cmpxchgWeak(cur, cur + 1, .acquire, .monotonic)) |actual| {
                 cur = actual;
                 continue;
@@ -1477,15 +1502,33 @@ pub const Client = struct {
     }
 
     fn endOp(self: *Client) void {
-        const prev = self.op_state.fetchSub(1, .acq_rel);
-        std.debug.assert((prev & op_count_mask) > 0);
-        if (prev == (op_wait_bit | 1)) {
-            self.io.futexWake(u32, &self.op_state.raw, 1);
+        const io = self.io;
+        var cur = self.op_state.load(.monotonic);
+        while (true) {
+            std.debug.assert((cur & op_count_mask) > 0);
+            if (cur == (op_wait_bit | 1)) {
+                // Handshake with `deinit()`: keep `op_waking_bit` set across
+                // `futexWake` so `deinit()` cannot return and let the caller
+                // free `self` before `futexWake(&self.op_state.raw)` finishes.
+                if (self.op_state.cmpxchgWeak(cur, op_waking_bit, .acq_rel, .monotonic)) |actual| {
+                    cur = actual;
+                    continue;
+                }
+                io.futexWake(u32, &self.op_state.raw, 1);
+                // Last touch of `self`: pure release store into sealed state.
+                self.op_state.store(op_sealed_bit, .release);
+                return;
+            }
+            if (self.op_state.cmpxchgWeak(cur, cur - 1, .acq_rel, .monotonic)) |actual| {
+                cur = actual;
+                continue;
+            }
+            return;
         }
     }
 
     inline fn isSealed(self: *const Client) bool {
-        return (self.op_state.load(.acquire) & op_sealed_bit) != 0;
+        return (self.op_state.load(.acquire) & (op_sealed_bit | op_waking_bit)) != 0;
     }
 
     fn ackPeerSettings(self: *Client, hts_update: ?HtsUpdate) !void {
@@ -1889,7 +1932,7 @@ pub const Client = struct {
         self.admit_mu.unlock(self.io);
 
         const fw = self.writer();
-        fw.lock();
+        fw.lockForBatch();
         if (fw.broken) {
             fw.unlock();
             self.admitCancel();
@@ -2031,17 +2074,29 @@ pub const Client = struct {
         }
 
         const hdr_end_stream = end_stream and body.len == 0;
+        const data_end_stream = end_stream and all_sent;
+        const data_slice = body[0..first_chunk];
         // Reload peer `SETTINGS_MAX_FRAME_SIZE` AFTER `drainCtrlTimedLocked()` flushed
         // any queued `SETTINGS(ACK)` so we never emit an oversized frame post-ACK.
         const write_max: usize = self.peer_max_frame.load(.acquire);
-        const open_err: ?anyerror = if (p2.runTimed(self.io, fw.write_timeout_ms, writeOpenStreamThunk, .{
+        const hdr_frames = @max(@as(usize, 1), (fw.hpack_buf.items.len + write_max - 1) / write_max);
+        const data_frames = if (data_slice.len == 0) @as(usize, 0) else (data_slice.len + write_max - 1) / write_max;
+        const wire_bytes = (hdr_frames + data_frames) * 9 + fw.hpack_buf.items.len + data_slice.len;
+        const open_err: ?anyerror = if (data_end_stream and fw.canDeferBatchFlush(wire_bytes)) blk: {
+            fw.writeHeaderBlockLocked(sid, hdr_end_stream, write_max, fw.hpack_buf.items) catch |e| break :blk e;
+            if (data_slice.len > 0) {
+                fw.writeDataFramesLocked(sid, data_slice, true, write_max) catch |e| break :blk e;
+            }
+            fw.ctrl_unflushed = true;
+            break :blk null;
+        } else if (p2.runTimed(self.io, fw.write_timeout_ms, writeOpenStreamThunk, .{
             fw,
             sid,
             write_max,
             fw.hpack_buf.items,
-            body[0..first_chunk],
+            data_slice,
             hdr_end_stream,
-            end_stream and all_sent,
+            data_end_stream,
         })) |_|
             null
         else |e|
@@ -2110,12 +2165,13 @@ pub const Client = struct {
             }
             const owed = st.unconsumedFcCost();
             self.releaseSlot(st);
-            const can_pool = !st.cancelled and st.queue.items.len == st.q_head;
+            const pool_limit = @min(@as(usize, self.cfg.stream_pool_cap), client_stream_pool_cap);
+            const can_pool = pool_limit > 0 and !st.cancelled and st.queue.items.len == st.q_head;
             var recycled = false;
             if (can_pool and !self.dead.load(.acquire) and !self.isSealed()) {
                 st.resetForPool(self.gpa, self.rxRetainCap());
                 self.streams_mu.lockUncancelable(self.io);
-                if (!self.isSealed() and !self.dead.load(.acquire) and self.stream_pool_len < client_stream_pool_cap) {
+                if (!self.isSealed() and !self.dead.load(.acquire) and self.stream_pool_len < pool_limit) {
                     self.stream_pool[self.stream_pool_len] = st;
                     self.stream_pool_len += 1;
                     recycled = true;
@@ -2142,16 +2198,27 @@ pub const Client = struct {
     fn borrowScratch(self: *Client, needed: usize) ![]u8 {
         if (needed == 0) return &.{};
         if (self.rx_scratch.capacity < needed) {
-            try self.rx_scratch.ensureTotalCapacity(self.gpa, @max(@as(usize, p2.our_max_frame_size), needed));
+            const target = @max(@as(usize, p2.our_max_frame_size), needed);
+            const max_f: usize = self.maxRecvFrame();
+            // Clamp growth via `ensureTotalCapacityPrecise` when approaching
+            // `max_f` so `ArrayList`'s 1.5x growth factor never overshoots
+            // `releaseScratch`'s retention ceiling on full-sized frames.
+            if (target >= max_f / 2) {
+                try self.rx_scratch.ensureTotalCapacityPrecise(self.gpa, @max(target, max_f));
+            } else {
+                try self.rx_scratch.ensureTotalCapacity(self.gpa, target);
+            }
         }
         self.rx_scratch.items.len = needed;
         return self.rx_scratch.items;
     }
 
-    /// Releases oversized transient `rx_scratch` capacity (> 64 KiB) after large
-    /// frame bursts so idle connections do not pin megabyte frame buffers.
+    /// Releases oversized transient `rx_scratch` capacity above
+    /// `max(64 KiB, maxRecvFrame())` so high-throughput frames up to the
+    /// configured `max_frame_size` reuse `rx_scratch` without per-frame realloc.
     fn releaseScratch(self: *Client) void {
-        if (self.rx_scratch.capacity > p2.rx_ring_retain_cap) {
+        const retain = @max(p2.rx_ring_retain_cap, @as(usize, self.maxRecvFrame()));
+        if (self.rx_scratch.capacity > retain) {
             self.rx_scratch.clearAndFree(self.gpa);
         }
     }
@@ -2211,7 +2278,9 @@ pub const Client = struct {
             };
             defer self.releaseScratch();
             if (payload.len > 0) {
-                const read_res = if (fh.ftype == .data)
+                const read_res = if (self.r.bufferedLen() >= payload.len)
+                    self.r.readSliceAll(payload)
+                else if (fh.ftype == .data)
                     self.readBytesProgressBounded(payload)
                 else
                     self.readBytesBoundedSince(payload, Io.Timestamp.now(self.io, .awake).nanoseconds);
@@ -3414,6 +3483,9 @@ pub const Client = struct {
     }
 
     fn readBytesProgressBounded(self: *Client, dst: []u8) !void {
+        if (self.r.bufferedLen() >= dst.len) {
+            return self.r.readSliceAll(dst);
+        }
         var got: usize = 0;
         const start_ns = Io.Timestamp.now(self.io, .awake).nanoseconds;
         var last_progress_ns: i96 = start_ns;
@@ -3447,6 +3519,9 @@ pub const Client = struct {
     }
 
     fn readFrameHeader(self: *Client, hb: *[9]u8) !void {
+        if (self.r.bufferedLen() >= hb.len) {
+            return self.r.readSliceAll(hb);
+        }
         var got: usize = 0;
         var mid_start_ns: i96 = Io.Timestamp.now(self.io, .awake).nanoseconds;
         while (got < hb.len) {
@@ -3555,16 +3630,23 @@ pub const Client = struct {
                 continue;
             }
 
-            var wait_ns: i96 = slice_ns;
+            var wait_ns_opt: ?i96 = slice_ns;
             if (earliest_dl) |dl| {
-                wait_ns = @min(wait_ns, dl - now_ns);
+                const rem = dl - now_ns;
+                wait_ns_opt = if (wait_ns_opt) |w| @min(w, rem) else rem;
             }
             if (ping_dl_ns) |pdl| {
-                wait_ns = @min(wait_ns, pdl - now_ns);
+                const rem = pdl - now_ns;
+                wait_ns_opt = if (wait_ns_opt) |w| @min(w, rem) else rem;
             }
-            if (wait_ns <= 0) continue;
-            _ = rd.take_timeout(rd.ctx);
-            rd.setDeadlineNs(@intCast(@min(wait_ns, @as(i96, std.math.maxInt(u64)))));
+            if (wait_ns_opt) |wait_ns| {
+                if (wait_ns <= 0) continue;
+                _ = rd.take_timeout(rd.ctx);
+                rd.setDeadlineNs(@intCast(@min(wait_ns, @as(i96, std.math.maxInt(u64)))));
+            } else {
+                _ = rd.take_timeout(rd.ctx);
+                rd.setDeadlineNs(0);
+            }
             const n = p2.readSome(self.r, dst) catch |err| {
                 if (err == error.ReadFailed and rd.take_timeout(rd.ctx)) continue;
                 return err;
@@ -11453,5 +11535,125 @@ test "Client P1/P2/P3 hardening regressions: non-Threaded guard, conn low-water 
         for (0..6) |_| ctWrite(&asw.interface, .continuation, 0, s1.id, "") catch break;
         const code = try ctReadGoawayCode(testing.allocator, &asr.interface);
         try testing.expectEqual(@as(u32, @backingInt(p2.ErrorCode.enhance_your_calm)), code);
+    }
+}
+
+test "CDN audit: Client.endOp/deinit immediate heap destroy (no self.io/futex UAF), setKeepalive lifecycle, stream_pool_cap, and releaseScratch > 64 KiB" {
+    const io = testing.io;
+    const mkStream = struct {
+        fn make(fd: std.posix.fd_t) net.Stream {
+            return .{ .socket = .{
+                .handle = fd,
+                .address = net.IpAddress.parse("127.0.0.1", 0) catch unreachable,
+            } };
+        }
+    }.make;
+
+    // 1. Stress `client.deinit(); gpa.destroy(client);` IMMEDIATELY while an in-flight
+    //    `readEvent` + `setKeepalive` thread exits through `endOp()`. Under `testing.allocator`
+    //    (`0xaa` free poisoning), touching `self.io` or `&self.op_state` after `deinit` returns
+    //    would immediately crash or corrupt freed memory.
+    for (0..24) |_| {
+        var fds: [2]c_int = undefined;
+        if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds) != 0) return error.SocketPairFailed;
+        defer _ = std.c.close(fds[0]);
+        defer _ = std.c.close(fds[1]);
+
+        var crbuf: [4096]u8 = undefined;
+        var cwbuf: [4096]u8 = undefined;
+        var csr = mkStream(fds[0]).reader(io, &crbuf);
+        var csw = mkStream(fds[0]).writer(io, &cwbuf);
+
+        const client = try testing.allocator.create(Client);
+        try client.initWithConfig(io, testing.allocator, &csr.interface, &csw.interface, .{
+            .write_timeout_ms = 0,
+            .stream_pool_cap = 0,
+        });
+
+        var arbuf: [4096]u8 = undefined;
+        var awbuf: [4096]u8 = undefined;
+        var asr = mkStream(fds[1]).reader(io, &arbuf);
+        var asw = mkStream(fds[1]).writer(io, &awbuf);
+        try ctHandshake(&asr.interface, &asw.interface);
+
+        const s = try client.openStream(.{ .path = "/deinit-race" }, true);
+        var rf = try ctRead(testing.allocator, &asr.interface);
+        rf.deinit(testing.allocator);
+
+        const RaceReader = struct {
+            s: *Stream,
+            entered: Io.Event = .unset,
+            fn run(self: *@This()) void {
+                var arena = std.heap.ArenaAllocator.init(testing.allocator);
+                defer arena.deinit();
+                self.entered.set(testing.io);
+                _ = self.s.readEvent(arena.allocator()) catch {};
+            }
+        };
+        var rr: RaceReader = .{ .s = s };
+        const rt = try std.Thread.spawn(.{}, RaceReader.run, .{&rr});
+        try rr.entered.wait(io);
+        // Yield briefly so `rt` enters `tryBeginOp()` and parks in `readEvent`,
+        // then call `setKeepalive` and immediately destroy the heap-allocated `Client`.
+        Io.sleep(io, .{ .nanoseconds = 2 * std.time.ns_per_ms }, .awake) catch {};
+        client.setKeepalive(10_000, 5_000);
+        client.deinit();
+        testing.allocator.destroy(client);
+        rt.join();
+    }
+
+    // 2. Verify `stream_pool_cap = 0` disables pooling and `releaseScratch` retains `max_frame_size = 128 KiB`.
+    {
+        var fds: [2]c_int = undefined;
+        if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds) != 0) return error.SocketPairFailed;
+        defer _ = std.c.close(fds[0]);
+        defer _ = std.c.close(fds[1]);
+
+        var crbuf: [4096]u8 = undefined;
+        var cwbuf: [4096]u8 = undefined;
+        var csr = mkStream(fds[0]).reader(io, &crbuf);
+        var csw = mkStream(fds[0]).writer(io, &cwbuf);
+        var client: Client = undefined;
+        try client.initWithConfig(io, testing.allocator, &csr.interface, &csw.interface, .{
+            .max_frame_size = 128 * 1024,
+            .stream_pool_cap = 0,
+            .write_timeout_ms = 0,
+        });
+        defer client.deinit();
+
+        var arbuf: [4096]u8 = undefined;
+        var awbuf: [4096]u8 = undefined;
+        var asr = mkStream(fds[1]).reader(io, &arbuf);
+        var asw = mkStream(fds[1]).writer(io, &awbuf);
+        try ctHandshake(&asr.interface, &asw.interface);
+
+        const s = try client.openStream(.{ .method = "GET", .path = "/no-pool" }, true);
+        var rf = try ctRead(testing.allocator, &asr.interface);
+        rf.deinit(testing.allocator);
+        try ctWrite(&asw.interface, .headers, p2.flag_end_headers | p2.flag_end_stream, s.id, &[_]u8{0x88});
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        _ = try s.readEvent(arena.allocator());
+        s.close();
+        try testing.expectEqual(@as(usize, 0), client.stream_pool_len);
+
+        // Verify `releaseScratch` retains up to configured `max_frame_size = 128 KiB`.
+        var fake_buf: [64]u8 = undefined;
+        var fake_r = Io.Reader.fixed(&fake_buf);
+        var fake_w = Io.Writer.fixed(&fake_buf);
+        var scratch_client: Client = .{
+            .io = io,
+            .gpa = testing.allocator,
+            .r = &fake_r,
+            .w = &fake_w,
+            .dec = hpack.Decoder.init(testing.allocator, 4096),
+            .cfg = .{ .max_frame_size = 128 * 1024 },
+        };
+        defer scratch_client.deinit();
+        const sl = try scratch_client.borrowScratch(128 * 1024);
+        try testing.expectEqual(@as(usize, 128 * 1024), sl.len);
+        const cap_before = scratch_client.rx_scratch.capacity;
+        scratch_client.releaseScratch();
+        try testing.expectEqual(cap_before, scratch_client.rx_scratch.capacity);
     }
 }

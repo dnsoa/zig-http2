@@ -101,6 +101,17 @@ pub fn PriorityScheduler(comptime Node: type) type {
             const cur_top = self.top() orelse return true;
             return st.priority.urgency < cur_top.priority.urgency;
         }
+
+        /// Returns `true` when `st` (currently at `top()`) shares its urgency
+        /// bucket with another stream and has `incremental = true`, so outbound
+        /// writes should yield per single `max_frame` for round-robin fairness.
+        /// Sequential (`incremental = false`) or sole-in-bucket top streams can
+        /// coalesce up to full `batch_cap` (64 KiB) even while lower-urgency
+        /// streams wait behind them.
+        pub fn shouldYieldPerFrame(self: *const Self, st: *const Node) bool {
+            _ = self;
+            return st.priority.incremental and st.sched_next != null;
+        }
     };
 }
 

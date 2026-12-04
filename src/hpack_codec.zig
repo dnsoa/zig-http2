@@ -350,17 +350,21 @@ pub const DynamicTable = struct {
         errdefer if (new_storage_opt) |buf| gpa.free(buf);
 
         // Compute surviving count after eviction to decide whether `slots` must grow.
+        // `self.slots.len` is always 0 or a power of 2 so index wrap uses `& mask`.
         var surv_count = self.count;
         var surv_size = self.current_size;
+        const old_slot_mask = self.slots.len -% 1;
         while (surv_count > 0 and surv_size > self.max_size - entry_size) {
-            const oldest_phys = (self.head + surv_count - 1) % self.slots.len;
+            const oldest_phys = (self.head + surv_count - 1) & old_slot_mask;
             const oldest_sl = self.slots[oldest_phys];
             surv_size -= @as(usize, oldest_sl.name_len) + @as(usize, oldest_sl.value_len) + 32;
             surv_count -= 1;
         }
         const new_slots_opt: ?[]Slot = if (surv_count == self.slots.len) blk: {
-            const min_slots = @max(@as(usize, 16), (self.max_size / 32) + 1);
-            const new_cap: usize = @max(min_slots, if (self.slots.len == 0) 16 else self.slots.len * 2);
+            const min_needed = @max(@as(usize, 16), (self.max_size / 32) + 1);
+            const min_pow2 = std.math.ceilPowerOfTwo(usize, min_needed) catch return error.OutOfMemory;
+            const doubled = if (self.slots.len == 0) @as(usize, 16) else (std.math.mul(usize, self.slots.len, 2) catch return error.OutOfMemory);
+            const new_cap: usize = @max(min_pow2, doubled);
             break :blk try gpa.alloc(Slot, new_cap);
         } else null;
 
@@ -373,9 +377,10 @@ pub const DynamicTable = struct {
             // Compact live entries oldest-first so physical order matches `write_pos`.
             var pos: usize = 0;
             var rev: usize = self.count;
+            const slot_mask = self.slots.len -% 1;
             while (rev > 0) {
                 rev -= 1;
-                const phys = (self.head + rev) % self.slots.len;
+                const phys = (self.head + rev) & slot_mask;
                 const sl = &self.slots[phys];
                 const sl_bytes: usize = @as(usize, sl.name_len) + @as(usize, sl.value_len);
                 @memcpy(new_storage[pos .. pos + sl_bytes], self.storage[sl.offset .. sl.offset + sl_bytes]);
@@ -387,8 +392,9 @@ pub const DynamicTable = struct {
             self.write_pos = pos;
         }
         if (new_slots_opt) |new_slots| {
+            const slot_mask = self.slots.len -% 1;
             for (0..self.count) |i| {
-                new_slots[i] = self.slots[(self.head + i) % self.slots.len];
+                new_slots[i] = self.slots[(self.head + i) & slot_mask];
             }
             if (self.slots.len > 0) gpa.free(self.slots);
             self.slots = new_slots;
@@ -398,8 +404,9 @@ pub const DynamicTable = struct {
         if (self.count == 0 or self.write_pos + str_len > self.storage.len) {
             self.write_pos = 0;
         }
+        const cur_slot_mask = self.slots.len - 1;
         if (self.count > 0) {
-            const oldest = self.slots[(self.head + self.count - 1) % self.slots.len];
+            const oldest = self.slots[(self.head + self.count - 1) & cur_slot_mask];
             const oldest_start: usize = oldest.offset;
             const oldest_end: usize = oldest_start + oldest.name_len + oldest.value_len;
             std.debug.assert(self.write_pos + str_len <= oldest_start or self.write_pos >= oldest_end);
@@ -410,7 +417,7 @@ pub const DynamicTable = struct {
         if (value.len > 0) @memcpy(self.storage[off + name.len .. off + str_len], value);
         self.write_pos = off + str_len;
 
-        self.head = if (self.head == 0) self.slots.len - 1 else self.head - 1;
+        self.head = (self.head -% 1) & cur_slot_mask;
         self.slots[self.head] = .{
             .offset = @intCast(off),
             .name_len = @intCast(name.len),
@@ -428,7 +435,7 @@ pub const DynamicTable = struct {
     /// Evicts the oldest entry (logical index `count - 1`) in O(1) with zero frees.
     fn evictOne(self: *Self) void {
         if (self.count == 0) return;
-        const tail = (self.head + self.count - 1) % self.slots.len;
+        const tail = (self.head + self.count - 1) & (self.slots.len - 1);
         const sl = self.slots[tail];
         self.count -= 1;
         self.current_size -= @as(usize, sl.name_len) + @as(usize, sl.value_len) + 32;
@@ -441,7 +448,7 @@ pub const DynamicTable = struct {
     /// Gets an entry by index (0-based within the dynamic table, newest first).
     pub fn get(self: *const Self, index: usize) ?StaticTable.Entry {
         if (index >= self.count) return null;
-        const sl = self.slots[(self.head + index) % self.slots.len];
+        const sl = self.slots[(self.head + index) & (self.slots.len - 1)];
         const n_off: usize = sl.offset;
         const v_off: usize = n_off + sl.name_len;
         return .{
@@ -451,13 +458,15 @@ pub const DynamicTable = struct {
     }
 
     /// Searches the dynamic table (newest-first) for an exact `(name, value)`
-    /// or `name`-only match using `name_len` + 32-bit FNV-1a pre-filtering.
+    /// or `name`-only match using `name_len` + 32-bit FNV-1a pre-filtering
+    /// and power-of-2 bitmask indexing (zero hardware division).
     pub fn find(self: *const Self, name: []const u8, value: []const u8) Match {
         if (self.count == 0) return .{};
         const h = hashExact(name);
+        const mask = self.slots.len - 1;
         var name_only: ?usize = null;
         for (0..self.count) |i| {
-            const sl = self.slots[(self.head + i) % self.slots.len];
+            const sl = self.slots[(self.head + i) & mask];
             if (sl.name_len != name.len or sl.name_hash != h) continue;
             const n_off: usize = sl.offset;
             if (!mem.eql(u8, self.storage[n_off .. n_off + sl.name_len], name)) continue;
@@ -724,143 +733,160 @@ pub const HuffmanCodec = struct {
         return out;
     }
 
-    /// Decodes a symbol for a given top-8-bit window when the shortest matching
-    /// code is ≤8 bits (the common case — most ASCII). `len == 0` marks windows
-    /// whose shortest code is longer (rare bytes); those take the slow path.
-    const FastDecode = struct { sym: u8, len: u4 };
-    const fast_decode_table = blk: {
-        @setEvalBranchQuota(300_000);
-        var t: [256]FastDecode = undefined;
-        for (0..256) |w| {
-            var entry: FastDecode = .{ .sym = 0, .len = 0 };
-            var L: usize = 5;
-            while (L <= 8) : (L += 1) {
-                const want: u32 = @intCast(w >> @intCast(8 - L));
-                for (codes, 0..) |code, sym| {
-                    if (lengths[sym] == L and code == want) {
-                        entry = .{ .sym = @intCast(sym), .len = @intCast(L) };
+    const flag_emit: u8 = 1 << 0;
+    const flag_accept: u8 = 1 << 1;
+    const flag_fail: u8 = 1 << 2;
+
+    const NibbleTrans = struct {
+        next_state: u8,
+        sym: u8,
+        flags: u8,
+        _pad: u8 = 0,
+    };
+
+    /// Comptime-built RFC 7541 Appendix B 4-bit nibble DFA (`256 states × 16`
+    /// transitions = 16 KiB in `.rodata`). Because the shortest Huffman code is
+    /// 5 bits (`> 4`), every nibble emits at most 1 symbol, decoding each input
+    /// byte in exactly 2 table lookups with zero inner loops or bit-length scans
+    /// while validating EOS / <=7-bit all-1s padding via `flag_accept` / `flag_fail`.
+    const nibble_table: [256][16]NibbleTrans = blk: {
+        @setEvalBranchQuota(400_000);
+        const invalid_node: u16 = 0xffff;
+        const TrieNode = struct {
+            child: [2]u16 = .{ invalid_node, invalid_node },
+            is_leaf: bool = false,
+            is_eos: bool = false,
+            sym: u8 = 0,
+            state_id: u16 = invalid_node,
+        };
+
+        var nodes: [600]TrieNode = @splat(.{});
+        var node_count: u16 = 1; // 0 = root
+
+        // Insert all 256 byte symbols.
+        for (codes, 0..) |code, sym| {
+            const len = lengths[sym];
+            var cur: u16 = 0;
+            var shift: u8 = len;
+            while (shift > 0) {
+                shift -= 1;
+                const bit: u1 = @intCast((code >> @intCast(shift)) & 1);
+                if (nodes[cur].child[bit] == invalid_node) {
+                    nodes[cur].child[bit] = node_count;
+                    node_count += 1;
+                }
+                cur = nodes[cur].child[bit];
+            }
+            if (nodes[cur].is_leaf) @compileError("Duplicate Huffman code");
+            nodes[cur].is_leaf = true;
+            nodes[cur].sym = @intCast(sym);
+        }
+
+        // Insert 30-bit all-1s EOS symbol (0x3fffffff).
+        {
+            var cur: u16 = 0;
+            for (0..30) |_| {
+                if (nodes[cur].child[1] == invalid_node) {
+                    nodes[cur].child[1] = node_count;
+                    node_count += 1;
+                }
+                cur = nodes[cur].child[1];
+            }
+            nodes[cur].is_leaf = true;
+            nodes[cur].is_eos = true;
+        }
+
+        // Assign compact state IDs `0..255` to every internal node (`0` = root).
+        var internal_to_node: [256]u16 = @splat(invalid_node);
+        var state_count: u16 = 0;
+        for (0..node_count) |idx| {
+            if (!nodes[idx].is_leaf) {
+                nodes[idx].state_id = state_count;
+                internal_to_node[state_count] = @intCast(idx);
+                state_count += 1;
+            }
+        }
+        if (state_count != 256) @compileError("Expected exactly 256 internal Huffman states");
+
+        // Mark accepting states: root (depth 0) + all-1s EOS prefix of depth 1..7.
+        var accepting: [256]bool = @splat(false);
+        {
+            var cur: u16 = 0;
+            accepting[nodes[cur].state_id] = true;
+            for (0..7) |_| {
+                cur = nodes[cur].child[1];
+                if (cur == invalid_node or nodes[cur].is_leaf) @compileError("Unexpected short EOS");
+                accepting[nodes[cur].state_id] = true;
+            }
+        }
+
+        // Build 256 × 16 nibble transition table.
+        var tbl: [256][16]NibbleTrans = undefined;
+        for (0..256) |st| {
+            const start_node = internal_to_node[st];
+            for (0..16) |nib| {
+                var cur: u16 = start_node;
+                var emit_sym: u8 = 0;
+                var flags: u8 = 0;
+                for (0..4) |bi| {
+                    const bit: u1 = @intCast((nib >> @intCast(3 - bi)) & 1);
+                    const child = nodes[cur].child[bit];
+                    if (child == invalid_node) {
+                        flags = flag_fail;
                         break;
                     }
-                }
-                if (entry.len != 0) break;
-            }
-            t[w] = entry;
-        }
-        break :blk t;
-    };
-
-    const CanonicalTable = struct {
-        first_code: [31]u32,
-        count: [31]u16,
-        offset: [31]u16,
-        syms: [256]u8,
-    };
-
-    /// Comptime-built canonical Huffman lookup table (~450 bytes in `.rodata`).
-    /// Eliminates the O(256) linear scan per bit-length on long (9..30-bit) symbols,
-    /// turning every length probe into an O(1) range check + table lookup.
-    const canonical: CanonicalTable = blk: {
-        @setEvalBranchQuota(20_000);
-        var tbl: CanonicalTable = .{
-            .first_code = @splat(0),
-            .count = @splat(0),
-            .offset = @splat(0),
-            .syms = @splat(0),
-        };
-        var out_idx: u16 = 0;
-        var L: u8 = 5;
-        while (L <= 30) : (L += 1) {
-            tbl.offset[L] = out_idx;
-            var min_c: u32 = std.math.maxInt(u32);
-            var cnt: u16 = 0;
-            for (codes, 0..) |c, sym| {
-                if (lengths[sym] == L) {
-                    if (c < min_c) min_c = c;
-                    cnt += 1;
-                }
-            }
-            tbl.count[L] = cnt;
-            tbl.first_code[L] = if (cnt > 0) min_c else 0;
-            if (cnt > 0) {
-                var seen: [256]bool = @splat(false);
-                for (codes, 0..) |c, sym| {
-                    if (lengths[sym] == L) {
-                        const delta = c - min_c;
-                        if (delta >= cnt) @compileError("Huffman table is not canonical");
-                        if (seen[delta]) @compileError("Duplicate Huffman code");
-                        seen[delta] = true;
-                        tbl.syms[out_idx + @as(u16, @intCast(delta))] = @intCast(sym);
+                    if (nodes[child].is_leaf) {
+                        if (nodes[child].is_eos) {
+                            flags = flag_fail;
+                            break;
+                        }
+                        if ((flags & flag_emit) != 0) @compileError("Two symbols emitted in 4 bits");
+                        emit_sym = nodes[child].sym;
+                        flags |= flag_emit;
+                        cur = 0; // reset to root for remaining bits in nibble
+                    } else {
+                        cur = child;
                     }
                 }
-                out_idx += cnt;
+                if ((flags & flag_fail) != 0) {
+                    tbl[st][nib] = .{ .next_state = 0, .sym = 0, .flags = flag_fail };
+                } else {
+                    const next_st: u8 = @intCast(nodes[cur].state_id);
+                    if (accepting[next_st]) flags |= flag_accept;
+                    tbl[st][nib] = .{ .next_state = next_st, .sym = emit_sym, .flags = flags };
+                }
             }
         }
         break :blk tbl;
     };
 
-    inline fn lookupCanonical(L: u5, cand: u64) ?u8 {
-        const cnt = canonical.count[L];
-        if (cnt == 0) return null;
-        const first: u64 = canonical.first_code[L];
-        if (cand >= first and cand < first + cnt) {
-            return canonical.syms[canonical.offset[L] + @as(u16, @intCast(cand - first))];
-        }
-        return null;
-    }
-
-    /// Decodes Huffman-encoded `data` in a single pass into `out`, validating
-    /// codes and RFC 7541 §5.2 EOS padding.
+    /// Decodes Huffman-encoded `data` in a single pass into `out` via the 4-bit
+    /// nibble DFA, validating codes and RFC 7541 §5.2 EOS padding.
     pub fn decodeBoundedInto(data: []const u8, out: []u8) !usize {
         var pos: usize = 0;
-        var bit_buffer: u64 = 0;
-        var bit_count: u6 = 0;
+        var state: u8 = 0;
+        var accept: bool = true;
 
         for (data) |byte| {
-            bit_buffer = (bit_buffer << 8) | byte;
-            bit_count += 8;
-
-            while (bit_count >= 5) {
-                if (bit_count >= 8) {
-                    const peek: u8 = @intCast((bit_buffer >> (bit_count - 8)) & 0xFF);
-                    const e = fast_decode_table[peek];
-                    if (e.len != 0) {
-                        if (pos >= out.len) return error.BufferTooSmall;
-                        out[pos] = e.sym;
-                        pos += 1;
-                        bit_count -= e.len;
-                        continue;
-                    }
-                }
-                var matched = false;
-                var L: u5 = if (bit_count >= 8) 9 else 5;
-                while (L <= 30 and L <= bit_count) : (L += 1) {
-                    const shift: u6 = @intCast(bit_count - L);
-                    const mask: u64 = (@as(u64, 1) << L) - 1;
-                    const cand: u64 = (bit_buffer >> shift) & mask;
-                    if (lookupCanonical(L, cand)) |sym| {
-                        if (pos >= out.len) return error.BufferTooSmall;
-                        out[pos] = sym;
-                        pos += 1;
-                        bit_count -= L;
-                        matched = true;
-                        break;
-                    }
-                }
-                if (!matched) {
-                    // RFC 7541 §5.2: 30 bits is the longest code; no match means
-                    // malformed input or an illegal in-stream EOS symbol, and
-                    // bounds bit_count < 38 so `u6` never overflows.
-                    if (bit_count >= 30) return error.InvalidHuffmanCode;
-                    break;
-                }
+            const t1 = nibble_table[state][byte >> 4];
+            if ((t1.flags & flag_fail) != 0) return error.InvalidHuffmanCode;
+            if ((t1.flags & flag_emit) != 0) {
+                if (pos >= out.len) return error.BufferTooSmall;
+                out[pos] = t1.sym;
+                pos += 1;
             }
+            const t2 = nibble_table[t1.next_state][byte & 0x0f];
+            if ((t2.flags & flag_fail) != 0) return error.InvalidHuffmanCode;
+            if ((t2.flags & flag_emit) != 0) {
+                if (pos >= out.len) return error.BufferTooSmall;
+                out[pos] = t2.sym;
+                pos += 1;
+            }
+            state = t2.next_state;
+            accept = (t2.flags & flag_accept) != 0;
         }
 
-        if (bit_count > 7) return error.InvalidHuffmanPadding;
-        if (bit_count > 0) {
-            const mask = (@as(u64, 1) << bit_count) - 1;
-            if ((bit_buffer & mask) != mask) return error.InvalidHuffmanPadding;
-        }
+        if (!accept) return error.InvalidHuffmanPadding;
         return pos;
     }
 
@@ -868,38 +894,19 @@ pub const HuffmanCodec = struct {
     /// exact-length `out` slice (`out.len == needed`).
     pub fn decodeExactInto(data: []const u8, out: []u8) void {
         var pos: usize = 0;
-        var bit_buffer: u64 = 0;
-        var bit_count: u6 = 0;
+        var state: u8 = 0;
         for (data) |byte| {
-            bit_buffer = (bit_buffer << 8) | byte;
-            bit_count += 8;
-            while (bit_count >= 5) {
-                if (bit_count >= 8) {
-                    const peek: u8 = @intCast((bit_buffer >> (bit_count - 8)) & 0xFF);
-                    const e = fast_decode_table[peek];
-                    if (e.len != 0) {
-                        out[pos] = e.sym;
-                        pos += 1;
-                        bit_count -= e.len;
-                        continue;
-                    }
-                }
-                var matched = false;
-                var L: u5 = if (bit_count >= 8) 9 else 5;
-                while (L <= 30 and L <= bit_count) : (L += 1) {
-                    const shift: u6 = @intCast(bit_count - L);
-                    const mask: u64 = (@as(u64, 1) << L) - 1;
-                    const cand: u64 = (bit_buffer >> shift) & mask;
-                    if (lookupCanonical(L, cand)) |sym| {
-                        out[pos] = sym;
-                        pos += 1;
-                        bit_count -= L;
-                        matched = true;
-                        break;
-                    }
-                }
-                if (!matched) break;
+            const t1 = nibble_table[state][byte >> 4];
+            if ((t1.flags & flag_emit) != 0) {
+                out[pos] = t1.sym;
+                pos += 1;
             }
+            const t2 = nibble_table[t1.next_state][byte & 0x0f];
+            if ((t2.flags & flag_emit) != 0) {
+                out[pos] = t2.sym;
+                pos += 1;
+            }
+            state = t2.next_state;
         }
         std.debug.assert(pos == out.len);
     }
@@ -922,48 +929,21 @@ pub const HuffmanCodec = struct {
     /// exact decoded byte length with **zero heap allocations**.
     pub fn decodeLengthOnly(data: []const u8) !usize {
         var decoded_len: usize = 0;
-        var bit_buffer: u64 = 0;
-        var bit_count: u6 = 0;
+        var state: u8 = 0;
+        var accept: bool = true;
 
         for (data) |byte| {
-            bit_buffer = (bit_buffer << 8) | byte;
-            bit_count += 8;
-
-            while (bit_count >= 5) {
-                if (bit_count >= 8) {
-                    const peek: u8 = @intCast((bit_buffer >> (bit_count - 8)) & 0xFF);
-                    const e = fast_decode_table[peek];
-                    if (e.len != 0) {
-                        decoded_len += 1;
-                        bit_count -= e.len;
-                        continue;
-                    }
-                }
-                var matched = false;
-                var L: u5 = if (bit_count >= 8) 9 else 5;
-                while (L <= 30 and L <= bit_count) : (L += 1) {
-                    const shift: u6 = @intCast(bit_count - L);
-                    const mask: u64 = (@as(u64, 1) << L) - 1;
-                    const cand: u64 = (bit_buffer >> shift) & mask;
-                    if (lookupCanonical(L, cand) != null) {
-                        decoded_len += 1;
-                        bit_count -= L;
-                        matched = true;
-                        break;
-                    }
-                }
-                if (!matched) {
-                    if (bit_count >= 30) return error.InvalidHuffmanCode;
-                    break;
-                }
-            }
+            const t1 = nibble_table[state][byte >> 4];
+            if ((t1.flags & flag_fail) != 0) return error.InvalidHuffmanCode;
+            decoded_len += t1.flags & flag_emit;
+            const t2 = nibble_table[t1.next_state][byte & 0x0f];
+            if ((t2.flags & flag_fail) != 0) return error.InvalidHuffmanCode;
+            decoded_len += t2.flags & flag_emit;
+            state = t2.next_state;
+            accept = (t2.flags & flag_accept) != 0;
         }
 
-        if (bit_count > 7) return error.InvalidHuffmanPadding;
-        if (bit_count > 0) {
-            const mask = (@as(u64, 1) << bit_count) - 1;
-            if ((bit_buffer & mask) != mask) return error.InvalidHuffmanPadding;
-        }
+        if (!accept) return error.InvalidHuffmanPadding;
         return decoded_len;
     }
 
@@ -1028,4 +1008,49 @@ test "Batch 2: canonical Huffman 256-byte round-trip and DynamicTable OOM preser
     const kept = dt.get(0).?;
     try testing.expectEqualStrings("x-keep", kept.name);
     try testing.expectEqualStrings("alive", kept.value);
+}
+
+test "CDN audit: DynamicTable uses power-of-2 slots and Huffman 4-bit nibble DFA enforces RFC 7541 §5.2" {
+    const testing = std.testing;
+
+    // 1. DynamicTable slot capacity is always a power of 2 (eliminating `% 129` udiv).
+    var dt: DynamicTable = .{ .max_size = 4096 };
+    defer dt.deinitWithAllocator(testing.allocator);
+    try dt.addWithAllocator(testing.allocator, "x-cdn", "edge-1");
+    try testing.expect(std.math.isPowerOfTwo(dt.slots.len));
+    try testing.expectEqual(@as(usize, 256), dt.slots.len);
+    for (0..200) |i| {
+        var nbuf: [16]u8 = undefined;
+        var vbuf: [32]u8 = undefined;
+        const nm = std.fmt.bufPrint(&nbuf, "x-h-{d}", .{i}) catch unreachable;
+        const vl = std.fmt.bufPrint(&vbuf, "val-{d}", .{i}) catch unreachable;
+        try dt.addWithAllocator(testing.allocator, nm, vl);
+        try testing.expect(std.math.isPowerOfTwo(dt.slots.len));
+        const m = dt.find(nm, vl);
+        try testing.expectEqual(@as(?usize, 0), m.full);
+    }
+
+    // 2. Huffman 4-bit nibble DFA rejects EOS, >=8-bit padding, non-1 padding, and truncated symbols.
+    var out_buf: [64]u8 = undefined;
+    try testing.expectError(error.InvalidHuffmanPadding, HuffmanCodec.decodeBoundedInto(&.{0xff}, &out_buf));
+    try testing.expectError(error.InvalidHuffmanPadding, HuffmanCodec.decodeLengthOnly(&.{0xff}));
+    // '0' is 5-bit 00000; trailing 000 is non-1 padding.
+    try testing.expectError(error.InvalidHuffmanPadding, HuffmanCodec.decodeBoundedInto(&.{0x00}, &out_buf));
+    // 30-bit all-1s EOS symbol (0x3fffffff) in-stream -> InvalidHuffmanCode.
+    try testing.expectError(error.InvalidHuffmanCode, HuffmanCodec.decodeBoundedInto(&.{ 0xff, 0xff, 0xff, 0xfc }, &out_buf));
+    try testing.expectError(error.InvalidHuffmanCode, HuffmanCodec.decodeLengthOnly(&.{ 0xff, 0xff, 0xff, 0xfc }));
+    // Short output buffer triggers BufferTooSmall.
+    const enc_hi = try HuffmanCodec.encode("hello-cdn-edge", testing.allocator);
+    defer testing.allocator.free(enc_hi);
+    var tiny: [4]u8 = undefined;
+    try testing.expectError(error.BufferTooSmall, HuffmanCodec.decodeBoundedInto(enc_hi, &tiny));
+
+    // 3. Long (>512 byte) mixed ASCII + high-byte round-trip through decode/decodeLengthOnly/decodeExactInto.
+    var long_in: [768]u8 = undefined;
+    for (0..long_in.len) |i| long_in[i] = @truncate(i *% 37 +% 13);
+    const enc_long = try HuffmanCodec.encode(&long_in, testing.allocator);
+    defer testing.allocator.free(enc_long);
+    const dec_long = try HuffmanCodec.decode(enc_long, testing.allocator);
+    defer testing.allocator.free(dec_long);
+    try testing.expectEqualSlices(u8, &long_in, dec_long);
 }
