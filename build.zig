@@ -105,6 +105,21 @@ pub fn build(b: *std.Build) void {
     const bench_step = b.step("bench", "Build and run the benchmark suite (ReleaseFast by default)");
     bench_step.dependOn(&run_bench.step);
 
+    // ---- `zig build bench-server` ----
+    // Standalone h2c TCP server (ReleaseFast by default) for `h2load` comparison
+    // against `nghttpd` / Go `net/http` via `scripts/bench_compare.sh`.
+    const bench_srv_mod = b.createModule(.{
+        .root_source_file = b.path("src/bench_server.zig"),
+        .target = target,
+        .optimize = bench_optimize,
+        .link_libc = true,
+    });
+    bench_srv_mod.addImport("zig_http2", bench_lib_mod);
+    const bench_srv_exe = b.addExecutable(.{ .name = "zig-http2-bench-server", .root_module = bench_srv_mod });
+    const install_bench_srv = b.addInstallArtifact(bench_srv_exe, .{});
+    const bench_srv_step = b.step("bench-server", "Build and install the ReleaseFast TCP h2c benchmark server");
+    bench_srv_step.dependOn(&install_bench_srv.step);
+
     // ---- `zig build h2spec-server` ----
     // Cleartext TCP prior-knowledge HTTP/2 server for RFC 9113/7541 conformance
     // testing via `scripts/run_h2spec.sh`.
