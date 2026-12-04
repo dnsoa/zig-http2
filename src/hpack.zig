@@ -359,7 +359,7 @@ pub const Decoder = struct {
 /// Must be invoked exclusively under the connection's outbound write lock in
 /// exact on-wire `HEADERS` emission order.
 pub const EncoderContext = struct {
-    dyn: hp.DynamicTable = .{ .max_size = 4096 },
+    dyn: hp.DynamicTable = .{ .max_size = 4096, .index_enabled = true },
     local_max_size: usize = 4096,
     peer_max_size: usize = 4096,
     pending_min_size: ?usize = null,
@@ -368,7 +368,7 @@ pub const EncoderContext = struct {
     pub fn initWithMaxSize(local_max: usize) EncoderContext {
         const eff = @min(local_max, 4096);
         return .{
-            .dyn = .{ .max_size = eff },
+            .dyn = .{ .max_size = eff, .index_enabled = true },
             .local_max_size = local_max,
             .peer_max_size = 4096,
             .pending_min_size = if (eff < 4096) eff else null,
@@ -467,9 +467,24 @@ pub const EncoderContext = struct {
         try validateResponseFields(status, headers);
         try self.flushPendingTableSizeUpdates(gpa, out);
 
-        var sbuf: [5]u8 = undefined;
-        const status_str = std.fmt.bufPrint(&sbuf, "{d}", .{status}) catch unreachable;
-        try self.emitFieldLower(gpa, out, ":status", status_str);
+        // Direct 1-byte static-table fast path for RFC 7541 Appendix A status codes.
+        const static_status_byte: ?u8 = switch (status) {
+            200 => 0x80 | 8,
+            204 => 0x80 | 9,
+            206 => 0x80 | 10,
+            304 => 0x80 | 11,
+            400 => 0x80 | 12,
+            404 => 0x80 | 13,
+            500 => 0x80 | 14,
+            else => null,
+        };
+        if (static_status_byte) |b| {
+            try out.append(gpa, b);
+        } else {
+            var sbuf: [5]u8 = undefined;
+            const status_str = std.fmt.bufPrint(&sbuf, "{d}", .{status}) catch unreachable;
+            try self.emitFieldLower(gpa, out, ":status", status_str);
+        }
 
         // RFC 9110 §8.6: MUST NOT send `content-length` on 1xx, 204, or 2xx CONNECT responses.
         const forbid_cl = forbid_content_length or status < 200 or status == 204;
@@ -521,11 +536,29 @@ pub const EncoderContext = struct {
         const is_plain_connect = std.mem.eql(u8, method, "CONNECT") and protocol == null;
         try self.flushPendingTableSizeUpdates(gpa, out);
 
-        try self.emitFieldLower(gpa, out, ":method", method);
+        if (std.mem.eql(u8, method, "GET")) {
+            try out.append(gpa, 0x80 | 2);
+        } else if (std.mem.eql(u8, method, "POST")) {
+            try out.append(gpa, 0x80 | 3);
+        } else {
+            try self.emitFieldLower(gpa, out, ":method", method);
+        }
         if (protocol) |proto_val| try self.emitFieldLower(gpa, out, ":protocol", proto_val);
         if (!is_plain_connect) {
-            try self.emitFieldLower(gpa, out, ":scheme", scheme);
-            try self.emitFieldLower(gpa, out, ":path", path);
+            if (std.mem.eql(u8, scheme, "https")) {
+                try out.append(gpa, 0x80 | 7);
+            } else if (std.mem.eql(u8, scheme, "http")) {
+                try out.append(gpa, 0x80 | 6);
+            } else {
+                try self.emitFieldLower(gpa, out, ":scheme", scheme);
+            }
+            if (path.len == 1 and path[0] == '/') {
+                try out.append(gpa, 0x80 | 4);
+            } else if (std.mem.eql(u8, path, "/index.html")) {
+                try out.append(gpa, 0x80 | 5);
+            } else {
+                try self.emitFieldLower(gpa, out, ":path", path);
+            }
         }
         if (authority.len > 0) try self.emitFieldLower(gpa, out, ":authority", authority);
 
@@ -955,9 +988,13 @@ fn lower(arena: std.mem.Allocator, s: []const u8) Error![]const u8 {
 /// Headers forbidden on HTTP/2 (RFC 9113 §8.2.2). Case-insensitive so callers
 /// do not have to allocate a lowercased copy before filtering.
 fn isConnectionSpecific(name: []const u8) bool {
-    const banned = [_][]const u8{ "connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade" };
-    for (banned) |b| if (std.ascii.eqlIgnoreCase(name, b)) return true;
-    return false;
+    return switch (name.len) {
+        7 => std.ascii.eqlIgnoreCase(name, "upgrade"),
+        10 => std.ascii.eqlIgnoreCase(name, "connection") or std.ascii.eqlIgnoreCase(name, "keep-alive"),
+        16 => std.ascii.eqlIgnoreCase(name, "proxy-connection"),
+        17 => std.ascii.eqlIgnoreCase(name, "transfer-encoding"),
+        else => false,
+    };
 }
 
 /// Sensitive header fields emitted as Never Indexed (RFC 7541 §6.2.3) so

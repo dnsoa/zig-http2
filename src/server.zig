@@ -1131,7 +1131,11 @@ const Connection = struct {
     // Worker accounting (for graceful drain).
     workers_mu: Io.Mutex = .init,
     workers_cond: Io.Condition = .init,
-    active_workers: u32 = 0,
+    active_workers: std.atomic.Value(u32) = .init(0),
+    /// Set to `true` (seq_cst) before any task enters a wait on `active_workers == 0`
+    /// (`enterDraining` / `drainWorkers`), allowing steady-state `spawnTask` and
+    /// `decrementActiveWorkers` to run completely lock-free without mutex or futex wakes.
+    workers_notify: std.atomic.Value(bool) = .init(false),
     /// Fallback OS threads spawned when `Io.Group.concurrent` reports
     /// `error.ConcurrencyUnavailable`; joined before `Connection.deinit()` so
     /// no detached OS thread can ever touch `conn` after `serveConn` returns.
@@ -1158,6 +1162,9 @@ const Connection = struct {
     recv_mu: Io.Mutex = .init,
     conn_recv_window: i64 = 65535,
     conn_recv_pending: i64 = 0,
+    /// Atomic mirror of `conn_recv_pending` so bodyless stream exits (`leftover == 0`)
+    /// skip acquiring `recv_mu` when no connection-level credit is pending.
+    conn_recv_pending_atomic: std.atomic.Value(i64) = .init(0),
 
     /// Active server keepalive and idle-activity timestamps (awake clock ns clamped to `i64`).
     /// `last_activity_ns` only advances on substantive traffic (not `PING(ACK)`/`SETTINGS(ACK)`
@@ -1178,6 +1185,7 @@ const Connection = struct {
     /// Set on graceful shutdown (peer GOAWAY(NO_ERROR) or Server.stop). Reader-
     /// thread-only: new streams are refused while in-flight workers finish.
     draining: bool = false,
+    draining_atomic: std.atomic.Value(bool) = .init(false),
     closing: std.atomic.Value(bool) = .init(false),
     /// Per-connection sticky abort event set by `noteWriteFailure` so this
     /// connection's idle reader wakes immediately (even if it is the `stop_poller`
@@ -1192,26 +1200,45 @@ const Connection = struct {
     flood: FloodGuard = .{},
 
     inline fn noteStreamProgress(self: *Connection) void {
+        if (!self.draining_atomic.load(.acquire)) return;
         self.last_stream_progress_ns.store(clampAwakeNs64(Io.Timestamp.now(self.io, .awake).nanoseconds), .release);
     }
 
     inline fn noteOutboundActivity(self: *Connection) void {
+        const need_idle = self.srv.config.idle_timeout_ms > 0;
+        const need_prog = self.draining_atomic.load(.acquire);
+        if (!need_idle and !need_prog) return;
         const now_ns = clampAwakeNs64(Io.Timestamp.now(self.io, .awake).nanoseconds);
-        self.last_stream_progress_ns.store(now_ns, .release);
-        if (self.srv.config.idle_timeout_ms > 0) {
+        if (need_prog) self.last_stream_progress_ns.store(now_ns, .release);
+        if (need_idle) self.last_activity_ns.store(now_ns, .release);
+    }
+
+    inline fn noteInboundRx(self: *Connection, substantive: bool) void {
+        const need_ka = self.srv.config.keepalive_time_ms > 0;
+        const need_idle = substantive and self.srv.config.idle_timeout_ms > 0;
+        if (!need_ka and !need_idle) return;
+        const now_ns = clampAwakeNs64(Io.Timestamp.now(self.io, .awake).nanoseconds);
+        if (need_ka) {
+            self.last_rx_ns.store(now_ns, .release);
+            self.ka_ping_outstanding.store(false, .release);
+        }
+        if (need_idle) {
             self.last_activity_ns.store(now_ns, .release);
         }
     }
 
-    inline fn noteInboundRx(self: *Connection, substantive: bool) void {
+    inline fn noteInboundStreamOpen(self: *Connection) void {
+        const need_ka = self.srv.config.keepalive_time_ms > 0;
+        const need_idle = self.srv.config.idle_timeout_ms > 0;
+        const need_prog = self.draining;
+        if (!need_ka and !need_idle and !need_prog) return;
         const now_ns = clampAwakeNs64(Io.Timestamp.now(self.io, .awake).nanoseconds);
-        if (self.srv.config.keepalive_time_ms > 0) {
+        if (need_ka) {
             self.last_rx_ns.store(now_ns, .release);
             self.ka_ping_outstanding.store(false, .release);
         }
-        if (substantive) {
-            self.last_activity_ns.store(now_ns, .release);
-        }
+        if (need_idle) self.last_activity_ns.store(now_ns, .release);
+        if (need_prog) self.last_stream_progress_ns.store(now_ns, .release);
     }
 
     fn consumeKaPingAck(self: *Connection, payload: []const u8) bool {
@@ -1415,24 +1442,22 @@ const Connection = struct {
     }
 
     fn hasActiveWorkers(self: *Connection) bool {
-        self.workers_mu.lockUncancelable(self.io);
-        const active = self.active_workers > 0;
-        self.workers_mu.unlock(self.io);
-        return active;
+        return self.active_workers.load(.acquire) > 0;
     }
 
     fn decrementActiveWorkers(self: *Connection) void {
-        var should_wake = false;
-        self.workers_mu.lockUncancelable(self.io);
-        self.active_workers -= 1;
-        if (self.active_workers == 0 and (self.drain_started_ns != null or self.srv.stop.load(.acquire))) {
-            should_wake = true;
-        }
-        self.workers_cond.broadcast(self.io);
-        self.drain_wake.set(self.io);
-        self.workers_mu.unlock(self.io);
-        if (should_wake) {
-            if (self.read_deadline) |rd| rd.wakeRead();
+        const prev = self.active_workers.fetchSub(1, .seq_cst);
+        std.debug.assert(prev > 0);
+        if (prev == 1 and self.workers_notify.load(.seq_cst)) {
+            self.workers_mu.lockUncancelable(self.io);
+            const should_wake = self.active_workers.load(.acquire) == 0 and
+                (self.drain_started_ns != null or self.srv.stop.load(.acquire));
+            self.workers_cond.broadcast(self.io);
+            self.drain_wake.set(self.io);
+            self.workers_mu.unlock(self.io);
+            if (should_wake) {
+                if (self.read_deadline) |rd| rd.wakeRead();
+            }
         }
     }
 
@@ -1482,6 +1507,8 @@ const Connection = struct {
     fn enterDraining(self: *Connection) void {
         if (self.draining) return;
         self.draining = true;
+        self.draining_atomic.store(true, .release);
+        self.workers_notify.store(true, .seq_cst);
         const now = Io.Timestamp.now(self.io, .awake).nanoseconds;
         self.workers_mu.lockUncancelable(self.io);
         self.drain_started_ns = now;
@@ -1852,7 +1879,7 @@ const Connection = struct {
             st.committed_content_length = resolved_cl;
             st.tx_body_bytes +|= @as(u64, data_slice.len);
         }
-        self.noteOutboundActivity();
+        if (!chunk_end_stream) self.noteOutboundActivity();
         return data_slice.len;
     }
 
@@ -1924,8 +1951,9 @@ const Connection = struct {
             self.wakeAllSenders(); // release any window-blocked workers
             self.wakeReceivers(); // release any rx-blocked streaming workers
         }
+        self.workers_notify.store(true, .seq_cst);
         self.workers_mu.lockUncancelable(self.io);
-        while (self.active_workers > 0) self.workers_cond.waitUncancelable(self.io, &self.workers_mu);
+        while (self.active_workers.load(.seq_cst) > 0) self.workers_cond.waitUncancelable(self.io, &self.workers_mu);
         self.workers_mu.unlock(self.io);
         self.closing.store(true, .release);
         // All tasks have exited (counter hit 0); block external cancellation
@@ -1973,7 +2001,7 @@ fn readSliceTimedTransport(conn: *Connection, rd: ReadDeadline, r: *Io.Reader, b
         }
         if (conn.draining) {
             conn.workers_mu.lockUncancelable(conn.io);
-            const done_now = conn.active_workers == 0;
+            const done_now = conn.active_workers.load(.seq_cst) == 0;
             if (!done_now) drain_dl_ns = nextDrainDeadlineNsLocked(conn);
             conn.workers_mu.unlock(conn.io);
             if (done_now) return error.Drained;
@@ -2025,8 +2053,9 @@ fn sliceWaitThunk(conn: *Connection, slice_dl_ns: ?i96) SliceWait {
             if (conn.goaway_last_id == null) sendGoaway(conn, .no_error);
         }
         if (conn.draining) {
+            conn.workers_notify.store(true, .seq_cst);
             conn.workers_mu.lockUncancelable(conn.io);
-            if (conn.active_workers == 0) {
+            if (conn.active_workers.load(.seq_cst) == 0) {
                 conn.workers_mu.unlock(conn.io);
                 return .drained;
             }
@@ -2096,7 +2125,7 @@ fn readSliceTimedNs(conn: *Connection, r: *Io.Reader, buf: []u8, ns: i96) !void 
         null;
     if (conn.draining) {
         conn.workers_mu.lockUncancelable(conn.io);
-        const done_now = conn.active_workers == 0;
+        const done_now = conn.active_workers.load(.seq_cst) == 0;
         const drain_dl = if (!done_now) nextDrainDeadlineNsLocked(conn) else null;
         conn.workers_mu.unlock(conn.io);
         if (done_now) return error.Drained;
@@ -2120,7 +2149,7 @@ fn readSliceTimedNs(conn: *Connection, r: *Io.Reader, buf: []u8, ns: i96) !void 
             var drain_has_bound = false;
             if (c_ptr.draining) {
                 c_ptr.workers_mu.lockUncancelable(c_ptr.io);
-                const done = c_ptr.active_workers == 0;
+                const done = c_ptr.active_workers.load(.seq_cst) == 0;
                 const ddl = if (!done) nextDrainDeadlineNsLocked(c_ptr) else null;
                 c_ptr.workers_mu.unlock(c_ptr.io);
                 if (done) return error.Drained;
@@ -2468,7 +2497,7 @@ fn readIdleHeaderTransport(
             }
             if (conn.draining) {
                 conn.workers_mu.lockUncancelable(conn.io);
-                const done_now = conn.active_workers == 0;
+                const done_now = conn.active_workers.load(.seq_cst) == 0;
                 if (!done_now) drain_dl_ns = nextDrainDeadlineNsLocked(conn);
                 conn.workers_mu.unlock(conn.io);
                 if (done_now) return .stopped;
@@ -2666,9 +2695,10 @@ const DrainWait = enum { drained, aborted, canceled };
 const DrainOp = union(enum) { work: anyerror!void, wait: DrainWait, timeout: bool };
 
 fn waitWorkersDrained(conn: *Connection) DrainWait {
+    conn.workers_notify.store(true, .seq_cst);
     conn.workers_mu.lockUncancelable(conn.io);
     defer conn.workers_mu.unlock(conn.io);
-    while (conn.active_workers > 0 and !conn.closing.load(.acquire)) {
+    while (conn.active_workers.load(.seq_cst) > 0 and !conn.closing.load(.acquire)) {
         conn.workers_cond.wait(conn.io, &conn.workers_mu) catch return .canceled;
     }
     if (conn.closing.load(.acquire)) return .aborted;
@@ -2709,8 +2739,9 @@ fn nextDrainDeadlineNsLocked(conn: *const Connection) ?i96 {
 }
 
 fn drainTimerThunk(conn: *Connection) bool {
+    conn.workers_notify.store(true, .seq_cst);
     conn.workers_mu.lockUncancelable(conn.io);
-    while (conn.active_workers > 0 and !conn.closing.load(.acquire)) {
+    while (conn.active_workers.load(.seq_cst) > 0 and !conn.closing.load(.acquire)) {
         const dl = nextDrainDeadlineNsLocked(conn) orelse {
             conn.workers_cond.wait(conn.io, &conn.workers_mu) catch {
                 conn.workers_mu.unlock(conn.io);
@@ -2757,7 +2788,7 @@ fn readDrainHeaderTransport(conn: *Connection, rd: ReadDeadline, r: *Io.Reader, 
         try conn.io.checkCancel();
         if (conn.closing.load(.acquire)) return error.WriteFailed;
         conn.workers_mu.lockUncancelable(conn.io);
-        const done_now = conn.active_workers == 0;
+        const done_now = conn.active_workers.load(.seq_cst) == 0;
         const drain_dl = if (!done_now) nextDrainDeadlineNsLocked(conn) else null;
         conn.workers_mu.unlock(conn.io);
         if (done_now) return false;
@@ -2820,7 +2851,7 @@ fn readDrainHeaderTransport(conn: *Connection, rd: ReadDeadline, r: *Io.Reader, 
 fn readDrainHeader(conn: *Connection, r: *Io.Reader, hb: *[9]u8) !bool {
     if (conn.closing.load(.acquire)) return error.WriteFailed;
     conn.workers_mu.lockUncancelable(conn.io);
-    const done_now = conn.active_workers == 0;
+    const done_now = conn.active_workers.load(.seq_cst) == 0;
     const expired_now = if (!done_now) blk: {
         if (nextDrainDeadlineNsLocked(conn)) |dl| {
             break :blk Io.Timestamp.now(conn.io, .awake).nanoseconds >= dl;
@@ -2843,7 +2874,7 @@ fn readDrainHeader(conn: *Connection, r: *Io.Reader, hb: *[9]u8) !bool {
         fn check(c_ptr: *Connection) !?bool {
             if (c_ptr.closing.load(.acquire)) return error.WriteFailed;
             c_ptr.workers_mu.lockUncancelable(c_ptr.io);
-            const done = c_ptr.active_workers == 0;
+            const done = c_ptr.active_workers.load(.seq_cst) == 0;
             const expired = if (!done) blk: {
                 if (nextDrainDeadlineNsLocked(c_ptr)) |dl| {
                     break :blk Io.Timestamp.now(c_ptr.io, .awake).nanoseconds >= dl;
@@ -2860,8 +2891,9 @@ fn readDrainHeader(conn: *Connection, r: *Io.Reader, hb: *[9]u8) !bool {
     const drainConcurrencyFallback = struct {
         fn run(c_ptr: *Connection, r_ptr: *Io.Reader, hdr_buf: *[9]u8) !bool {
             if (!proto2.isThreadedIo(c_ptr.io)) return error.ConcurrencyUnavailable;
+            c_ptr.workers_notify.store(true, .seq_cst);
             c_ptr.workers_mu.lockUncancelable(c_ptr.io);
-            while (c_ptr.active_workers > 0 and c_ptr.peer_waiters == 0 and !c_ptr.closing.load(.acquire)) {
+            while (c_ptr.active_workers.load(.seq_cst) > 0 and c_ptr.peer_waiters == 0 and !c_ptr.closing.load(.acquire)) {
                 const now = Io.Timestamp.now(c_ptr.io, .awake).nanoseconds;
                 var wait_ns: i96 = 20 * std.time.ns_per_ms;
                 if (nextDrainDeadlineNsLocked(c_ptr)) |dl| {
@@ -2879,7 +2911,7 @@ fn readDrainHeader(conn: *Connection, r: *Io.Reader, hb: *[9]u8) !bool {
                 c_ptr.workers_mu.lockUncancelable(c_ptr.io);
             }
             const closed_now = c_ptr.closing.load(.acquire);
-            const done = c_ptr.active_workers == 0;
+            const done = c_ptr.active_workers.load(.seq_cst) == 0;
             const has_bound = if (!closed_now and !done)
                 (nextDrainDeadlineNsLocked(c_ptr) != null or
                     c_ptr.srv.config.drain_timeout_ms > 0 or
@@ -4312,8 +4344,7 @@ fn handleHeaders(conn: *Connection, r: *Io.Reader, fh: ParsedHeader, first: []co
     };
     conn.streams_opened +%= 1;
     conn.streams_mu.unlock(conn.io);
-    conn.noteInboundRx(true);
-    conn.noteStreamProgress();
+    conn.noteInboundStreamOpen();
 
     // Dispatch the worker as soon as headers decode. The request body (if any)
     // streams to the handler through `ctx.body_reader`; a bodyless request
@@ -4524,8 +4555,7 @@ fn handleTrailingHeaders(conn: *Connection, fh: ParsedHeader, block: []const u8)
     s.rx_cond.broadcast(conn.io);
     s.rx_mu.unlock(conn.io);
     conn.streams_mu.unlock(conn.io);
-    conn.noteInboundRx(true);
-    conn.noteStreamProgress();
+    conn.noteInboundStreamOpen();
 }
 
 /// Launches a connection task: prefers the Io backend (Io.Group.concurrent) to let
@@ -4609,9 +4639,7 @@ fn spawnFallbackThread(conn: *Connection, comptime f: anytype, args: std.meta.Ar
 }
 
 fn spawnTask(conn: *Connection, comptime f: anytype, args: std.meta.ArgsTuple(@TypeOf(f))) bool {
-    conn.workers_mu.lockUncancelable(conn.io);
-    conn.active_workers += 1;
-    conn.workers_mu.unlock(conn.io);
+    _ = conn.active_workers.fetchAdd(1, .acq_rel);
     conn.worker_group.concurrent(conn.io, f, args) catch |err| switch (err) {
         error.ConcurrencyUnavailable => return spawnFallbackThread(conn, f, args),
     };
@@ -4659,6 +4687,7 @@ fn buildRequestEx(arena: std.mem.Allocator, decoded: []const hpack.Header, allow
     var prio_single: []const u8 = "";
     var prio_total_len: usize = 0;
     var hdrs: std.ArrayList(types.Header) = .empty;
+    try hdrs.ensureTotalCapacity(arena, decoded.len + 1);
     var saw_regular = false;
 
     var seen_method = false;
@@ -4837,7 +4866,7 @@ fn buildRequestEx(arena: std.mem.Allocator, decoded: []const hpack.Header, allow
         .authority = authority,
         .target = path,
         .minor_version = 0,
-        .headers = try hdrs.toOwnedSlice(arena),
+        .headers = hdrs.items,
         .content_length = content_length,
         .keep_alive = true,
         .protocol = protocol,
@@ -4848,45 +4877,85 @@ fn buildRequestEx(arena: std.mem.Allocator, decoded: []const hpack.Header, allow
 fn runStream(st: *H2Stream) void {
     const conn = st.conn;
     defer {
-        // Signal the deadline watchdog to exit (if armed). `st` stays alive via
-        // its 2-refcount (`st.refs`) until both `runStream` and `deadlineWaiter`
-        // have finished touching `st` and every sync primitive inside it.
-        st.deadline_mu.lockUncancelable(conn.io);
-        st.done.store(true, .release);
-        if (st.armed) st.wake_event.set(conn.io);
-        st.deadline_mu.unlock(conn.io);
-        const early_closed = removeCompletedStream(conn, st);
-        // Optionally emit RFC 9113 §8.1 `RST_STREAM(NO_ERROR)` after an early
-        // response whose request send half is still open so uploading clients
-        // stop immediately instead of stalling on the stream receive window.
-        if (early_closed and conn.srv.config.reset_early_response_streams and !conn.closing.load(.acquire)) {
-            rstStreamCode(conn, st.id, .no_error);
+        // Signal the deadline watchdog to exit (only if armed — `st.armed` is
+        // worker-thread-only, so ordinary requests skip `deadline_mu` completely).
+        const has_watchdog = st.armed;
+        if (has_watchdog) {
+            st.deadline_mu.lockUncancelable(conn.io);
+            st.done.store(true, .release);
+            st.wake_event.set(conn.io);
+            st.deadline_mu.unlock(conn.io);
+        } else {
+            st.done.store(true, .release);
         }
-        // Return connection-level credit for body bytes the handler never
-        // consumed, and flush any remaining sub-threshold conn_recv_pending
-        // credit so the peer regains the full connection window once this
-        // stream completes. After removeCompletedStream the stream is
-        // unreachable by the reader thread, so rx_buf is stable without rx_mu.
-        const leftover: i64 = @intCast(st.rx_buf.len);
-        if (!conn.closing.load(.acquire)) {
-            const dc = creditConnEx(conn, leftover, true, false);
-            if (dc > 0) sendWindowUpdate(conn, 0, dc);
+        // Fast path for completed bodyless requests without a deadline watchdog:
+        // remove from `conn.streams` and push directly to `conn.stream_pool` in a
+        // single `streams_mu` lock acquisition instead of locking twice.
+        if (!st.has_body and !has_watchdog and !conn.closing.load(.acquire)) {
+            if (st.ever_scheduled.load(.acquire)) {
+                conn.send_mu.lockUncancelable(conn.io);
+                conn.sched.leaveAndWake(conn.io, st, conn.send_window);
+                conn.send_mu.unlock(conn.io);
+            }
+            conn.releaseStreamSlot(st);
+            if (conn.conn_recv_pending_atomic.load(.acquire) > 0) {
+                const dc = creditConnEx(conn, 0, true, false);
+                if (dc > 0) sendWindowUpdate(conn, 0, dc);
+            }
+            conn.noteOutboundActivity();
+            const pool_limit = conn.effectiveStreamPoolCap();
+            if (pool_limit > 0) {
+                if (!st.arena_state.reset(.{ .retain_with_limit = 32 * 1024 })) {
+                    _ = st.arena_state.reset(.free_all);
+                }
+            }
+            var pooled = false;
+            conn.streams_mu.lockUncancelable(conn.io);
+            _ = conn.streams.remove(st.id);
+            st.slot_counted = false;
+            st.global_shard = null;
+            if (pool_limit > 0 and conn.stream_pool_len < pool_limit and !conn.closing.load(.acquire)) {
+                conn.stream_pool[conn.stream_pool_len] = st;
+                conn.stream_pool_len += 1;
+                pooled = true;
+            }
+            conn.streams_mu.unlock(conn.io);
+            if (!pooled) {
+                st.rx_buf.deinit(conn.gpa);
+                st.arena_state.deinit();
+                conn.gpa.destroy(st);
+            }
+            conn.decrementActiveWorkers();
+        } else {
+            const early_closed = removeCompletedStream(conn, st);
+            // Optionally emit RFC 9113 §8.1 `RST_STREAM(NO_ERROR)` after an early
+            // response whose request send half is still open so uploading clients
+            // stop immediately instead of stalling on the stream receive window.
+            if (early_closed and conn.srv.config.reset_early_response_streams and !conn.closing.load(.acquire)) {
+                rstStreamCode(conn, st.id, .no_error);
+            }
+            // Return connection-level credit for body bytes the handler never
+            // consumed, and flush any remaining sub-threshold conn_recv_pending
+            // credit so the peer regains the full connection window once this
+            // stream completes. After removeCompletedStream the stream is
+            // unreachable by the reader thread, so rx_buf is stable without rx_mu.
+            const leftover: i64 = @intCast(st.rx_buf.len);
+            if (!conn.closing.load(.acquire) and (leftover > 0 or conn.conn_recv_pending_atomic.load(.acquire) > 0)) {
+                const dc = creditConnEx(conn, leftover, true, false);
+                if (dc > 0) sendWindowUpdate(conn, 0, dc);
+            }
+            if (st.ever_scheduled.load(.acquire)) {
+                conn.send_mu.lockUncancelable(conn.io);
+                conn.sched.leaveAndWake(conn.io, st, conn.send_window);
+                conn.send_mu.unlock(conn.io);
+            }
+            // Release the concurrency slot and bump idle/progress timestamps
+            // immediately rather than waiting for an exiting watchdog ref drop.
+            conn.releaseStreamSlot(st);
+            conn.noteOutboundActivity();
+            conn.releaseStreamRef(st);
+            conn.decrementActiveWorkers();
         }
-        if (st.ever_scheduled.load(.acquire)) {
-            conn.send_mu.lockUncancelable(conn.io);
-            conn.sched.leaveAndWake(conn.io, st, conn.send_window);
-            conn.send_mu.unlock(conn.io);
-        }
-        // Release the concurrency slot and bump idle/progress timestamps
-        // immediately rather than waiting for an exiting watchdog ref drop.
-        conn.releaseStreamSlot(st);
-        const now_ns = clampAwakeNs64(Io.Timestamp.now(conn.io, .awake).nanoseconds);
-        conn.last_stream_progress_ns.store(now_ns, .release);
-        if (conn.srv.config.idle_timeout_ms > 0) {
-            conn.last_activity_ns.store(now_ns, .release);
-        }
-        conn.releaseStreamRef(st);
-        conn.decrementActiveWorkers();
     }
 
     var h2: H2Sink = .{ .stream = st };
@@ -5024,15 +5093,20 @@ fn creditConnEx(conn: *Connection, amt: i64, flush_all: bool, adaptive_low_water
     conn.recv_mu.lockUncancelable(conn.io);
     defer conn.recv_mu.unlock(conn.io);
     conn.conn_recv_pending += amt;
-    if (conn.conn_recv_pending <= 0) return 0;
+    if (conn.conn_recv_pending <= 0) {
+        conn.conn_recv_pending_atomic.store(0, .release);
+        return 0;
+    }
     const threshold = @max(@as(i64, 1), clampConnWindow(conn.srv.config.connection_window_size) >> 1);
     const eof_flush = flush_all and (conn.conn_recv_pending >= small_window_update_threshold or conn.conn_recv_pending >= conn.conn_recv_window);
     if (eof_flush or conn.conn_recv_pending >= threshold or (adaptive_low_water and conn.conn_recv_pending >= conn.conn_recv_window)) {
         const d = conn.conn_recv_pending;
         conn.conn_recv_window += d;
         conn.conn_recv_pending = 0;
+        conn.conn_recv_pending_atomic.store(0, .release);
         return d;
     }
+    conn.conn_recv_pending_atomic.store(conn.conn_recv_pending, .release);
     return 0;
 }
 
@@ -11441,7 +11515,7 @@ test "Batch 2 server regressions: plain CONNECT, strict authority, HEAD/204/304 
             .io = testing.io,
             .cw = .{ .io = testing.io, .w = &discard_w, .gpa = testing.allocator },
             .decoder = hpack.Decoder.init(testing.allocator, 4096),
-            .active_workers = 1,
+            .active_workers = .init(1),
         };
         defer conn.deinit();
         conn.enterDraining();
@@ -12805,7 +12879,7 @@ test "R5: drain write-abort, keepalive PING(ACK) race, idle no-op guard, mux idl
         };
         defer conn.deinit();
         conn.enterDraining();
-        conn.active_workers = 1;
+        conn.active_workers.store(1, .release);
 
         const Trigger = struct {
             fn run(cptr: *Connection) void {
@@ -14450,10 +14524,10 @@ test "Issues #66 & #69: server SETTINGS single-pass coalescing, ReadDeadline mid
         }
         try testing.expectEqual(@as(u32, 8), conn.fallback_live.load(.acquire));
         try testing.expect(!spawnTask(&conn, Gate.work, .{ &gate, &conn, testing.io }));
-        try testing.expectEqual(@as(u32, 8), conn.active_workers);
+        try testing.expectEqual(@as(u32, 8), conn.active_workers.load(.acquire));
 
         gate.release.set(testing.io);
-        while (conn.active_workers > 0) {
+        while (conn.active_workers.load(.acquire) > 0) {
             Io.sleep(testing.io, .{ .nanoseconds = 2 * std.time.ns_per_ms }, .awake) catch {};
         }
         while (conn.fallback_live.load(.acquire) > 0) {
@@ -14490,9 +14564,9 @@ test "Server P1-2: spawnFallbackThread rejects non-Threaded Io" {
             .decoder = hpack.Decoder.init(testing.allocator, 4096),
         };
         defer conn.deinit();
-        conn.active_workers = 1;
+        conn.active_workers.store(1, .release);
         try testing.expect(!spawnFallbackThread(&conn, Dummy.work, .{}));
-        try testing.expectEqual(@as(u32, 0), conn.active_workers);
+        try testing.expectEqual(@as(u32, 0), conn.active_workers.load(.acquire));
         try testing.expectEqual(@as(u32, 0), conn.fallback_live.load(.acquire));
     }
 }
@@ -15179,7 +15253,7 @@ test "Issue #73: server timed reads fail fast with ConcurrencyUnavailable instea
             .decoder = hpack.Decoder.init(testing.allocator, 4096),
         };
         defer conn.deinit();
-        conn.active_workers = 1;
+        conn.active_workers.store(1, .release);
         conn.enterDraining();
         _ = conn.notePeerWaitBegin();
         var hb: [9]u8 = undefined;

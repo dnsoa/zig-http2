@@ -202,12 +202,26 @@ const PollWriter = struct {
         };
     }
 
-    fn writeAllFd(self: *PollWriter, bytes: []const u8) Io.Writer.Error!void {
-        var off: usize = 0;
-        while (off < bytes.len) {
-            const rc = std.c.write(self.fd, bytes.ptr + off, bytes.len - off);
+    fn writeVecAllFd(self: *PollWriter, vecs: []std.posix.iovec_const) Io.Writer.Error!void {
+        var idx: usize = 0;
+        while (idx < vecs.len) {
+            if (vecs[idx].len == 0) {
+                idx += 1;
+                continue;
+            }
+            const rc = std.c.writev(self.fd, vecs.ptr + idx, @intCast(vecs.len - idx));
             if (rc > 0) {
-                off += @intCast(rc);
+                var n: usize = @intCast(rc);
+                while (n > 0 and idx < vecs.len) {
+                    if (n >= vecs[idx].len) {
+                        n -= vecs[idx].len;
+                        idx += 1;
+                    } else {
+                        vecs[idx].base += n;
+                        vecs[idx].len -= n;
+                        n = 0;
+                    }
+                }
                 continue;
             }
             if (rc == 0) return error.WriteFailed;
@@ -224,23 +238,43 @@ const PollWriter = struct {
 
     fn drainImpl(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
         const self: *PollWriter = @alignCast(@fieldParentPtr("interface", w));
+        var iovs: [16]std.posix.iovec_const = undefined;
+        var count: usize = 0;
         if (w.end > 0) {
-            try self.writeAllFd(w.buffer[0..w.end]);
-            w.end = 0;
+            iovs[count] = .{ .base = w.buffer.ptr, .len = w.end };
+            count += 1;
         }
         var written: usize = 0;
         if (data.len > 0) {
             for (data[0 .. data.len - 1]) |s| {
-                if (s.len > 0) try self.writeAllFd(s);
+                if (s.len > 0) {
+                    if (count == iovs.len) {
+                        try self.writeVecAllFd(iovs[0..count]);
+                        w.end = 0;
+                        count = 0;
+                    }
+                    iovs[count] = .{ .base = s.ptr, .len = s.len };
+                    count += 1;
+                }
                 written += s.len;
             }
             const last = data[data.len - 1];
             if (last.len > 0) {
                 for (0..splat) |_| {
-                    try self.writeAllFd(last);
+                    if (count == iovs.len) {
+                        try self.writeVecAllFd(iovs[0..count]);
+                        w.end = 0;
+                        count = 0;
+                    }
+                    iovs[count] = .{ .base = last.ptr, .len = last.len };
+                    count += 1;
                     written += last.len;
                 }
             }
+        }
+        if (count > 0) {
+            try self.writeVecAllFd(iovs[0..count]);
+            w.end = 0;
         }
         return written;
     }

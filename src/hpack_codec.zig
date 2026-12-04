@@ -217,6 +217,7 @@ pub const StaticTable = struct {
             return null;
         }
         if (name.len != 5 and name.len != 7 and name.len != 15) return null;
+        if (name[0] != ':' and name[0] != 'a' and name[0] != 'A') return null;
         for (non_empty_indices) |idx| {
             const entry = entries[idx];
             if (entry.value.len == value.len and entry.name.len == name.len and
@@ -268,6 +269,13 @@ pub const DynamicTable = struct {
         name_hash: u32,
     };
 
+    const HashLink = struct {
+        prev: u32 = no_slot,
+        next: u32 = no_slot,
+    };
+
+    const no_slot: u32 = std.math.maxInt(u32);
+
     pub const Match = struct {
         /// 0-based dynamic index of an exact `(name, value)` match, if any.
         full: ?usize = null,
@@ -278,6 +286,12 @@ pub const DynamicTable = struct {
     allocator: ?Allocator = null,
     slots: []Slot = &.{},
     storage: []u8 = &.{},
+    /// Optional O(1) name-hash bucket table & intrusive doubly-linked slot
+    /// chains, allocated only when `index_enabled == true` (outbound encoders).
+    /// Inbound decoders leave `index_enabled == false` and pay 0 extra RAM/CPU.
+    buckets: []u32 = &.{},
+    hash_links: []HashLink = &.{},
+    index_enabled: bool = false,
     /// Physical index of the newest entry (logical dynamic index 0).
     head: usize = 0,
     /// Number of live entries currently stored in `slots`.
@@ -300,8 +314,12 @@ pub const DynamicTable = struct {
     pub fn deinitWithAllocator(self: *Self, gpa: Allocator) void {
         if (self.storage.len > 0) gpa.free(self.storage);
         if (self.slots.len > 0) gpa.free(self.slots);
+        if (self.buckets.len > 0) gpa.free(self.buckets);
+        if (self.hash_links.len > 0) gpa.free(self.hash_links);
         self.slots = &.{};
         self.storage = &.{};
+        self.buckets = &.{};
+        self.hash_links = &.{};
         self.head = 0;
         self.count = 0;
         self.write_pos = 0;
@@ -312,7 +330,34 @@ pub const DynamicTable = struct {
         if (self.allocator) |gpa| self.deinitWithAllocator(gpa);
     }
 
+    fn hashInsert(self: *Self, phys: u32) void {
+        const mask: u32 = @intCast(self.buckets.len - 1);
+        const b = self.slots[phys].name_hash & mask;
+        const old_head = self.buckets[b];
+        self.hash_links[phys] = .{ .prev = no_slot, .next = old_head };
+        if (old_head != no_slot) {
+            self.hash_links[old_head].prev = phys;
+        }
+        self.buckets[b] = phys;
+    }
+
+    fn hashRemove(self: *Self, phys: u32) void {
+        const link = self.hash_links[phys];
+        if (link.prev != no_slot) {
+            self.hash_links[link.prev].next = link.next;
+        } else {
+            const mask: u32 = @intCast(self.buckets.len - 1);
+            const b = self.slots[phys].name_hash & mask;
+            self.buckets[b] = link.next;
+        }
+        if (link.next != no_slot) {
+            self.hash_links[link.next].prev = link.prev;
+        }
+        self.hash_links[phys] = .{};
+    }
+
     fn clearAll(self: *Self) void {
+        if (self.buckets.len > 0) @memset(self.buckets, no_slot);
         self.head = 0;
         self.count = 0;
         self.write_pos = 0;
@@ -360,13 +405,21 @@ pub const DynamicTable = struct {
             surv_size -= @as(usize, oldest_sl.name_len) + @as(usize, oldest_sl.value_len) + 32;
             surv_count -= 1;
         }
-        const new_slots_opt: ?[]Slot = if (surv_count == self.slots.len) blk: {
+        var new_slots_opt: ?[]Slot = if (surv_count == self.slots.len) blk: {
             const min_needed = @max(@as(usize, 16), (self.max_size / 32) + 1);
             const min_pow2 = std.math.ceilPowerOfTwo(usize, min_needed) catch return error.OutOfMemory;
             const doubled = if (self.slots.len == 0) @as(usize, 16) else (std.math.mul(usize, self.slots.len, 2) catch return error.OutOfMemory);
             const new_cap: usize = @max(min_pow2, doubled);
             break :blk try gpa.alloc(Slot, new_cap);
         } else null;
+        errdefer if (new_slots_opt) |s| gpa.free(s);
+
+        const need_index_alloc = self.index_enabled and (new_slots_opt != null or self.buckets.len != self.slots.len);
+        const index_cap: usize = if (new_slots_opt) |ns| ns.len else self.slots.len;
+        var new_buckets_opt: ?[]u32 = if (need_index_alloc) try gpa.alloc(u32, index_cap) else null;
+        errdefer if (new_buckets_opt) |b| gpa.free(b);
+        var new_links_opt: ?[]HashLink = if (need_index_alloc) try gpa.alloc(HashLink, index_cap) else null;
+        errdefer if (new_links_opt) |l| gpa.free(l);
 
         // Allocations succeeded — now commit evictions and buffer swaps infallibly.
         while (self.count > 0 and self.current_size > self.max_size - entry_size) {
@@ -392,6 +445,7 @@ pub const DynamicTable = struct {
             self.write_pos = pos;
         }
         if (new_slots_opt) |new_slots| {
+            new_slots_opt = null;
             const slot_mask = self.slots.len -% 1;
             for (0..self.count) |i| {
                 new_slots[i] = self.slots[(self.head + i) & slot_mask];
@@ -399,6 +453,24 @@ pub const DynamicTable = struct {
             if (self.slots.len > 0) gpa.free(self.slots);
             self.slots = new_slots;
             self.head = 0;
+        }
+        if (new_buckets_opt) |new_buckets| {
+            new_buckets_opt = null;
+            const new_links = new_links_opt.?;
+            new_links_opt = null;
+            @memset(new_buckets, no_slot);
+            if (self.buckets.len > 0) gpa.free(self.buckets);
+            if (self.hash_links.len > 0) gpa.free(self.hash_links);
+            self.buckets = new_buckets;
+            self.hash_links = new_links;
+            // Rebuild hash chains oldest-first so newest entries sit at bucket heads.
+            const slot_mask = self.slots.len - 1;
+            var rev: usize = self.count;
+            while (rev > 0) {
+                rev -= 1;
+                const phys: u32 = @intCast((self.head + rev) & slot_mask);
+                self.hashInsert(phys);
+            }
         }
 
         if (self.count == 0 or self.write_pos + str_len > self.storage.len) {
@@ -424,6 +496,9 @@ pub const DynamicTable = struct {
             .value_len = @intCast(value.len),
             .name_hash = hashExact(name),
         };
+        if (self.buckets.len > 0) {
+            self.hashInsert(@intCast(self.head));
+        }
         self.count += 1;
         self.current_size += entry_size;
     }
@@ -436,6 +511,9 @@ pub const DynamicTable = struct {
     fn evictOne(self: *Self) void {
         if (self.count == 0) return;
         const tail = (self.head + self.count - 1) & (self.slots.len - 1);
+        if (self.buckets.len > 0) {
+            self.hashRemove(@intCast(tail));
+        }
         const sl = self.slots[tail];
         self.count -= 1;
         self.current_size -= @as(usize, sl.name_len) + @as(usize, sl.value_len) + 32;
@@ -458,12 +536,34 @@ pub const DynamicTable = struct {
     }
 
     /// Searches the dynamic table (newest-first) for an exact `(name, value)`
-    /// or `name`-only match using `name_len` + 32-bit FNV-1a pre-filtering
-    /// and power-of-2 bitmask indexing (zero hardware division).
+    /// or `name`-only match. Uses O(1) name-hash buckets when `index_enabled`
+    /// is active (encoders), falling back to linear pre-filtered scan otherwise.
     pub fn find(self: *const Self, name: []const u8, value: []const u8) Match {
         if (self.count == 0) return .{};
         const h = hashExact(name);
         const mask = self.slots.len - 1;
+        if (self.buckets.len == self.slots.len) {
+            var cur = self.buckets[h & mask];
+            var name_only: ?usize = null;
+            while (cur != no_slot) {
+                const sl = self.slots[cur];
+                if (sl.name_len == name.len and sl.name_hash == h) {
+                    const n_off: usize = sl.offset;
+                    if (mem.eql(u8, self.storage[n_off .. n_off + sl.name_len], name)) {
+                        const logical_idx = (@as(usize, cur) -% self.head) & mask;
+                        if (name_only == null) name_only = logical_idx;
+                        if (sl.value_len == value.len) {
+                            const v_off: usize = n_off + sl.name_len;
+                            if (mem.eql(u8, self.storage[v_off .. v_off + sl.value_len], value)) {
+                                return .{ .full = logical_idx, .name_only = name_only };
+                            }
+                        }
+                    }
+                }
+                cur = self.hash_links[cur].next;
+            }
+            return .{ .full = null, .name_only = name_only };
+        }
         var name_only: ?usize = null;
         for (0..self.count) |i| {
             const sl = self.slots[(self.head + i) & mask];
