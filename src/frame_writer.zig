@@ -30,6 +30,7 @@ pub const FrameWriter = struct {
     on_broken_fn: ?*const fn (ctx: *anyopaque) void = null,
 
     mu: Io.Mutex = .init,
+    batch_waiters: std.atomic.Value(u32) = .init(0),
     /// Caller's `Io.CancelProtection` saved while `mu` is held so external task
     /// cancellation (`Io.Select.cancel` / `Io.Group.cancel`) never aborts an
     /// in-flight frame write or poisons `broken = true` on a shared connection.
@@ -83,6 +84,27 @@ pub const FrameWriter = struct {
     pub fn lock(self: *FrameWriter) void {
         self.mu.lockUncancelable(self.io);
         self.saved_cancel_prot = self.io.swapCancelProtection(.blocked);
+    }
+
+    pub fn lockForBatch(self: *FrameWriter) void {
+        if (!self.mu.tryLock()) {
+            _ = self.batch_waiters.fetchAdd(1, .acq_rel);
+            self.mu.lockUncancelable(self.io);
+            _ = self.batch_waiters.fetchSub(1, .acq_rel);
+        }
+        self.saved_cancel_prot = self.io.swapCancelProtection(.blocked);
+    }
+
+    pub fn canDeferBatchFlush(self: *FrameWriter, wire_bytes: usize) bool {
+        if (self.batch_waiters.load(.acquire) == 0) return false;
+        const cap = self.w.buffer.len;
+        if (cap < 4096) return false;
+        const limit = (cap * 3) / 4;
+        if (self.w.end > limit or wire_bytes > limit - self.w.end) return false;
+        self.ctrl_mu.lockUncancelable(self.io);
+        const ok = !self.ctrl_broken and self.ctrl_buf.items.len == 0;
+        self.ctrl_mu.unlock(self.io);
+        return ok;
     }
 
     fn tryLock(self: *FrameWriter) bool {
@@ -353,6 +375,12 @@ pub const FrameWriter = struct {
     /// HPACK table size updates) before encoding `HEADERS` outside a write thunk.
     /// Caller holds `mu`.
     pub fn drainCtrlTimedLocked(self: *FrameWriter) !void {
+        self.ctrl_mu.lockUncancelable(self.io);
+        const broken = self.ctrl_broken;
+        const empty = self.ctrl_buf.items.len == 0;
+        self.ctrl_mu.unlock(self.io);
+        if (broken) return error.WriteFailed;
+        if (empty) return;
         return proto.runTimed(self.io, self.write_timeout_ms, drainCtrlToBufferLocked, .{self});
     }
 
@@ -377,7 +405,7 @@ pub const FrameWriter = struct {
                 return error.WriteFailed;
             }
             if (self.ctrl_buf.items.len == 0) {
-                if (!self.ctrl_unflushed) {
+                if (!self.ctrl_unflushed or self.batch_waiters.load(.acquire) > 0) {
                     self.unlock();
                     self.ctrl_mu.unlock(self.io);
                     return;
@@ -1170,4 +1198,107 @@ test "R5: FrameWriter.resetHpackBuf shrinks oversized buffers while retaining sm
     fw.resetHpackBuf(null);
     try testing.expectEqual(@as(usize, 0), fw.hpack_buf.items.len);
     try testing.expectEqual(@as(usize, 0), fw.hpack_buf.capacity);
+}
+
+test "Issue #70: drainCtrlTimedLocked empty fast path and lockForBatch flush coalescing" {
+    const testing = std.testing;
+    const CountingSink = struct {
+        writer: Io.Writer,
+        drain_calls: std.atomic.Value(usize) = .init(0),
+        bytes: std.ArrayList(u8) = .empty,
+
+        fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
+            const self: *@This() = @alignCast(@fieldParentPtr("writer", w));
+            _ = self.drain_calls.fetchAdd(1, .acq_rel);
+            if (w.end > 0) {
+                self.bytes.appendSlice(testing.allocator, w.buffer[0..w.end]) catch return error.WriteFailed;
+                w.end = 0;
+            }
+            var written: usize = 0;
+            if (data.len > 0) {
+                for (data[0 .. data.len - 1]) |s| {
+                    self.bytes.appendSlice(testing.allocator, s) catch return error.WriteFailed;
+                    written += s.len;
+                }
+                const last = data[data.len - 1];
+                for (0..splat) |_| {
+                    self.bytes.appendSlice(testing.allocator, last) catch return error.WriteFailed;
+                    written += last.len;
+                }
+            }
+            return written;
+        }
+    };
+
+    var no_conc: Io.Threaded = .init(testing.allocator, .{ .concurrent_limit = .nothing, .environ = .empty });
+    defer no_conc.deinit();
+
+    var wbuf: [8192]u8 = undefined;
+    var sink: CountingSink = .{
+        .writer = .{
+            .vtable = &.{ .drain = CountingSink.drain },
+            .buffer = &wbuf,
+        },
+    };
+    defer sink.bytes.deinit(testing.allocator);
+
+    var fw: FrameWriter = .{
+        .io = no_conc.io(),
+        .w = &sink.writer,
+        .gpa = testing.allocator,
+        .write_timeout_ms = 5_000,
+    };
+    defer fw.deinit();
+
+    fw.lockForBatch();
+    try fw.drainCtrlTimedLocked();
+    try testing.expectEqual(@as(usize, 0), sink.drain_calls.load(.acquire));
+
+    const Waiter = struct {
+        fw_ptr: *FrameWriter,
+        entered: std.atomic.Value(bool) = .init(false),
+        bail_only: bool = false,
+        fn run(self: *@This()) void {
+            self.entered.store(true, .release);
+            self.fw_ptr.lockForBatch();
+            if (!self.bail_only) {
+                const hdr_blk = [_]u8{0x88};
+                self.fw_ptr.writeHeaderBlockLocked(3, true, 16384, &hdr_blk) catch {};
+                self.fw_ptr.flushLocked() catch {};
+            }
+            self.fw_ptr.finishAndUnlockEx(null, false) catch {};
+        }
+    };
+
+    var w2: Waiter = .{ .fw_ptr = &fw };
+    const th = try std.Thread.spawn(.{}, Waiter.run, .{&w2});
+    while (fw.batch_waiters.load(.acquire) == 0) {
+        Io.sleep(testing.io, .{ .nanoseconds = std.time.ns_per_ms }, .awake) catch {};
+    }
+
+    try testing.expect(fw.canDeferBatchFlush(10));
+    try fw.writeHeaderBlockLocked(1, true, 16384, &[_]u8{0x88});
+    fw.ctrl_unflushed = true;
+    try fw.finishAndUnlockEx(null, false);
+    th.join();
+
+    try testing.expectEqual(@as(usize, 1), sink.drain_calls.load(.acquire));
+    try testing.expectEqual(@as(usize, 20), sink.bytes.items.len);
+
+    // Bailout safety: if the last batch waiter exits without explicit flushLocked(),
+    // finishAndUnlockEx flushes the deferred bytes before releasing mu.
+    fw.lockForBatch();
+    var w3: Waiter = .{ .fw_ptr = &fw, .bail_only = true };
+    const th2 = try std.Thread.spawn(.{}, Waiter.run, .{&w3});
+    while (fw.batch_waiters.load(.acquire) == 0) {
+        Io.sleep(testing.io, .{ .nanoseconds = std.time.ns_per_ms }, .awake) catch {};
+    }
+    try testing.expect(fw.canDeferBatchFlush(10));
+    try fw.writeHeaderBlockLocked(5, true, 16384, &[_]u8{0x88});
+    fw.ctrl_unflushed = true;
+    try fw.finishAndUnlockEx(null, false);
+    th2.join();
+
+    try testing.expectEqual(@as(usize, 2), sink.drain_calls.load(.acquire));
+    try testing.expectEqual(@as(usize, 30), sink.bytes.items.len);
 }

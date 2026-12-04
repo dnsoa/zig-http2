@@ -373,7 +373,6 @@ pub const Response = struct {
         };
 
         self.status(code);
-        try self.header("content-type", content_type);
         // RFC 9110 §8.6: MUST NOT emit `content-length` on 204 responses.
         const total_len: u64 = @as(u64, self.cork_buf.items.len) +| @as(u64, body.len);
         if (code == 204) {
@@ -384,41 +383,55 @@ pub const Response = struct {
         const suppressed = self.bodySuppressed();
         if (self.trailers.items.len == 0 or code == 204 or code == 304) {
             if (self.sink.vtable.sendComplete) |send_complete| {
-                if (suppressed) {
-                    try send_complete(self.sink.ctx, self, "");
-                    self.cork_buf.items.len = 0;
-                    self.head_sent = true;
-                    self.finished = true;
-                    return;
-                } else if (self.cork_buf.items.len == 0) {
-                    try send_complete(self.sink.ctx, self, body);
-                    self.body_bytes +|= @as(u64, body.len);
-                    self.head_sent = true;
-                    self.finished = true;
-                    return;
-                } else if (total_len <= response_cork_watermark) {
-                    const prev_len = self.cork_buf.items.len;
-                    if (body.len > 0) {
-                        self.cork_buf.appendSlice(self.arena, body) catch |err| {
-                            self.cork_buf.items.len = prev_len;
+                if (suppressed or self.cork_buf.items.len == 0 or total_len <= response_cork_watermark) {
+                    var stack_ct: [1]Header = undefined;
+                    const use_stack_ct = self.extra.items.len == 0 and self.extra.capacity == 0;
+                    if (use_stack_ct) {
+                        self.extra = .initBuffer(&stack_ct);
+                        self.extra.appendAssumeCapacity(.{ .name = "content-type", .value = content_type });
+                    } else {
+                        try self.header("content-type", content_type);
+                    }
+                    defer if (use_stack_ct) {
+                        self.extra = .empty;
+                    };
+                    if (suppressed) {
+                        try send_complete(self.sink.ctx, self, "");
+                        self.cork_buf.items.len = 0;
+                        self.head_sent = true;
+                        self.finished = true;
+                        return;
+                    } else if (self.cork_buf.items.len == 0) {
+                        try send_complete(self.sink.ctx, self, body);
+                        self.body_bytes +|= @as(u64, body.len);
+                        self.head_sent = true;
+                        self.finished = true;
+                        return;
+                    } else {
+                        const prev_len = self.cork_buf.items.len;
+                        if (body.len > 0) {
+                            self.cork_buf.appendSlice(self.arena, body) catch |err| {
+                                self.cork_buf.items.len = prev_len;
+                                return err;
+                            };
+                        }
+                        // Preserve pre-head cork_buf on transient write failure, but clear
+                        // on `head_sent == true` or `DeadlineExceeded` so recovery `finish()`
+                        // / `send(504, ..., "")` never retries expired corked bytes.
+                        send_complete(self.sink.ctx, self, self.cork_buf.items) catch |err| {
+                            self.cork_buf.items.len = if (self.head_sent or err == error.DeadlineExceeded) 0 else prev_len;
                             return err;
                         };
+                        self.cork_buf.items.len = 0;
+                        self.body_bytes +|= total_len;
+                        self.head_sent = true;
+                        self.finished = true;
+                        return;
                     }
-                    // Preserve pre-head cork_buf on transient write failure, but clear
-                    // on `head_sent == true` or `DeadlineExceeded` so recovery `finish()`
-                    // / `send(504, ..., "")` never retries expired corked bytes.
-                    send_complete(self.sink.ctx, self, self.cork_buf.items) catch |err| {
-                        self.cork_buf.items.len = if (self.head_sent or err == error.DeadlineExceeded) 0 else prev_len;
-                        return err;
-                    };
-                    self.cork_buf.items.len = 0;
-                    self.body_bytes +|= total_len;
-                    self.head_sent = true;
-                    self.finished = true;
-                    return;
                 }
             }
         }
+        try self.header("content-type", content_type);
         if (suppressed) {
             self.cork_buf.items.len = 0;
             try self.ensureHead();
@@ -1190,4 +1203,38 @@ test "R5: Response.send/finish roll back pre-head metadata and clear cork_buf on
         try std.testing.expect(res.finished);
         try std.testing.expectEqual(@as(usize, 0), s.seen_body_len);
     }
+}
+
+test "Issue #70: Response.send fast path performs zero arena allocations when extra is empty" {
+    const FastSink = struct {
+        saw_ct: bool = false,
+        body_len: usize = 0,
+        fn sendHead(_: *anyopaque, _: *Response) anyerror!void {}
+        fn writeBody(_: *anyopaque, _: *Response, _: []const u8) anyerror!void {}
+        fn sendComplete(ctx: *anyopaque, res: *Response, body: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.body_len = body.len;
+            for (res.extra.items) |h| {
+                if (std.mem.eql(u8, h.name, "content-type") and std.mem.eql(u8, h.value, "application/dns-message")) {
+                    self.saw_ct = true;
+                }
+            }
+        }
+        fn finish(_: *anyopaque, _: *Response) anyerror!void {}
+    };
+    const vtable: Sink.Vtable = .{
+        .sendHead = FastSink.sendHead,
+        .writeBody = FastSink.writeBody,
+        .sendComplete = FastSink.sendComplete,
+        .finish = FastSink.finish,
+    };
+
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    var fs: FastSink = .{};
+    var res: Response = .{ .arena = failing.allocator(), .sink = .{ .ctx = &fs, .vtable = &vtable } };
+    try res.send(200, "application/dns-message", "dns-ans");
+    try std.testing.expect(fs.saw_ct);
+    try std.testing.expectEqual(@as(usize, 7), fs.body_len);
+    try std.testing.expectEqual(@as(usize, 0), res.extra.items.len);
+    try std.testing.expectEqual(@as(usize, 0), failing.alloc_index);
 }

@@ -301,62 +301,8 @@ pub const Server = struct {
     }
 };
 
-/// Transport-managed read deadline hooks for readers whose blocking waits live
-/// outside `std.Io` cancellation (for example, BoringSSL/OpenSSL C shims backed
-/// by non-blocking sockets + `poll()`).
-///
-/// When supplied via `ConnOptions.read_deadline`, the server enforces preface,
-/// frame, `CONTINUATION`, idle, keepalive, and graceful-drain read bounds via
-/// `set_deadline_ns` instead of racing `r` inside `std.Io.Select` (where
-/// canceling an uninterruptible C `poll()` would hang until the socket returns).
-///
-/// Cancellation semantics: an in-flight C `poll()` cannot be interrupted
-/// directly by `std.Io` task cancellation. Connections on this path wind down
-/// via `Server.requestStop()`, read deadlines, and `wake_read` (with
-/// `io.checkCancel()` checked between transport read slices).
-pub const ReadDeadline = struct {
-    ctx: *anyopaque,
-    /// Arms a relative monotonic read deadline (`duration_ns > 0`) or clears it
-    /// (`duration_ns == 0`, unbounded) on the underlying `Io.Reader`.
-    /// Called exclusively from the connection reader thread.
-    /// `zig-http2` clamps every positive `duration_ns` up to at least `1 ms`
-    /// (`std.time.ns_per_ms`) before calling this hook so millisecond-resolution
-    /// transports never receive a sub-millisecond non-zero value that truncates
-    /// to `0` (unbounded).
-    set_deadline_ns: *const fn (ctx: *anyopaque, duration_ns: u64) void,
-    /// Returns `true` (and clears the latched flag) if the most recent
-    /// `error.ReadFailed` from `r` was caused by the armed read deadline
-    /// expiring or a `wake_read` interruption (so the read is recoverable and
-    /// framing remains intact), and `false` for genuine fatal transport errors.
-    /// Called exclusively from the connection reader thread.
-    take_timeout: *const fn (ctx: *anyopaque) bool,
-    /// Optional thread-safe, non-blocking callback invoked (with no connection
-    /// locks held) to unblock an in-progress transport read immediately on
-    /// `Server.requestStop()`, write failure (`closing`), graceful drain
-    /// completion (`active_workers == 0`), or tightened drain peer-wait
-    /// deadlines. Must not block or re-enter `zig-http2` (e.g. write 1 byte to
-    /// an `O_NONBLOCK` wakeup pipe or `eventfd` polled alongside the socket).
-    wake_read: ?*const fn (ctx: *anyopaque) void = null,
-    /// Maximum duration (ms) of a single transport read slice so bare
-    /// signal-safe `Server.stop`, `io.checkCancel()`, drain completion, and
-    /// write aborts are observed promptly even when `wake_read` is null.
-    /// `0` defaults to `200`.
-    poll_slice_ms: u64 = 200,
-
-    inline fn effectivePollSliceNs(self: ReadDeadline) i96 {
-        const ms: u64 = if (self.poll_slice_ms > 0) self.poll_slice_ms else 200;
-        return @as(i96, ms) * std.time.ns_per_ms;
-    }
-
-    inline fn setDeadlineNs(self: ReadDeadline, duration_ns: u64) void {
-        const clamped = if (duration_ns == 0) 0 else @max(duration_ns, std.time.ns_per_ms);
-        self.set_deadline_ns(self.ctx, clamped);
-    }
-
-    inline fn wakeRead(self: ReadDeadline) void {
-        if (self.wake_read) |f| f(self.ctx);
-    }
-};
+/// Transport-managed read deadline hooks (shared with `Client.Config.read_deadline`).
+pub const ReadDeadline = proto2.ReadDeadline;
 
 /// Per-connection options for `serveConnWithOptions`.
 pub const ConnOptions = struct {
@@ -428,6 +374,7 @@ const H2Stream = struct {
     sched_prev: ?*H2Stream = null,
     sched_next: ?*H2Stream = null,
     in_sched: bool = false,
+    ever_scheduled: std.atomic.Value(bool) = .init(false),
     sched_bucket: u3 = 3,
     reset: std.atomic.Value(bool) = .init(false),
     /// True when the reset was initiated by a peer `RST_STREAM` frame (distinct
@@ -686,6 +633,7 @@ const H2Stream = struct {
                         break :blk .{ .n = @as(usize, @intCast(want)), .iw_gen = conn.peer_iw_reduce_gen.load(.monotonic) };
                     }
 
+                    self.ever_scheduled.store(true, .release);
                     conn.sched.pushTail(self);
                     if (conn.send_window <= 0) {
                         if (!waiting) {
@@ -1061,6 +1009,7 @@ const Connection = struct {
     /// no detached OS thread can ever touch `conn` after `serveConn` returns.
     /// Guarded by `workers_mu`.
     fallback_threads: std.ArrayList(*FallbackThread) = .empty,
+    fallback_live: std.atomic.Value(u32) = .init(0),
     /// Count of workers currently blocked on peer frames (rx DATA or send WINDOW_UPDATE).
     peer_waiters: u32 = 0,
     /// Monotonic timestamp (ns, `.awake`) when `peer_waiters` rose from 0 to >0;
@@ -1164,10 +1113,10 @@ const Connection = struct {
     fn joinAllFallbackThreads(self: *Connection) void {
         while (true) {
             self.workers_mu.lockUncancelable(self.io);
-            const ft_opt: ?*FallbackThread = if (self.fallback_threads.items.len > 0)
-                self.fallback_threads.pop()
-            else
-                null;
+            const ft_opt: ?*FallbackThread = if (self.fallback_threads.items.len > 0) blk: {
+                _ = self.fallback_live.fetchSub(1, .acq_rel);
+                break :blk self.fallback_threads.pop();
+            } else null;
             self.workers_mu.unlock(self.io);
             const ft = ft_opt orelse break;
             ft.thread.join();
@@ -1636,7 +1585,7 @@ const Connection = struct {
     ) !usize {
         const sid = st.id;
         const alloc = self.cw.gpa orelse self.gpa;
-        self.cw.lock();
+        self.cw.lockForBatch();
         if (self.cw.broken) {
             self.cw.unlock();
             return error.WriteFailed;
@@ -1691,7 +1640,18 @@ const Connection = struct {
         if (chunk_end_stream) {
             self.markStreamHalfClosed(st, H2Stream.close_flag_tx);
         }
-        const err_opt: ?anyerror = if (runTimed(self.io, self.cw.write_timeout_ms, writeHeadersAndDataThunk, .{ &self.cw, sid, max, self.cw.hpack_buf.items, data_slice, chunk_end_stream })) |_|
+        const hdr_frames = @max(@as(usize, 1), (self.cw.hpack_buf.items.len + max - 1) / max);
+        const data_frames = if (data_slice.len == 0) @as(usize, 0) else (data_slice.len + max - 1) / max;
+        const wire_bytes = (hdr_frames + data_frames) * 9 + self.cw.hpack_buf.items.len + data_slice.len;
+        const err_opt: ?anyerror = if (chunk_end_stream and self.cw.canDeferBatchFlush(wire_bytes)) blk: {
+            const hdr_es = data_slice.len == 0;
+            self.cw.writeHeaderBlockLocked(sid, hdr_es, max, self.cw.hpack_buf.items) catch |e| break :blk e;
+            if (data_slice.len > 0) {
+                self.cw.writeDataFramesLocked(sid, data_slice, true, max) catch |e| break :blk e;
+            }
+            self.cw.ctrl_unflushed = true;
+            break :blk null;
+        } else if (runTimed(self.io, self.cw.write_timeout_ms, writeHeadersAndDataThunk, .{ &self.cw, sid, max, self.cw.hpack_buf.items, data_slice, chunk_end_stream })) |_|
             null
         else |e|
             e;
@@ -1810,14 +1770,17 @@ fn readSliceTimedTransport(conn: *Connection, rd: ReadDeadline, r: *Io.Reader, b
         try conn.io.checkCancel();
         if (conn.closing.load(.acquire)) return error.WriteFailed;
         var drain_dl_ns: ?i96 = null;
+        if (!conn.draining and broadcastIfStopped(conn.srv)) {
+            if (!conn.hasActiveWorkers()) return error.Stopped;
+            conn.enterDraining();
+            if (conn.goaway_last_id == null) sendGoaway(conn, .no_error);
+        }
         if (conn.draining) {
             conn.workers_mu.lockUncancelable(conn.io);
             const done_now = conn.active_workers == 0;
             if (!done_now) drain_dl_ns = nextDrainDeadlineNsLocked(conn);
             conn.workers_mu.unlock(conn.io);
             if (done_now) return error.Drained;
-        } else if (broadcastIfStopped(conn.srv) and !conn.hasActiveWorkers()) {
-            return error.Stopped;
         }
 
         const avail = r.buffered();
@@ -2193,6 +2156,8 @@ fn readIdleHeader(conn: *Connection, r: *Io.Reader, hb: *[9]u8, timeout_ms: u64,
     // `.work` is never cancelled mid-flight if concurrency is exhausted and a
     // follower connection never runs without `.abort` write-failure wakeup.
     sel.concurrent(.wait, idleWaitThunk, .{ conn, timeout_ms, allow_keepalive }) catch {
+        if (conn.closing.load(.acquire)) return error.WriteFailed;
+        if (broadcastIfStopped(conn.srv)) return .stopped;
         try r.readSliceAll(hb);
         return .frame;
     };
@@ -2450,13 +2415,31 @@ fn readDrainHeader(conn: *Connection, r: *Io.Reader, hb: *[9]u8) !bool {
         return readDrainHeaderTransport(conn, rd, r, hb);
     }
 
+    const recheckFallback = struct {
+        fn check(c_ptr: *Connection) !?bool {
+            if (c_ptr.closing.load(.acquire)) return error.WriteFailed;
+            c_ptr.workers_mu.lockUncancelable(c_ptr.io);
+            const done = c_ptr.active_workers == 0;
+            const expired = if (!done) blk: {
+                if (nextDrainDeadlineNsLocked(c_ptr)) |dl| {
+                    break :blk Io.Timestamp.now(c_ptr.io, .awake).nanoseconds >= dl;
+                }
+                break :blk false;
+            } else false;
+            c_ptr.workers_mu.unlock(c_ptr.io);
+            if (done) return false;
+            if (expired) return error.Timeout;
+            return null;
+        }
+    }.check;
+
     var buf: [3]DrainOp = undefined;
     var sel = Io.Select(DrainOp).init(conn.io, &buf);
     errdefer while (sel.cancel()) |_| {};
     // Spawn drain/abort and deadline watchers BEFORE `.work` so `.work` is
     // never started without its timeout/abort guards if concurrency slots exhaust.
     sel.concurrent(.wait, waitWorkersDrained, .{conn}) catch {
-        if (conn.closing.load(.acquire)) return error.WriteFailed;
+        if (try recheckFallback(conn)) |res| return res;
         try r.readSliceAll(hb);
         return true;
     };
@@ -2468,6 +2451,7 @@ fn readDrainHeader(conn: *Connection, r: *Io.Reader, hb: *[9]u8) !bool {
         };
         if (conn.closing.load(.acquire) or wait_opt == .aborted) return error.WriteFailed;
         if (wait_opt == .drained) return false;
+        if (try recheckFallback(conn)) |res| return res;
         try r.readSliceAll(hb);
         return true;
     };
@@ -2484,6 +2468,7 @@ fn readDrainHeader(conn: *Connection, r: *Io.Reader, hb: *[9]u8) !bool {
         if (conn.closing.load(.acquire) or wait_opt == .aborted) return error.WriteFailed;
         if (wait_opt == .drained) return false;
         if (timed_out_fb) return error.Timeout;
+        if (try recheckFallback(conn)) |res| return res;
         try r.readSliceAll(hb);
         return true;
     };
@@ -2717,7 +2702,7 @@ fn readLoop(conn: *Connection, r: *Io.Reader) bool {
     while (true) {
         if (!goaway_sent and conn.srv.stop.load(.acquire)) {
             conn.enterDraining();
-            sendGoaway(conn, .no_error);
+            if (conn.goaway_last_id == null) sendGoaway(conn, .no_error);
             goaway_sent = true;
         }
         // Idle deadline (+ immediate Server.stop_event wakeup) on the next frame
@@ -2727,6 +2712,9 @@ fn readLoop(conn: *Connection, r: *Io.Reader) bool {
             const has_frame = readDrainHeader(conn, r, &hb) catch return false;
             if (!has_frame) return true;
         } else {
+            if (conn.fallback_live.load(.acquire) > 0 and r.bufferedLen() == 0) {
+                reapExitedFallbackThreads(conn);
+            }
             // RFC 9113 §3.4: bound the mandatory initial client SETTINGS frame by
             // `head_timeout_ms` (and suppress keepalive PING probes) until the
             // client connection preface completes.
@@ -2743,7 +2731,7 @@ fn readLoop(conn: *Connection, r: *Io.Reader) bool {
             if (res == .stopped) {
                 if (!goaway_sent) {
                     conn.enterDraining();
-                    sendGoaway(conn, .no_error);
+                    if (conn.goaway_last_id == null) sendGoaway(conn, .no_error);
                     goaway_sent = true;
                 }
                 continue;
@@ -2761,7 +2749,7 @@ fn readLoop(conn: *Connection, r: *Io.Reader) bool {
                 if (err == error.Stopped) {
                     if (!goaway_sent) {
                         conn.enterDraining();
-                        sendGoaway(conn, .no_error);
+                        if (conn.goaway_last_id == null) sendGoaway(conn, .no_error);
                         goaway_sent = true;
                     }
                     return true;
@@ -2843,7 +2831,7 @@ fn readLoop(conn: *Connection, r: *Io.Reader) bool {
                 if (err == error.Stopped) {
                     if (!goaway_sent) {
                         conn.enterDraining();
-                        sendGoaway(conn, .no_error);
+                        if (conn.goaway_last_id == null) sendGoaway(conn, .no_error);
                         goaway_sent = true;
                     }
                     return true;
@@ -2928,7 +2916,11 @@ fn handleSettings(conn: *Connection, fh: ParsedHeader, payload: []const u8) bool
     var min_hts: ?u32 = null;
     var last_hts: ?u32 = null;
     var hts_reduced = false;
+    var max_iw: ?u32 = null;
+    var last_iw: ?u32 = null;
     var last_mfs: ?u32 = null;
+    var cur_ecp = conn.peer.enable_connect_protocol;
+    var cur_nrp = conn.peer.no_rfc7540_priorities;
     while (i + 6 <= payload.len) : (i += 6) {
         const id = std.mem.readInt(u16, payload[i..][0..2], .big);
         const val = std.mem.readInt(u32, payload[i + 2 ..][0..4], .big);
@@ -2941,20 +2933,17 @@ fn handleSettings(conn: *Connection, fh: ParsedHeader, payload: []const u8) bool
                 last_hts = val;
             },
             set_initial_window_size => {
-                // A window over 2^31-1 is a connection FLOW_CONTROL_ERROR
-                // (RFC 9113 §6.5.2). Apply immediately in wire order (§6.5) so
-                // an intermediate overflow cannot be hidden by a later setting.
+                // RFC 9113 §6.5.2 / §6.9.2: coalesce repeated entries per frame
+                // into one lock + scan while tracking `max_iw` so intermediate
+                // wire-order overflows above 2^31-1 still fail with FLOW_CONTROL_ERROR.
                 if (val > 0x7fff_ffff) {
                     sendGoaway(conn, .flow_control_error);
                     return false;
                 }
-                if (!applyInitialWindow(conn, val)) return false;
+                max_iw = if (max_iw) |m| @max(m, val) else val;
+                last_iw = val;
             },
             set_max_frame_size => {
-                // RFC 7540 §6.5.2: a value outside [2^14, 2^24-1] MUST be a
-                // connection error of type PROTOCOL_ERROR. Buffer `last_mfs` until
-                // the full SETTINGS frame validates so concurrent workers never
-                // observe a transient intermediate value.
                 if (val < our_max_frame_size or val > 16777215) {
                     sendGoaway(conn, .protocol_error);
                     return false;
@@ -2962,7 +2951,6 @@ fn handleSettings(conn: *Connection, fh: ParsedHeader, payload: []const u8) bool
                 last_mfs = val;
             },
             set_enable_push => {
-                // RFC 9113 §6.5.2: SETTINGS_ENABLE_PUSH must be 0 or 1.
                 if (val > 1) {
                     sendGoaway(conn, .protocol_error);
                     return false;
@@ -2970,23 +2958,28 @@ fn handleSettings(conn: *Connection, fh: ParsedHeader, payload: []const u8) bool
             },
             set_enable_connect_protocol => {
                 // RFC 8441 §3: must be 0 or 1, and MUST NOT transition from 1 back to 0.
-                if (val > 1 or (val == 0 and conn.peer.enable_connect_protocol)) {
+                if (val > 1 or (val == 0 and cur_ecp)) {
                     sendGoaway(conn, .protocol_error);
                     return false;
                 }
-                conn.peer.enable_connect_protocol = (val == 1);
+                cur_ecp = (val == 1);
             },
             set_no_rfc7540_priorities => {
                 // RFC 9218 §5.1: must be 0 or 1, and MUST NOT transition from 1 back to 0.
-                if (val > 1 or (val == 0 and conn.peer.no_rfc7540_priorities)) {
+                if (val > 1 or (val == 0 and cur_nrp)) {
                     sendGoaway(conn, .protocol_error);
                     return false;
                 }
-                conn.peer.no_rfc7540_priorities = (val == 1);
+                cur_nrp = (val == 1);
             },
-            else => {}, // max_concurrent_streams: we do not initiate streams
+            else => {},
         }
     }
+    if (last_iw) |iw| {
+        if (!applyInitialWindowCoalesced(conn, max_iw.?, iw)) return false;
+    }
+    conn.peer.enable_connect_protocol = cur_ecp;
+    conn.peer.no_rfc7540_priorities = cur_nrp;
     if (last_mfs) |mfs| {
         conn.peer.max_frame_size.store(mfs, .release);
     }
@@ -2999,18 +2992,23 @@ fn handleSettings(conn: *Connection, fh: ParsedHeader, payload: []const u8) bool
     return true;
 }
 
-/// Apply a SETTINGS_INITIAL_WINDOW_SIZE change: shift every live stream's send
-/// window by the delta and rebase new-stream initial size (RFC 7540 §6.9.2).
-/// Returns false (after GOAWAY, written outside `streams_mu`/`send_mu`) when
-/// the shift pushes any window past 2^31-1 — a connection FLOW_CONTROL_ERROR.
+/// Apply coalesced SETTINGS_INITIAL_WINDOW_SIZE updates in a single pass across
+/// active streams, enforcing intermediate wire-order overflow via `max_iw`
+/// (RFC 9113 §6.5 / §6.9.2).
 fn applyInitialWindow(conn: *Connection, new_iw: u32) bool {
+    return applyInitialWindowCoalesced(conn, new_iw, new_iw);
+}
+
+fn applyInitialWindowCoalesced(conn: *Connection, max_iw: u32, new_iw: u32) bool {
     var overflow = false;
     {
         conn.streams_mu.lockUncancelable(conn.io);
         defer conn.streams_mu.unlock(conn.io);
-        const delta: i64 = @as(i64, new_iw) - @as(i64, conn.peer.initial_window_size);
+        const old_iw = conn.peer.initial_window_size;
+        const max_delta: i64 = @as(i64, max_iw) - @as(i64, old_iw);
+        const delta: i64 = @as(i64, new_iw) - @as(i64, old_iw);
         conn.peer.initial_window_size = new_iw;
-        if (delta == 0) return true;
+        if (delta == 0 and max_delta <= 0) return true;
         conn.send_mu.lockUncancelable(conn.io);
         defer conn.send_mu.unlock(conn.io);
         if (delta < 0) {
@@ -3023,8 +3021,7 @@ fn applyInitialWindow(conn: *Connection, new_iw: u32) bool {
             // `half-closed (remote)` — skip streams whose final response END_STREAM
             // is already queued (`half-closed (local)` / `closed`).
             if ((st.*.close_flags.load(.acquire) & H2Stream.close_flag_tx) != 0) continue;
-            // Each window is <= 2^31-1 and |delta| < 2^31, so the sum cannot
-            // overflow i64; a result over 2^31-1 is the illegal state itself.
+            if (max_delta > 0 and st.*.send_window + max_delta > 0x7fff_ffff) overflow = true;
             st.*.send_window += delta;
             if (st.*.send_window > 0x7fff_ffff) overflow = true;
             if (delta > 0 and st.*.send_window > 0) st.*.send_cond.broadcast(conn.io);
@@ -3628,10 +3625,12 @@ fn handleHeaders(conn: *Connection, r: *Io.Reader, fh: ParsedHeader, first: []co
     // a second HEADERS on that stream — request trailers (RFC 7540 §8.1) — not a
     // new stream. Used only for routing; handleTrailingHeaders re-checks under
     // streams_mu because the worker may remove the stream in the meantime.
-    conn.streams_mu.lockUncancelable(conn.io);
-    const already_open = conn.streams.contains(fh.sid);
-    conn.streams_mu.unlock(conn.io);
-    if (already_open) return handleTrailingHeaders(conn, fh, hdr_block);
+    if (fh.sid <= conn.highest_stream_id) {
+        conn.streams_mu.lockUncancelable(conn.io);
+        const already_open = conn.streams.contains(fh.sid);
+        conn.streams_mu.unlock(conn.io);
+        if (already_open) return handleTrailingHeaders(conn, fh, hdr_block);
+    }
 
     // Client-initiated streams use odd ids.
     if (fh.sid % 2 == 0) {
@@ -3982,13 +3981,21 @@ fn handleTrailingHeaders(conn: *Connection, fh: ParsedHeader, block: []const u8)
 /// (tasks decrement on exit); returns false only if both paths fail. f's return type
 /// must coerce to Io.Cancelable!void (void satisfies); args is f's ArgsTuple, matching
 /// the parameter expectations of Io.Group.concurrent / std.Thread.spawn.
+const fallback_thread_stack_size: usize = 512 * 1024;
+
+fn maxFallbackThreads(cfg: Config) usize {
+    return @max(@as(usize, 8), (@as(usize, cfg.max_concurrent_streams) *| 2) +| 4);
+}
+
 fn reapExitedFallbackThreads(conn: *Connection) void {
+    if (conn.fallback_live.load(.acquire) == 0) return;
     while (true) {
         var reaped: ?*FallbackThread = null;
         conn.workers_mu.lockUncancelable(conn.io);
         for (conn.fallback_threads.items, 0..) |ft, i| {
             if (ft.exited.load(.acquire)) {
                 reaped = conn.fallback_threads.swapRemove(i);
+                _ = conn.fallback_live.fetchSub(1, .acq_rel);
                 break;
             }
         }
@@ -4017,14 +4024,21 @@ fn spawnFallbackThread(conn: *Connection, comptime f: anytype, args: std.meta.Ar
         }
     };
 
+    const max_fb = maxFallbackThreads(conn.srv.config);
     conn.workers_mu.lockUncancelable(conn.io);
+    if (conn.fallback_threads.items.len >= max_fb) {
+        conn.workers_mu.unlock(conn.io);
+        conn.decrementActiveWorkers();
+        conn.gpa.destroy(ft);
+        return false;
+    }
     conn.fallback_threads.ensureUnusedCapacity(conn.gpa, 1) catch {
         conn.workers_mu.unlock(conn.io);
         conn.decrementActiveWorkers();
         conn.gpa.destroy(ft);
         return false;
     };
-    const t = std.Thread.spawn(.{}, Runner.run, .{ ft, args }) catch {
+    const t = std.Thread.spawn(.{ .stack_size = fallback_thread_stack_size }, Runner.run, .{ ft, args }) catch {
         conn.workers_mu.unlock(conn.io);
         conn.decrementActiveWorkers();
         conn.gpa.destroy(ft);
@@ -4032,6 +4046,7 @@ fn spawnFallbackThread(conn: *Connection, comptime f: anytype, args: std.meta.Ar
     };
     ft.thread = t;
     conn.fallback_threads.appendAssumeCapacity(ft);
+    _ = conn.fallback_live.fetchAdd(1, .acq_rel);
     conn.workers_mu.unlock(conn.io);
     return true;
 }
@@ -4295,9 +4310,11 @@ fn runStream(st: *H2Stream) void {
             const dc = creditConnEx(conn, leftover, true, false);
             if (dc > 0) sendWindowUpdate(conn, 0, dc);
         }
-        conn.send_mu.lockUncancelable(conn.io);
-        conn.sched.leaveAndWake(conn.io, st, conn.send_window);
-        conn.send_mu.unlock(conn.io);
+        if (st.ever_scheduled.load(.acquire)) {
+            conn.send_mu.lockUncancelable(conn.io);
+            conn.sched.leaveAndWake(conn.io, st, conn.send_window);
+            conn.send_mu.unlock(conn.io);
+        }
         conn.recycleStream(st);
         conn.decrementActiveWorkers();
     }
@@ -12748,7 +12765,7 @@ const PollDeadlineReader = struct {
                 return @intCast(n);
             }
             if (n == 0) return error.EndOfStream;
-            const eno: std.posix.E = @enumFromInt(std.c._errno().*);
+            const eno: std.posix.E = @fromBackingInt(@intCast(std.c._errno().*));
             if (eno == .INTR) continue;
             if (eno != .AGAIN) {
                 self.fatal_returned.store(true, .release);
@@ -12775,7 +12792,7 @@ const PollDeadlineReader = struct {
             const rc = std.c.poll(&pfds, nfds, timeout_ms);
             self.in_poll.store(false, .release);
             if (rc < 0) {
-                const poll_eno: std.posix.E = @enumFromInt(std.c._errno().*);
+                const poll_eno: std.posix.E = @fromBackingInt(@intCast(std.c._errno().*));
                 if (poll_eno == .INTR) continue;
                 self.fatal_returned.store(true, .release);
                 return error.ReadFailed;
@@ -12962,7 +12979,7 @@ test "serveConnWithOptions: ReadDeadline enforces whole-slice anti-slowloris dea
         var w = peerStream(fds[1]).writer(testing.io, &wbuf);
         try rawHandshake(&r.interface, &w.interface);
 
-        const hdr = [9]u8{ 0, 0, 8, @intFromEnum(FrameType.ping), 0, 0, 0, 0, 0 };
+        const hdr = [9]u8{ 0, 0, 8, @backingInt(FrameType.ping), 0, 0, 0, 0, 0 };
         var sent: usize = 0;
         for (hdr) |b| {
             if (sync.done.load(.acquire)) break;
@@ -12994,7 +13011,7 @@ test "serveConnWithOptions: ReadDeadline enforces whole-slice anti-slowloris dea
         var w = peerStream(fds[1]).writer(testing.io, &wbuf);
         try rawHandshake(&r.interface, &w.interface);
 
-        var hdr: [9]u8 = .{ 0, 0, 24, @intFromEnum(FrameType.headers), flag_end_headers | flag_end_stream, 0, 0, 0, 1 };
+        var hdr: [9]u8 = .{ 0, 0, 24, @backingInt(FrameType.headers), flag_end_headers | flag_end_stream, 0, 0, 0, 1 };
         try w.interface.writeAll(&hdr);
         try w.interface.flush();
 
@@ -13657,4 +13674,199 @@ test "serveConnWithOptions: notePeerWaitBegin during drain wakes readDrainHeader
     th.join();
     const elapsed_ms = @divTrunc(Io.Timestamp.now(testing.io, .awake).nanoseconds - t0, std.time.ns_per_ms);
     try testing.expect(elapsed_ms < 2_000);
+}
+
+test "Issues #66 & #69: server SETTINGS single-pass coalescing, ReadDeadline mid-payload requestStop drain, and FallbackThread cap/reaping" {
+    // 1. Issue #66: 500 repeated SETTINGS_INITIAL_WINDOW_SIZE entries coalesce into one delta,
+    //    intermediate wire-order overflow triggers FLOW_CONTROL_ERROR, and 1->0 ECP fails.
+    {
+        var wire_buf: [256]u8 = undefined;
+        var fixed_w = Io.Writer.fixed(&wire_buf);
+        var srv: Server = .{ .io = testing.io, .gpa = testing.allocator, .handler = h2TestHandler };
+        var conn: Connection = .{
+            .srv = &srv,
+            .gpa = testing.allocator,
+            .io = testing.io,
+            .cw = .{ .io = testing.io, .w = &fixed_w, .gpa = testing.allocator },
+            .decoder = hpack.Decoder.init(testing.allocator, 4096),
+        };
+        defer conn.deinit();
+
+        const st = conn.acquireStream(1, false).?;
+        try conn.streams.put(testing.allocator, 1, st);
+        defer {
+            _ = conn.streams.remove(1);
+            conn.recycleStream(st);
+        }
+
+        var set_buf: [500 * 6]u8 = undefined;
+        for (0..499) |i| {
+            const val: u32 = if (i % 2 == 0) 90_000 else 30_000;
+            putSetting(set_buf[i * 6 ..][0..6], set_initial_window_size, val);
+        }
+        putSetting(set_buf[499 * 6 ..][0..6], set_initial_window_size, 40_000);
+
+        try testing.expect(handleSettings(&conn, .{ .length = set_buf.len, .ftype = .settings, .flags = 0, .sid = 0 }, &set_buf));
+        try testing.expectEqual(@as(u32, 40_000), conn.peer.initial_window_size);
+        try testing.expectEqual(@as(i64, 40_000), st.send_window);
+        try testing.expectEqual(@as(u64, 1), conn.peer_iw_reduce_gen.load(.acquire));
+
+        st.send_window += 50_000;
+        fixed_w.end = 0;
+        var ovf_buf: [12]u8 = undefined;
+        putSetting(ovf_buf[0..6], set_initial_window_size, 0x7fff_ffff);
+        putSetting(ovf_buf[6..12], set_initial_window_size, 40_000);
+        try testing.expect(!handleSettings(&conn, .{ .length = ovf_buf.len, .ftype = .settings, .flags = 0, .sid = 0 }, &ovf_buf));
+
+        fixed_w.end = 0;
+        var ecp_buf: [12]u8 = undefined;
+        putSetting(ecp_buf[0..6], set_enable_connect_protocol, 1);
+        putSetting(ecp_buf[6..12], set_enable_connect_protocol, 0);
+        try testing.expect(!handleSettings(&conn, .{ .length = ecp_buf.len, .ftype = .settings, .flags = 0, .sid = 0 }, &ecp_buf));
+    }
+
+    // 2. Issue #69: ReadDeadline mid-payload stall with active worker enters draining on requestStop()
+    //    and terminates within drain_timeout_ms (120ms) instead of waiting head_timeout_ms (10s).
+    {
+        const HoldState = struct {
+            started: Io.Event = .unset,
+            release: Io.Event = .unset,
+            pr: std.atomic.Value(?*PollDeadlineReader) = .init(null),
+            ready: Io.Event = .unset,
+        };
+        const Handler = struct {
+            fn handle(ctx: *types.Context) anyerror!void {
+                const hs: *HoldState = @ptrCast(@alignCast(ctx.userdata.?));
+                hs.started.set(ctx.io);
+                var buf: [16]u8 = undefined;
+                _ = try ctx.body_reader.?.read(&buf);
+                try ctx.res.send(200, "text/plain", "ok");
+            }
+        };
+        const Runner = struct {
+            fn run(s: *Server, fd: std.posix.fd_t, hs: *HoldState) void {
+                defer _ = c.close(fd);
+                var rbuf: [4096]u8 = undefined;
+                var wbuf: [4096]u8 = undefined;
+                var pr = PollDeadlineReader.init(s.io, fd, &rbuf, true) catch return;
+                defer pr.deinit();
+                hs.pr.store(&pr, .release);
+                hs.ready.set(s.io);
+                var sw = peerStream(fd).writer(s.io, &wbuf);
+                serveConnWithOptions(s, &pr.interface, &sw.interface, .{
+                    .scheme = "https",
+                    .read_deadline = pr.hooks(10_000),
+                    .write_timeout_ms = 0,
+                });
+            }
+        };
+
+        var hs: HoldState = .{};
+        var srv: Server = .{
+            .io = testing.io,
+            .gpa = testing.allocator,
+            .handler = Handler.handle,
+            .userdata = &hs,
+            .config = .{ .head_timeout_ms = 10_000, .idle_timeout_ms = 10_000, .drain_timeout_ms = 120 },
+        };
+        const fds = try newSocketPair();
+        defer _ = c.close(fds[1]);
+        var joined = false;
+        const th = try std.Thread.spawn(.{}, Runner.run, .{ &srv, fds[0], &hs });
+        defer {
+            hs.release.set(testing.io);
+            if (!joined) th.join();
+        }
+
+        var rbuf: [4096]u8 = undefined;
+        var wbuf: [4096]u8 = undefined;
+        var r = peerStream(fds[1]).reader(testing.io, &rbuf);
+        var w = peerStream(fds[1]).writer(testing.io, &wbuf);
+        try rawHandshake(&r.interface, &w.interface);
+
+        try writeFrame(&w.interface, .headers, flag_end_headers, 1, &trailers_req_block);
+        hs.started.waitUncancelable(testing.io);
+        hs.ready.waitUncancelable(testing.io);
+        const pr = hs.pr.load(.acquire).?;
+
+        const before_b = pr.bytes_read.load(.acquire);
+        var partial_ping: [11]u8 = undefined;
+        putHeader(partial_ping[0..9], 8, .ping, 0, 0);
+        partial_ping[9] = 0xaa;
+        partial_ping[10] = 0xbb;
+        try w.interface.writeAll(&partial_ping);
+        try w.interface.flush();
+        while (pr.bytes_read.load(.acquire) < before_b + partial_ping.len or !pr.in_poll.load(.acquire)) {
+            Io.sleep(testing.io, .{ .nanoseconds = 2 * std.time.ns_per_ms }, .awake) catch {};
+        }
+
+        const t0 = Io.Timestamp.now(testing.io, .awake).nanoseconds;
+        srv.requestStop();
+
+        var goaway_count: usize = 0;
+        while (true) {
+            var f = readFrameAlloc(testing.allocator, &r.interface) catch break;
+            defer f.deinit(testing.allocator);
+            if (f.header.ftype == .goaway) goaway_count += 1;
+        }
+        hs.release.set(testing.io);
+        th.join();
+        joined = true;
+        const elapsed_ms = @divTrunc(Io.Timestamp.now(testing.io, .awake).nanoseconds - t0, std.time.ns_per_ms);
+        try testing.expectEqual(@as(usize, 1), goaway_count);
+        try testing.expect(elapsed_ms < 2_000);
+    }
+
+    // 3. Issue #69: FallbackThread cap rejects excess tasks cleanly and reaps exited threads before idle.
+    {
+        var no_conc: Io.Threaded = .init(testing.allocator, .{ .concurrent_limit = .nothing, .environ = .empty });
+        defer no_conc.deinit();
+
+        const Gate = struct {
+            release: Io.Event = .unset,
+            started: std.atomic.Value(u32) = .init(0),
+            fn work(g: *@This(), c_ptr: *Connection, io: Io) void {
+                defer c_ptr.decrementActiveWorkers();
+                _ = g.started.fetchAdd(1, .acq_rel);
+                g.release.waitUncancelable(io);
+            }
+        };
+        var gate: Gate = .{};
+        var wire_buf: [128]u8 = undefined;
+        var fixed_w = Io.Writer.fixed(&wire_buf);
+        var srv: Server = .{
+            .io = no_conc.io(),
+            .gpa = testing.allocator,
+            .handler = h2TestHandler,
+            .config = .{ .max_concurrent_streams = 2 },
+        };
+        var conn: Connection = .{
+            .srv = &srv,
+            .gpa = testing.allocator,
+            .io = no_conc.io(),
+            .cw = .{ .io = no_conc.io(), .w = &fixed_w, .gpa = testing.allocator },
+            .decoder = hpack.Decoder.init(testing.allocator, 4096),
+        };
+        defer conn.deinit();
+
+        for (0..8) |_| {
+            try testing.expect(spawnTask(&conn, Gate.work, .{ &gate, &conn, testing.io }));
+        }
+        try testing.expectEqual(@as(u32, 8), conn.fallback_live.load(.acquire));
+        try testing.expect(!spawnTask(&conn, Gate.work, .{ &gate, &conn, testing.io }));
+        try testing.expectEqual(@as(u32, 8), conn.active_workers);
+
+        gate.release.set(testing.io);
+        while (conn.active_workers > 0) {
+            Io.sleep(testing.io, .{ .nanoseconds = 2 * std.time.ns_per_ms }, .awake) catch {};
+        }
+        while (conn.fallback_live.load(.acquire) > 0) {
+            reapExitedFallbackThreads(&conn);
+            if (conn.fallback_live.load(.acquire) > 0) {
+                Io.sleep(testing.io, .{ .nanoseconds = std.time.ns_per_ms }, .awake) catch {};
+            }
+        }
+        try testing.expectEqual(@as(u32, 0), conn.fallback_live.load(.acquire));
+        try testing.expectEqual(@as(usize, 0), conn.fallback_threads.items.len);
+    }
 }

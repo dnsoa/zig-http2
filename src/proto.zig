@@ -139,6 +139,40 @@ pub fn runTimed(io: std.Io, ms: u64, f: anytype, args: anytype) anyerror!void {
     return runTimedNs(io, @as(i96, ms) * std.time.ns_per_ms, f, args);
 }
 
+/// Transport-managed read deadline hooks for readers whose blocking waits live
+/// outside `std.Io` cancellation (for example, BoringSSL/OpenSSL C shims backed
+/// by non-blocking sockets + `poll()`).
+pub const ReadDeadline = struct {
+    ctx: *anyopaque,
+    /// Arms a relative monotonic read deadline (`duration_ns > 0`, clamped to
+    /// `>= 1 ms` before invocation) or clears it (`duration_ns == 0`).
+    /// Called exclusively from the connection reader thread.
+    set_deadline_ns: *const fn (ctx: *anyopaque, duration_ns: u64) void,
+    /// Returns `true` (and clears the latched flag) if the most recent
+    /// `error.ReadFailed` was caused by deadline expiry or a `wake_read`
+    /// interruption rather than a fatal transport error.
+    take_timeout: *const fn (ctx: *anyopaque) bool,
+    /// Optional thread-safe, non-blocking callback invoked outside connection
+    /// locks to unblock an in-progress transport read immediately.
+    wake_read: ?*const fn (ctx: *anyopaque) void = null,
+    /// Maximum duration (ms) of a single transport read slice (`0` defaults to `200`).
+    poll_slice_ms: u64 = 200,
+
+    pub inline fn effectivePollSliceNs(self: ReadDeadline) i96 {
+        const ms: u64 = if (self.poll_slice_ms > 0) self.poll_slice_ms else 200;
+        return @as(i96, ms) * std.time.ns_per_ms;
+    }
+
+    pub inline fn setDeadlineNs(self: ReadDeadline, duration_ns: u64) void {
+        const clamped = if (duration_ns == 0) 0 else @max(duration_ns, std.time.ns_per_ms);
+        self.set_deadline_ns(self.ctx, clamped);
+    }
+
+    pub inline fn wakeRead(self: ReadDeadline) void {
+        if (self.wake_read) |f| f(self.ctx);
+    }
+};
+
 /// Reads at least 1 byte (up to `dst.len`) from `r` into `dst`.
 ///
 /// Unlike a bare `r.readVec(&.{dst})`, this handles `.stream`-only `Io.Reader`
