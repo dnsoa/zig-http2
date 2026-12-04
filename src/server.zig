@@ -5026,7 +5026,8 @@ fn creditConnEx(conn: *Connection, amt: i64, flush_all: bool, adaptive_low_water
     conn.conn_recv_pending += amt;
     if (conn.conn_recv_pending <= 0) return 0;
     const threshold = @max(@as(i64, 1), clampConnWindow(conn.srv.config.connection_window_size) >> 1);
-    if (flush_all or conn.conn_recv_pending >= threshold or (adaptive_low_water and conn.conn_recv_pending >= conn.conn_recv_window)) {
+    const eof_flush = flush_all and (conn.conn_recv_pending >= small_window_update_threshold or conn.conn_recv_pending >= conn.conn_recv_window);
+    if (eof_flush or conn.conn_recv_pending >= threshold or (adaptive_low_water and conn.conn_recv_pending >= conn.conn_recv_window)) {
         const d = conn.conn_recv_pending;
         conn.conn_recv_window += d;
         conn.conn_recv_pending = 0;

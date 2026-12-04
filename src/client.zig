@@ -2977,7 +2977,8 @@ pub const Client = struct {
         self.conn_recv_pending += @as(i64, amt);
         if (self.conn_recv_pending <= 0) return 0;
         const threshold = @max(@as(i64, 1), p2.clampConnWindow(self.cfg.connection_window_size) >> 1);
-        if (flush_all or self.conn_recv_pending >= threshold or (adaptive_low_water and self.conn_recv_pending >= self.conn_recv_window)) {
+        const eof_flush = flush_all and (self.conn_recv_pending >= p2.small_window_update_threshold or self.conn_recv_pending >= self.conn_recv_window);
+        if (eof_flush or self.conn_recv_pending >= threshold or (adaptive_low_water and self.conn_recv_pending >= self.conn_recv_window)) {
             const room: i64 = 0x7fff_ffff - self.conn_recv_window;
             const grant = @min(self.conn_recv_pending, @max(@as(i64, 0), room));
             if (grant > 0) {
