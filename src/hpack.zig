@@ -561,6 +561,13 @@ pub const EncoderContext = struct {
             return Encoder.emitIndexed(gpa, out, s_idx);
         }
 
+        // Never-indexed high-churn fields are never inserted into `self.dyn`,
+        // so skip scanning `self.dyn` completely for them.
+        if (shouldSkipIndexingLower(lname)) {
+            const s_nidx = hp.StaticTable.findName(lname) orelse 0;
+            return Encoder.emitLiteral(gpa, out, s_nidx, if (s_nidx == 0) lname else "", value, false);
+        }
+
         // 3. Search connection dynamic table for full or name-only match.
         const dyn_match = self.dyn.find(lname, value);
         if (dyn_match.full) |d_idx| {
@@ -570,12 +577,10 @@ pub const EncoderContext = struct {
         const nidx = hp.StaticTable.findName(lname) orelse
             if (dyn_match.name_only) |dn| static_len + 1 + dn else 0;
 
-        // 4. CDN selective indexing: skip dynamic insertion for high-churn
-        //    per-object fields or entries > 3/4 of `dyn.max_size`.
+        // 4. CDN selective indexing: skip dynamic insertion for entries > 3/4 of `dyn.max_size`.
         const entry_size = (lname.len +| value.len) +| 32;
         const can_index = self.dyn.max_size >= 64 and
-            entry_size <= (self.dyn.max_size / 4) * 3 and
-            !shouldSkipIndexingLower(lname);
+            entry_size <= (self.dyn.max_size / 4) * 3;
 
         if (!can_index) {
             return Encoder.emitLiteral(gpa, out, nidx, if (nidx == 0) lname else "", value, false);
@@ -588,16 +593,18 @@ pub const EncoderContext = struct {
         // using the already-reserved `out` capacity.
         var buf: [11]u8 = undefined;
         const n = hp.encodeInteger(nidx, 6, &buf) catch unreachable;
-        const name_wire: usize = if (nidx == 0) 11 +| @min(lname.len, hp.huffmanLen(lname)) else 0;
-        const val_wire: usize = 11 +| @min(value.len, hp.huffmanLen(value));
+        const name_hlen: usize = if (nidx == 0) hp.huffmanLen(lname) else 0;
+        const val_hlen: usize = hp.huffmanLen(value);
+        const name_wire: usize = if (nidx == 0) 11 +| @min(lname.len, name_hlen) else 0;
+        const val_wire: usize = 11 +| @min(value.len, val_hlen);
         try out.ensureUnusedCapacity(gpa, 11 +| name_wire +| val_wire);
         self.dyn.addWithAllocator(gpa, lname, value) catch {
             return Encoder.emitLiteral(gpa, out, nidx, if (nidx == 0) lname else "", value, false);
         };
         buf[0] |= 0x40;
         out.appendSliceAssumeCapacity(buf[0..n]);
-        if (nidx == 0) hp.encodeStringShortest(lname, gpa, out) catch unreachable;
-        hp.encodeStringShortest(value, gpa, out) catch unreachable;
+        if (nidx == 0) hp.encodeStringWithHuffmanLen(lname, name_hlen, gpa, out) catch unreachable;
+        hp.encodeStringWithHuffmanLen(value, val_hlen, gpa, out) catch unreachable;
     }
 };
 
@@ -995,16 +1002,21 @@ fn decStrBounded(data: []const u8, arena: std.mem.Allocator, max_len: ?usize) Er
         const copy = try arena.dupe(u8, str_data);
         return .{ .value = copy, .len = total_len };
     }
-    if (max_len) |cap| {
-        // Shortest RFC 7541 Huffman code is 5 bits -> upper bound `floor(str_len * 8 / 5)`.
-        // Skip extra scan on the fast path whenever the upper bound fits within `cap`.
-        if ((str_len *| 8) / 5 > cap) {
-            const dec_len = hp.HuffmanCodec.decodeLengthOnly(str_data) catch return Error.Truncated;
-            if (dec_len > cap) return Error.HeaderListTooLarge;
+    // Shortest RFC 7541 Huffman code is 5 bits -> upper bound `floor(str_len * 8 / 5)`.
+    if ((str_len *| 8) / 5 <= 512) {
+        var stack: [512]u8 = undefined;
+        const n = hp.HuffmanCodec.decodeBoundedInto(str_data, &stack) catch return Error.Truncated;
+        if (max_len) |cap| {
+            if (n > cap) return Error.HeaderListTooLarge;
         }
+        return .{ .value = try arena.dupe(u8, stack[0..n]), .len = total_len };
     }
-    const decoded = hp.HuffmanCodec.decode(str_data, arena) catch |err|
-        return if (err == error.OutOfMemory) Error.OutOfMemory else Error.Truncated;
+    const dec_len = hp.HuffmanCodec.decodeLengthOnly(str_data) catch return Error.Truncated;
+    if (max_len) |cap| {
+        if (dec_len > cap) return Error.HeaderListTooLarge;
+    }
+    const decoded = try arena.alloc(u8, dec_len);
+    hp.HuffmanCodec.decodeExactInto(str_data, decoded);
     return .{ .value = decoded, .len = total_len };
 }
 
@@ -2113,4 +2125,69 @@ test "R5: Decoder.decode and decodeDiscard reject oversized literals before allo
     dec_bad.max_list_size = 128;
     try testing.expectError(Error.Truncated, dec_bad.decode(testing.allocator, bad_huff.items));
     try testing.expectError(Error.Truncated, dec_bad.decodeDiscard(bad_huff.items));
+}
+
+test "Issue #70: single-allocation Huffman decode and StaticTable/EncoderContext fast paths" {
+    const CountAlloc = struct {
+        backing: std.mem.Allocator,
+        allocs: usize = 0,
+        resizes: usize = 0,
+
+        fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (alignment == .@"1") self.allocs += 1;
+            return self.backing.rawAlloc(len, alignment, ret_addr);
+        }
+        fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.resizes += 1;
+            return self.backing.rawResize(memory, alignment, new_len, ret_addr);
+        }
+        fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.resizes += 1;
+            return self.backing.rawRemap(memory, alignment, new_len, ret_addr);
+        }
+        fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.backing.rawFree(memory, alignment, ret_addr);
+        }
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free },
+            };
+        }
+    };
+
+    try testing.expectEqual(@as(?usize, 16), hp.StaticTable.findNameValue("accept-encoding", "gzip, deflate"));
+    try testing.expectEqual(@as(?usize, null), hp.StaticTable.findNameValue("accept-encoding", "br"));
+    try testing.expectEqual(@as(?usize, null), hp.StaticTable.findNameValue("x-custom", "v"));
+
+    for ([_]usize{ 120, 900 }) |val_len| {
+        const plain = try testing.allocator.alloc(u8, val_len);
+        defer testing.allocator.free(plain);
+        @memset(plain, 'a');
+
+        var enc = EncoderContext.initWithMaxSize(4096);
+        defer enc.deinit(testing.allocator);
+        var blk: std.ArrayList(u8) = .empty;
+        defer blk.deinit(testing.allocator);
+        try enc.encodeResponse(testing.allocator, &blk, 200, &.{
+            .{ .name = "etag", .value = plain },
+        }, null);
+        try testing.expectEqual(@as(usize, 0), enc.dyn.count);
+
+        var ca: CountAlloc = .{ .backing = testing.allocator };
+        var dec = Decoder.init(testing.allocator, 4096);
+        defer dec.deinit();
+        const hs = try dec.decode(ca.allocator(), blk.items);
+        defer {
+            ca.allocator().free(hs[1].value);
+            ca.allocator().free(hs);
+        }
+        try testing.expectEqual(@as(usize, 2), hs.len);
+        try testing.expectEqualStrings(plain, hs[1].value);
+        try testing.expectEqual(@as(usize, 1), ca.allocs);
+    }
 }

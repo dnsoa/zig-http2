@@ -189,9 +189,22 @@ pub const StaticTable = struct {
         return null;
     }
 
-    /// Finds the 1-based index of a header name+value pair, filtering by exact
-    /// lengths before comparing bytes (only 14 of 61 static entries carry a
-    /// non-empty value).
+    const non_empty_indices = blk: {
+        var count: usize = 0;
+        for (entries) |e| if (e.value.len > 0) {
+            count += 1;
+        };
+        var idxs: [count]u8 = undefined;
+        var pos: usize = 0;
+        for (entries, 0..) |e, i| if (e.value.len > 0) {
+            idxs[pos] = @intCast(i);
+            pos += 1;
+        };
+        break :blk idxs;
+    };
+
+    /// Finds the 1-based index of a header name+value pair, scanning only the
+    /// 14 non-empty static entries when `value.len > 0`.
     pub fn findNameValue(name: []const u8, value: []const u8) ?usize {
         if (name.len > max_name_len) return null;
         if (value.len == 0) {
@@ -203,11 +216,13 @@ pub const StaticTable = struct {
             }
             return null;
         }
-        for (entries, 0..) |entry, i| {
+        if (name.len != 5 and name.len != 7 and name.len != 15) return null;
+        for (non_empty_indices) |idx| {
+            const entry = entries[idx];
             if (entry.value.len == value.len and entry.name.len == name.len and
                 mem.eql(u8, entry.value, value) and std.ascii.eqlIgnoreCase(entry.name, name))
             {
-                return i + 1;
+                return @as(usize, idx) + 1;
             }
         }
         return null;
@@ -555,7 +570,11 @@ pub fn encodeString(str: []const u8, use_huffman: bool, allocator: Allocator, ou
 /// Encodes a string using Huffman iff strictly shorter than raw (RFC 7541 §5.2),
 /// computing `huffmanLen` once and writing directly into `out`.
 pub fn encodeStringShortest(str: []const u8, allocator: Allocator, out: *std.ArrayList(u8)) !void {
-    const hlen = huffmanLen(str);
+    return encodeStringWithHuffmanLen(str, huffmanLen(str), allocator, out);
+}
+
+/// Like `encodeStringShortest`, reusing a caller-precomputed `hlen == huffmanLen(str)`.
+pub fn encodeStringWithHuffmanLen(str: []const u8, hlen: usize, allocator: Allocator, out: *std.ArrayList(u8)) !void {
     if (hlen < str.len) {
         try encodeStringHuffman(str, hlen, allocator, out);
     } else {
@@ -789,14 +808,10 @@ pub const HuffmanCodec = struct {
         return null;
     }
 
-    /// Decodes Huffman-encoded data. Common ≤8-bit codes resolve through a
-    /// comptime 256-entry table (O(1) per symbol); long codes (9..30 bits)
-    /// resolve in O(1) per bit-length via the canonical range table.
-    pub fn decode(data: []const u8, allocator: Allocator) ![]u8 {
-        var result = std.ArrayList(u8).empty;
-        errdefer result.deinit(allocator);
-        if (data.len > 0) try result.ensureTotalCapacity(allocator, data.len);
-
+    /// Decodes Huffman-encoded `data` in a single pass into `out`, validating
+    /// codes and RFC 7541 §5.2 EOS padding.
+    pub fn decodeBoundedInto(data: []const u8, out: []u8) !usize {
+        var pos: usize = 0;
         var bit_buffer: u64 = 0;
         var bit_count: u6 = 0;
 
@@ -805,17 +820,17 @@ pub const HuffmanCodec = struct {
             bit_count += 8;
 
             while (bit_count >= 5) {
-                // Fast path: a ≤8-bit code is decodable from the top 8 bits.
                 if (bit_count >= 8) {
                     const peek: u8 = @intCast((bit_buffer >> (bit_count - 8)) & 0xFF);
                     const e = fast_decode_table[peek];
                     if (e.len != 0) {
-                        try result.append(allocator, e.sym);
+                        if (pos >= out.len) return error.BufferTooSmall;
+                        out[pos] = e.sym;
+                        pos += 1;
                         bit_count -= e.len;
                         continue;
                     }
                 }
-                // Canonical O(1)-per-length lookup for long codes (9..30 bits) or <8-bit tail.
                 var matched = false;
                 var L: u5 = if (bit_count >= 8) 9 else 5;
                 while (L <= 30 and L <= bit_count) : (L += 1) {
@@ -823,34 +838,84 @@ pub const HuffmanCodec = struct {
                     const mask: u64 = (@as(u64, 1) << L) - 1;
                     const cand: u64 = (bit_buffer >> shift) & mask;
                     if (lookupCanonical(L, cand)) |sym| {
-                        try result.append(allocator, sym);
+                        if (pos >= out.len) return error.BufferTooSmall;
+                        out[pos] = sym;
+                        pos += 1;
                         bit_count -= L;
                         matched = true;
                         break;
                     }
                 }
                 if (!matched) {
-                    // With a full longest-code window (30 bits, the max in the
-                    // table) available and still no match, the leading bits can
-                    // start no valid code — malformed input, or an in-stream EOS
-                    // symbol, which RFC 7541 §5.2 forbids. Reject it. This also
-                    // bounds bit_count: we only fall through to read another
-                    // byte while bit_count < 30, so it never grows past ~37 and
-                    // can no longer overflow the u6 on adversarial all-ones runs.
+                    // RFC 7541 §5.2: 30 bits is the longest code; no match means
+                    // malformed input or an illegal in-stream EOS symbol, and
+                    // bounds bit_count < 38 so `u6` never overflows.
                     if (bit_count >= 30) return error.InvalidHuffmanCode;
                     break;
                 }
             }
         }
 
-        // Remaining bits should be EOS padding (all 1s).
         if (bit_count > 7) return error.InvalidHuffmanPadding;
         if (bit_count > 0) {
             const mask = (@as(u64, 1) << bit_count) - 1;
             if ((bit_buffer & mask) != mask) return error.InvalidHuffmanPadding;
         }
+        return pos;
+    }
 
-        return result.toOwnedSlice(allocator);
+    /// Decodes `data` that was already validated by `decodeLengthOnly` into an
+    /// exact-length `out` slice (`out.len == needed`).
+    pub fn decodeExactInto(data: []const u8, out: []u8) void {
+        var pos: usize = 0;
+        var bit_buffer: u64 = 0;
+        var bit_count: u6 = 0;
+        for (data) |byte| {
+            bit_buffer = (bit_buffer << 8) | byte;
+            bit_count += 8;
+            while (bit_count >= 5) {
+                if (bit_count >= 8) {
+                    const peek: u8 = @intCast((bit_buffer >> (bit_count - 8)) & 0xFF);
+                    const e = fast_decode_table[peek];
+                    if (e.len != 0) {
+                        out[pos] = e.sym;
+                        pos += 1;
+                        bit_count -= e.len;
+                        continue;
+                    }
+                }
+                var matched = false;
+                var L: u5 = if (bit_count >= 8) 9 else 5;
+                while (L <= 30 and L <= bit_count) : (L += 1) {
+                    const shift: u6 = @intCast(bit_count - L);
+                    const mask: u64 = (@as(u64, 1) << L) - 1;
+                    const cand: u64 = (bit_buffer >> shift) & mask;
+                    if (lookupCanonical(L, cand)) |sym| {
+                        out[pos] = sym;
+                        pos += 1;
+                        bit_count -= L;
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) break;
+            }
+        }
+        std.debug.assert(pos == out.len);
+    }
+
+    /// Decodes Huffman-encoded data with a single exact allocation (zero
+    /// intermediate `ArrayList` reallocations).
+    pub fn decode(data: []const u8, allocator: Allocator) ![]u8 {
+        if ((data.len *| 8) / 5 <= 512) {
+            var stack: [512]u8 = undefined;
+            const n = try decodeBoundedInto(data, &stack);
+            return allocator.dupe(u8, stack[0..n]);
+        }
+        const needed = try decodeLengthOnly(data);
+        const out = try allocator.alloc(u8, needed);
+        decodeExactInto(data, out);
+        return out;
     }
 
     /// Validates Huffman-encoded `data` (including EOS padding) and returns its
@@ -903,48 +968,15 @@ pub const HuffmanCodec = struct {
     }
 
     /// Decodes Huffman `data` into caller stack `scratch` when it fits, falling
-    /// back to `allocator` only for strings longer than `scratch.len`.
+    /// back to a single exact `allocator.alloc` only when `needed > scratch.len`.
     pub fn decodeIntoScratch(data: []const u8, scratch: []u8, allocator: Allocator) !struct { slice: []const u8, owned: ?[]u8 } {
         const needed = try decodeLengthOnly(data);
         if (needed > scratch.len) {
-            const heap_slice = try decode(data, allocator);
+            const heap_slice = try allocator.alloc(u8, needed);
+            decodeExactInto(data, heap_slice);
             return .{ .slice = heap_slice, .owned = heap_slice };
         }
-        var pos: usize = 0;
-        var bit_buffer: u64 = 0;
-        var bit_count: u6 = 0;
-        for (data) |byte| {
-            bit_buffer = (bit_buffer << 8) | byte;
-            bit_count += 8;
-            while (bit_count >= 5) {
-                if (bit_count >= 8) {
-                    const peek: u8 = @intCast((bit_buffer >> (bit_count - 8)) & 0xFF);
-                    const e = fast_decode_table[peek];
-                    if (e.len != 0) {
-                        scratch[pos] = e.sym;
-                        pos += 1;
-                        bit_count -= e.len;
-                        continue;
-                    }
-                }
-                var matched = false;
-                var L: u5 = if (bit_count >= 8) 9 else 5;
-                while (L <= 30 and L <= bit_count) : (L += 1) {
-                    const shift: u6 = @intCast(bit_count - L);
-                    const mask: u64 = (@as(u64, 1) << L) - 1;
-                    const cand: u64 = (bit_buffer >> shift) & mask;
-                    if (lookupCanonical(L, cand)) |sym| {
-                        scratch[pos] = sym;
-                        pos += 1;
-                        bit_count -= L;
-                        matched = true;
-                        break;
-                    }
-                }
-                if (!matched) break;
-            }
-        }
-        std.debug.assert(pos == needed);
+        decodeExactInto(data, scratch[0..needed]);
         return .{ .slice = scratch[0..needed], .owned = null };
     }
 };
