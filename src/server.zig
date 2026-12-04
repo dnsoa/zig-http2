@@ -135,7 +135,15 @@ pub const Config = struct {
     /// `SETTINGS_MAX_HEADER_LIST_SIZE` advertised and enforced inbound on
     /// decoded header lists (`sum(name.len + value.len + 32)`). Set to `0` to
     /// disable the decoded-list cap and omit `SETTINGS_MAX_HEADER_LIST_SIZE`.
+    /// Note that compressed wire header blocks (`HEADERS` + `CONTINUATION`) are
+    /// independently bounded by `max_header_block_bytes` (default `256 KiB`).
     max_header_list_size: u32 = @intCast(hpack.default_max_header_list_size),
+    /// Hard cap (bytes) on a single inbound compressed `HEADERS` + `CONTINUATION`
+    /// wire block (CVE-2024-27316 anti-DoS cap); exceeding it tears down the
+    /// connection with `GOAWAY(ENHANCE_YOUR_CALM)`. Defaults to `256 KiB`; `0`
+    /// falls back to `256 KiB` so the CONTINUATION memory bound is never silently
+    /// disabled. Raise alongside `max_header_list_size` for large header workloads.
+    max_header_block_bytes: u32 = proto2.default_max_header_block_bytes,
     /// Max non-excused peer `RST_STREAM` frames and concurrency/closed-stream
     /// `REFUSED_STREAM` / `STREAM_CLOSED` header refusals allowed within
     /// `stream_reset_window_ms` before tearing down with `GOAWAY(ENHANCE_YOUR_CALM)`
@@ -178,6 +186,10 @@ pub const Config = struct {
 /// range so a misconfigured caller can't put invalid values on the wire.
 fn effectiveMaxFrameSize(cfg: Config) u32 {
     return clampMaxFrameSize(cfg.max_frame_size);
+}
+
+fn effectiveMaxHeaderBlockBytes(cfg: Config) usize {
+    return proto2.effectiveMaxHeaderBlockBytes(cfg.max_header_block_bytes);
 }
 
 const server_shard_count: usize = 16;
@@ -351,6 +363,10 @@ pub const ConnOptions = struct {
     /// `Context.conn_userdata` (e.g. negotiated TLS fingerprint or mTLS peer info).
     conn_userdata: ?*anyopaque = null,
     /// Optional transport-managed read deadline hooks (see `ReadDeadline`).
+    /// Mandatory for readers blocking outside `std.Io` cancellation (e.g.
+    /// BoringSSL/OpenSSL C `poll()` shims) so `Server.requestStop()`,
+    /// `head_timeout_ms`, `idle_timeout_ms`, `drain_timeout_ms`, and keepalive
+    /// probes can interrupt a blocked read.
     read_deadline: ?ReadDeadline = null,
     /// Optional per-connection override for `Server.config.write_timeout_ms`.
     /// Pass `0` when the underlying `Io.Writer` enforces its own write timeout
@@ -2101,6 +2117,7 @@ fn readSliceTimedNs(conn: *Connection, r: *Io.Reader, buf: []u8, ns: i96) !void 
                 c_ptr.enterDraining();
                 if (c_ptr.goaway_last_id == null) sendGoaway(c_ptr, .no_error);
             }
+            var drain_has_bound = false;
             if (c_ptr.draining) {
                 c_ptr.workers_mu.lockUncancelable(c_ptr.io);
                 const done = c_ptr.active_workers == 0;
@@ -2108,9 +2125,12 @@ fn readSliceTimedNs(conn: *Connection, r: *Io.Reader, buf: []u8, ns: i96) !void 
                 c_ptr.workers_mu.unlock(c_ptr.io);
                 if (done) return error.Drained;
                 if (ddl) |d| if (Io.Timestamp.now(c_ptr.io, .awake).nanoseconds >= d) return error.Timeout;
+                drain_has_bound = ddl != null or c_ptr.srv.config.drain_timeout_ms > 0 or peerWaitBoundMs(c_ptr.srv.config) > 0;
             }
             if (dl_ns) |d| if (Io.Timestamp.now(c_ptr.io, .awake).nanoseconds >= d) return error.Timeout;
-            if (!proto2.isThreadedIo(c_ptr.io)) return error.Timeout;
+            if (dl_ns != null or drain_has_bound or !proto2.isThreadedIo(c_ptr.io)) {
+                return error.ConcurrencyUnavailable;
+            }
             return r_ptr.readSliceAll(dst);
         }
     }.check;
@@ -2536,20 +2556,25 @@ fn readIdleHeader(conn: *Connection, r: *Io.Reader, hb: *[9]u8, timeout_ms: u64,
         return .frame;
     }
 
+    const can_fallback_sync = timeout_ms == 0 and
+        conn.srv.config.head_timeout_ms == 0 and
+        !(allow_keepalive and conn.srv.config.keepalive_time_ms > 0) and
+        proto2.isThreadedIo(conn.io);
+
     var buf: [3]IdleReadOp = undefined;
     var sel = Io.Select(IdleReadOp).init(conn.io, &buf);
     errdefer while (sel.cancel()) |_| {};
     // Spawn stop/timeout and per-connection abort watchers BEFORE `.work` so
     // `.work` is never cancelled mid-flight if concurrency is exhausted and a
     // follower connection never runs without `.abort` write-failure wakeup.
-    sel.concurrent(.wait, idleWaitThunk, .{ conn, timeout_ms, allow_keepalive }) catch {
+    sel.concurrent(.wait, idleWaitThunk, .{ conn, timeout_ms, allow_keepalive }) catch |err| {
         if (conn.closing.load(.acquire)) return error.WriteFailed;
         if (broadcastIfStopped(conn.srv)) return .stopped;
-        if (!proto2.isThreadedIo(conn.io)) return error.Timeout;
+        if (!can_fallback_sync) return err;
         try r.readSliceAll(hb);
         return .frame;
     };
-    sel.concurrent(.abort, waitConnClose, .{conn}) catch {
+    sel.concurrent(.abort, waitConnClose, .{conn}) catch |err| {
         var wait_opt: ?IdleWait = null;
         while (sel.cancel()) |leftover| switch (leftover) {
             .wait => |w| wait_opt = w,
@@ -2562,11 +2587,11 @@ fn readIdleHeader(conn: *Connection, r: *Io.Reader, hb: *[9]u8, timeout_ms: u64,
             .aborted => return error.WriteFailed,
             .canceled => {},
         };
-        if (!proto2.isThreadedIo(conn.io)) return error.Timeout;
+        if (!can_fallback_sync) return err;
         try r.readSliceAll(hb);
         return .frame;
     };
-    sel.concurrent(.work, readVecThunk, .{ r, hb[0..] }) catch {
+    sel.concurrent(.work, readVecThunk, .{ r, hb[0..] }) catch |err| {
         var wait_opt: ?IdleWait = null;
         var abort_hit = false;
         while (sel.cancel()) |leftover| switch (leftover) {
@@ -2583,7 +2608,7 @@ fn readIdleHeader(conn: *Connection, r: *Io.Reader, hb: *[9]u8, timeout_ms: u64,
             .aborted => return error.WriteFailed,
             .canceled => {},
         };
-        if (!proto2.isThreadedIo(conn.io)) return error.Timeout;
+        if (!can_fallback_sync) return err;
         try r.readSliceAll(hb);
         return .frame;
     };
@@ -2834,7 +2859,7 @@ fn readDrainHeader(conn: *Connection, r: *Io.Reader, hb: *[9]u8) !bool {
 
     const drainConcurrencyFallback = struct {
         fn run(c_ptr: *Connection, r_ptr: *Io.Reader, hdr_buf: *[9]u8) !bool {
-            if (!proto2.isThreadedIo(c_ptr.io)) return error.Timeout;
+            if (!proto2.isThreadedIo(c_ptr.io)) return error.ConcurrencyUnavailable;
             c_ptr.workers_mu.lockUncancelable(c_ptr.io);
             while (c_ptr.active_workers > 0 and c_ptr.peer_waiters == 0 and !c_ptr.closing.load(.acquire)) {
                 const now = Io.Timestamp.now(c_ptr.io, .awake).nanoseconds;
@@ -2855,9 +2880,16 @@ fn readDrainHeader(conn: *Connection, r: *Io.Reader, hb: *[9]u8) !bool {
             }
             const closed_now = c_ptr.closing.load(.acquire);
             const done = c_ptr.active_workers == 0;
+            const has_bound = if (!closed_now and !done)
+                (nextDrainDeadlineNsLocked(c_ptr) != null or
+                    c_ptr.srv.config.drain_timeout_ms > 0 or
+                    peerWaitBoundMs(c_ptr.srv.config) > 0)
+            else
+                false;
             c_ptr.workers_mu.unlock(c_ptr.io);
             if (closed_now) return error.WriteFailed;
             if (done) return false;
+            if (has_bound) return error.ConcurrencyUnavailable;
             try r_ptr.readSliceAll(hdr_buf);
             return true;
         }
@@ -3021,15 +3053,24 @@ fn readPreface(srv: *Server, read_deadline: ?ReadDeadline, r: *Io.Reader, pf: *[
     var buf: [2]PrefaceOp = undefined;
     var sel = Io.Select(PrefaceOp).init(srv.io, &buf);
     errdefer while (sel.cancel()) |_| {};
-    sel.concurrent(.wait, prefaceWaitThunk, .{srv}) catch {
+    sel.concurrent(.wait, prefaceWaitThunk, .{srv}) catch |err| {
         if (broadcastIfStopped(srv)) return error.Stopped;
-        if (!proto2.isThreadedIo(srv.io)) return error.Timeout;
+        if (srv.config.head_timeout_ms > 0 or !proto2.isThreadedIo(srv.io)) return err;
         return r.readSliceAll(pf);
     };
-    sel.concurrent(.work, readSliceThunk, .{ r, pf[0..] }) catch {
-        while (sel.cancel()) |_| {}
+    sel.concurrent(.work, readSliceThunk, .{ r, pf[0..] }) catch |err| {
+        var wait_opt: ?PrefaceWait = null;
+        while (sel.cancel()) |leftover| switch (leftover) {
+            .wait => |w| wait_opt = w,
+            .work => {},
+        };
         if (broadcastIfStopped(srv)) return error.Stopped;
-        if (!proto2.isThreadedIo(srv.io)) return error.Timeout;
+        if (wait_opt) |w| switch (w) {
+            .stopped => return error.Stopped,
+            .timeout => return error.Timeout,
+            .canceled => {},
+        };
+        if (srv.config.head_timeout_ms > 0 or !proto2.isThreadedIo(srv.io)) return err;
         return r.readSliceAll(pf);
     };
     const first = try sel.await();
@@ -3617,16 +3658,9 @@ fn recordServerResetFlood(conn: *Connection) bool {
     return false;
 }
 
-/// Hard cap on one request's accumulated header block across HEADERS +
+/// Default hard cap on one request's accumulated header block across HEADERS +
 /// CONTINUATION frames; past it the connection gets GOAWAY ENHANCE_YOUR_CALM.
-const max_header_block_bytes: usize = 256 * 1024;
-
-/// Cap on CONTINUATION frames per header block. Bytes are already bounded by
-/// max_header_block_bytes, but zero-length CONTINUATION frames make no byte
-/// progress, so a peer could stream them forever (CVE-2024-27316 class); this
-/// bounds the frame count independently. A legitimate block needs only a
-/// handful (256KiB / 16KiB max frame ⇒ ~16), so this is generous.
-const max_continuation_frames: usize = 256;
+const max_header_block_bytes: usize = proto2.default_max_header_block_bytes;
 
 /// Handles an inbound RFC 9218 §7.1 `PRIORITY_UPDATE` frame on stream `0`.
 /// Returns `false` on a connection-fatal `Prioritized Stream ID` (GOAWAY sent).
@@ -4024,7 +4058,8 @@ fn handleHeaders(conn: *Connection, r: *Io.Reader, fh: ParsedHeader, first: []co
         frag = frag[5..];
     }
 
-    if (frag.len > max_header_block_bytes) {
+    const max_hdr_block = effectiveMaxHeaderBlockBytes(conn.srv.config);
+    if (frag.len > max_hdr_block) {
         sendGoaway(conn, .enhance_your_calm);
         return error.ProtocolError;
     }
@@ -4066,12 +4101,13 @@ fn handleHeaders(conn: *Connection, r: *Io.Reader, fh: ParsedHeader, first: []co
                 sendGoaway(conn, .frame_size_error);
                 return error.ProtocolError;
             }
+            const max_cont = proto2.effectiveMaxContinuationFrames(max_hdr_block, effectiveMaxFrameSize(conn.srv.config));
             cont_frames += 1;
-            if (cont_frames > max_continuation_frames) {
+            if (cont_frames > max_cont) {
                 sendGoaway(conn, .enhance_your_calm);
                 return error.ProtocolError;
             }
-            if (cont_block.items.len + cf.length > max_header_block_bytes) {
+            if (cf.length > max_hdr_block -| cont_block.items.len) {
                 sendGoaway(conn, .enhance_your_calm);
                 return error.ProtocolError;
             }
@@ -6191,7 +6227,12 @@ test "h2: worker spawn falls back to a thread when the Io backend has no concurr
 
     const fds = try newSocketPair();
     errdefer _ = c.close(fds[1]);
-    var srv: Server = .{ .io = io, .gpa = testing.allocator, .handler = h2TestHandler, .config = .{} };
+    var srv: Server = .{
+        .io = io,
+        .gpa = testing.allocator,
+        .handler = h2TestHandler,
+        .config = .{ .head_timeout_ms = 0, .write_timeout_ms = 0, .idle_timeout_ms = 0 },
+    };
     const t = try std.Thread.spawn(.{}, serveRawH2OnFd, .{ &srv, fds[0] });
     defer t.join();
     defer _ = c.close(fds[1]);
@@ -7582,7 +7623,12 @@ test "h2: graceful GOAWAY drain works under ConcurrencyUnavailable fallback (#17
     const io = threaded.io();
 
     const fds = try newSocketPair();
-    var srv: Server = .{ .io = io, .gpa = testing.allocator, .handler = Helper.echoWithSafetyDeadline, .config = .{} };
+    var srv: Server = .{
+        .io = io,
+        .gpa = testing.allocator,
+        .handler = Helper.echoWithSafetyDeadline,
+        .config = .{ .head_timeout_ms = 0, .write_timeout_ms = 0, .idle_timeout_ms = 0 },
+    };
     const t = try std.Thread.spawn(.{}, serveRawH2OnFd, .{ &srv, fds[0] });
     defer t.join();
     defer {
@@ -15034,5 +15080,225 @@ test "CDN audit: H2Stream 2-refcount watchdog teardown (stream_pool_cap = 0, no 
             .wake_read = null,
         };
         try testing.expectEqual(@as(?i96, 200 * std.time.ns_per_ms), rd_no_wake.effectivePollSliceNs());
+    }
+}
+
+test "Issue #73: server timed reads fail fast with ConcurrencyUnavailable instead of blocking unbounded" {
+    var no_conc: Io.Threaded = .init(testing.allocator, .{
+        .concurrent_limit = .nothing,
+        .environ = .empty,
+    });
+    defer no_conc.deinit();
+    const io = no_conc.io();
+
+    const fds = try newSocketPair();
+    defer _ = c.close(fds[0]);
+    defer _ = c.close(fds[1]);
+
+    var rbuf: [64]u8 = undefined;
+    var wbuf: [64]u8 = undefined;
+    var sr = peerStream(fds[0]).reader(io, &rbuf);
+    var sw = peerStream(fds[0]).writer(io, &wbuf);
+
+    // 1. readPreface with head_timeout_ms > 0 fails fast on ConcurrencyUnavailable.
+    {
+        var srv: Server = .{
+            .io = io,
+            .gpa = testing.allocator,
+            .handler = h2TestHandler,
+            .config = .{ .head_timeout_ms = 5_000 },
+        };
+        var pf: [preface.len]u8 = undefined;
+        try testing.expectError(error.ConcurrencyUnavailable, readPreface(&srv, null, &sr.interface, &pf));
+    }
+
+    // 2. readIdleHeader fails fast whenever idle_timeout_ms > 0, head_timeout_ms > 0,
+    //    or keepalive_time_ms > 0 (with allow_keepalive = true).
+    {
+        var srv: Server = .{
+            .io = io,
+            .gpa = testing.allocator,
+            .handler = h2TestHandler,
+            .config = .{ .head_timeout_ms = 0, .idle_timeout_ms = 5_000, .keepalive_time_ms = 0 },
+        };
+        var conn: Connection = .{
+            .srv = &srv,
+            .gpa = testing.allocator,
+            .io = io,
+            .cw = .{ .io = io, .w = &sw.interface, .gpa = testing.allocator },
+            .decoder = hpack.Decoder.init(testing.allocator, 4096),
+        };
+        defer conn.deinit();
+        var hb: [9]u8 = undefined;
+        try testing.expectError(error.ConcurrencyUnavailable, readIdleHeader(&conn, &sr.interface, &hb, 5_000, false));
+
+        srv.config.idle_timeout_ms = 0;
+        srv.config.keepalive_time_ms = 5_000;
+        try testing.expectError(error.ConcurrencyUnavailable, readIdleHeader(&conn, &sr.interface, &hb, 0, true));
+
+        srv.config.keepalive_time_ms = 0;
+        srv.config.head_timeout_ms = 5_000;
+        try testing.expectError(error.ConcurrencyUnavailable, readIdleHeader(&conn, &sr.interface, &hb, 0, false));
+    }
+
+    // 3. readSliceTimedNs with non-zero budget fails fast on ConcurrencyUnavailable.
+    {
+        var srv: Server = .{
+            .io = io,
+            .gpa = testing.allocator,
+            .handler = h2TestHandler,
+            .config = .{ .head_timeout_ms = 5_000 },
+        };
+        var conn: Connection = .{
+            .srv = &srv,
+            .gpa = testing.allocator,
+            .io = io,
+            .cw = .{ .io = io, .w = &sw.interface, .gpa = testing.allocator },
+            .decoder = hpack.Decoder.init(testing.allocator, 4096),
+        };
+        defer conn.deinit();
+        var payload: [16]u8 = undefined;
+        try testing.expectError(error.ConcurrencyUnavailable, readSliceTimedNs(&conn, &sr.interface, &payload, 5 * std.time.ns_per_s));
+    }
+
+    // 4. readDrainHeader with peer_waiters > 0 and non-zero timeout fails fast instead of blocking unbounded,
+    //    while peer_waiters == 0 still honors drain_timeout_ms via drain_wake.
+    {
+        var srv: Server = .{
+            .io = io,
+            .gpa = testing.allocator,
+            .handler = h2TestHandler,
+            .config = .{ .head_timeout_ms = 5_000, .idle_timeout_ms = 0, .drain_timeout_ms = 5_000 },
+        };
+        var conn: Connection = .{
+            .srv = &srv,
+            .gpa = testing.allocator,
+            .io = io,
+            .cw = .{ .io = io, .w = &sw.interface, .gpa = testing.allocator },
+            .decoder = hpack.Decoder.init(testing.allocator, 4096),
+        };
+        defer conn.deinit();
+        conn.active_workers = 1;
+        conn.enterDraining();
+        _ = conn.notePeerWaitBegin();
+        var hb: [9]u8 = undefined;
+        try testing.expectError(error.ConcurrencyUnavailable, readDrainHeader(&conn, &sr.interface, &hb));
+
+        conn.notePeerWaitEnd();
+        srv.config.drain_timeout_ms = 25;
+        conn.drain_started_ns = Io.Timestamp.now(io, .awake).nanoseconds;
+        try testing.expectError(error.Timeout, readDrainHeader(&conn, &sr.interface, &hb));
+    }
+}
+
+test "Issue #74: Server.Config.max_header_block_bytes configures inbound compressed header block cap" {
+    try testing.expectEqual(@as(usize, 256 * 1024), effectiveMaxHeaderBlockBytes(.{ .max_header_block_bytes = 0 }));
+
+    // 1. Raising `max_header_block_bytes` + `max_header_list_size` above 256 KiB accepts a ~300 KiB wire block.
+    {
+        const BigHdrHandler = struct {
+            fn handle(ctx: *types.Context) anyerror!void {
+                const v = ctx.req.get("x-big") orelse return ctx.res.send(400, "text/plain", "missing");
+                var out: [32]u8 = undefined;
+                const msg = std.fmt.bufPrint(&out, "{d}", .{v.len}) catch unreachable;
+                try ctx.res.send(200, "text/plain", msg);
+            }
+        };
+
+        const fds = try newSocketPair();
+        errdefer _ = c.close(fds[1]);
+        var srv: Server = .{
+            .io = testing.io,
+            .gpa = testing.allocator,
+            .handler = BigHdrHandler.handle,
+            .config = .{
+                .max_frame_size = 64 * 1024,
+                .max_header_list_size = 600 * 1024,
+                .max_header_block_bytes = 512 * 1024,
+            },
+        };
+        const t = try std.Thread.spawn(.{}, serveRawH2OnFd, .{ &srv, fds[0] });
+        defer t.join();
+        defer _ = c.close(fds[1]);
+
+        var rbuf: [4096]u8 = undefined;
+        var wbuf: [4096]u8 = undefined;
+        var reader = peerStream(fds[1]).reader(testing.io, &rbuf);
+        var writer = peerStream(fds[1]).writer(testing.io, &wbuf);
+        try rawHandshake(&reader.interface, &writer.interface);
+
+        // `'~'` has a 13-bit Huffman code, so HPACK chooses raw literal encoding (wire len > 300 KiB).
+        const big_val = try testing.allocator.alloc(u8, 300 * 1024);
+        defer testing.allocator.free(big_val);
+        @memset(big_val, '~');
+
+        var blk: std.ArrayList(u8) = .empty;
+        defer blk.deinit(testing.allocator);
+        try hpack.Encoder.encodeRequest(testing.allocator, &blk, "GET", "https", "/big", "example.com", &.{
+            .{ .name = "x-big", .value = big_val },
+        });
+        try testing.expect(blk.items.len > 256 * 1024);
+
+        const chunk: usize = 64 * 1024;
+        var off: usize = 0;
+        var first = true;
+        while (off < blk.items.len) {
+            const take = @min(chunk, blk.items.len - off);
+            const is_last = off + take == blk.items.len;
+            const flags: u8 = (if (is_last) flag_end_headers else 0) | (if (first) flag_end_stream else 0);
+            try writeFrame(&writer.interface, if (first) .headers else .continuation, flags, 1, blk.items[off .. off + take]);
+            off += take;
+            first = false;
+        }
+
+        var got_200 = false;
+        var body_buf: [64]u8 = undefined;
+        var body_len: usize = 0;
+        while (true) {
+            var f = try readFrameAlloc(testing.allocator, &reader.interface);
+            defer f.deinit(testing.allocator);
+            try testing.expect(f.header.ftype != .goaway);
+            if (f.header.ftype == .headers and f.header.sid == 1) {
+                got_200 = true;
+            } else if (f.header.ftype == .data and f.header.sid == 1) {
+                @memcpy(body_buf[body_len..][0..f.payload.len], f.payload);
+                body_len += f.payload.len;
+            }
+            if (f.header.sid == 1 and (f.header.flags & flag_end_stream != 0)) break;
+        }
+        try testing.expect(got_200);
+        try testing.expectEqualStrings("307200", body_buf[0..body_len]);
+    }
+
+    // 2. Lowering `max_header_block_bytes` to 1024 rejects a ~2 KiB header block with GOAWAY(ENHANCE_YOUR_CALM).
+    {
+        const fds = try newSocketPair();
+        errdefer _ = c.close(fds[1]);
+        var srv: Server = .{
+            .io = testing.io,
+            .gpa = testing.allocator,
+            .handler = h2TestHandler,
+            .config = .{ .max_header_block_bytes = 1024 },
+        };
+        const t = try std.Thread.spawn(.{}, serveRawH2OnFd, .{ &srv, fds[0] });
+        defer t.join();
+        defer _ = c.close(fds[1]);
+
+        var rbuf: [4096]u8 = undefined;
+        var wbuf: [4096]u8 = undefined;
+        var reader = peerStream(fds[1]).reader(testing.io, &rbuf);
+        var writer = peerStream(fds[1]).writer(testing.io, &wbuf);
+        try rawHandshake(&reader.interface, &writer.interface);
+
+        const val: [2048]u8 = @splat('~');
+        var blk: std.ArrayList(u8) = .empty;
+        defer blk.deinit(testing.allocator);
+        try hpack.Encoder.encodeRequest(testing.allocator, &blk, "GET", "https", "/tight", "example.com", &.{
+            .{ .name = "x-tight", .value = &val },
+        });
+        writeFrame(&writer.interface, .headers, flag_end_headers | flag_end_stream, 1, blk.items) catch {};
+        var ga = try readFrameOfType(testing.allocator, &reader.interface, .goaway);
+        defer ga.deinit(testing.allocator);
+        try testing.expectEqual(@as(u32, @backingInt(ErrorCode.enhance_your_calm)), std.mem.readInt(u32, ga.payload[4..8], .big));
     }
 }

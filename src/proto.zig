@@ -56,6 +56,12 @@ pub const set_no_rfc7540_priorities: u16 = 0x9; // RFC 9218 §5.1
 pub const our_max_frame_size: u32 = 16384;
 pub const our_header_table_size: u32 = 4096;
 pub const default_window: i64 = 65535;
+/// Default hard cap (bytes) on a single compressed `HEADERS` + `CONTINUATION`
+/// wire block (CVE-2024-27316 anti-DoS cap).
+pub const default_max_header_block_bytes: u32 = 256 * 1024;
+/// Minimum `CONTINUATION` frame-count cap per header block (guards against
+/// zero-length `CONTINUATION` floods).
+pub const min_continuation_frames: usize = 256;
 /// Inbound `WINDOW_UPDATE` increments smaller than this threshold are counted
 /// against `FloodGuard` to mitigate 1-byte silly-window amplification attacks.
 pub const small_window_update_threshold: i64 = 1024;
@@ -83,6 +89,22 @@ pub fn clampMaxFrameSize(v: u32) u32 {
     return @min(@max(v, our_max_frame_size), 16777215);
 }
 
+/// Resolves a configured `max_header_block_bytes` cap (`0` falls back to
+/// `default_max_header_block_bytes` so the CVE-2024-27316 CONTINUATION memory
+/// ceiling is never silently disabled).
+pub fn effectiveMaxHeaderBlockBytes(v: u32) usize {
+    return if (v == 0) default_max_header_block_bytes else @intCast(v);
+}
+
+/// Computes the per-block `CONTINUATION` frame-count cap scaled to `max_block`
+/// and `max_frame`, so raising `max_header_block_bytes` beyond 4 MiB over
+/// default 16 KiB frames remains usable while still bounding frame-count floods.
+pub fn effectiveMaxContinuationFrames(max_block: usize, max_frame: usize) usize {
+    const frame = @max(max_frame, our_max_frame_size);
+    const needed = (max_block / frame) +| 17;
+    return @max(min_continuation_frames, needed);
+}
+
 const TimedOp = union(enum) { work: anyerror!void, timer: void };
 
 fn timerThunkNs(io: std.Io, ns: i96) void {
@@ -92,6 +114,8 @@ fn timerThunkNs(io: std.Io, ns: i96) void {
 /// Runs blocking `f(args...)` (must return `anyerror!void`) raced against a `ns`
 /// nanosecond deadline; returns `error.Timeout` when the deadline wins. The
 /// loser is canceled. `ns <= 0` disables the deadline and invokes `f` inline.
+/// When `ns > 0` and `io` cannot spawn concurrent tasks, returns
+/// `error.ConcurrencyUnavailable` rather than silently running `f` unbounded.
 pub fn runTimedNs(io: std.Io, ns: i96, f: anytype, args: anytype) anyerror!void {
     if (ns <= 0) return @call(.auto, f, args);
     var buf: [2]TimedOp = undefined;
@@ -100,12 +124,12 @@ pub fn runTimedNs(io: std.Io, ns: i96, f: anytype, args: anytype) anyerror!void 
     // (e.g. if `sel.await()` returns `error.Canceled` under external cancel).
     errdefer while (sel.cancel()) |_| {};
     // Spawn the timer first so if only one concurrency slot is available and
-    // `.work` fails to spawn, `.work` is never cancelled mid-flight after
-    // consuming or emitting partial transport bytes.
-    sel.concurrent(.timer, timerThunkNs, .{ io, ns }) catch return @call(.auto, f, args);
-    sel.concurrent(.work, f, args) catch {
+    // `.work` fails to spawn, `.work` is never started or cancelled mid-flight
+    // after consuming or emitting partial transport bytes.
+    sel.concurrent(.timer, timerThunkNs, .{ io, ns }) catch |err| return err;
+    sel.concurrent(.work, f, args) catch |err| {
         while (sel.cancel()) |_| {}
-        return @call(.auto, f, args);
+        return err;
     };
     const first = try sel.await();
     var ok = switch (first) {
@@ -134,6 +158,8 @@ pub fn runTimedNs(io: std.Io, ns: i96, f: anytype, args: anytype) anyerror!void 
 /// Runs blocking `f(args...)` (must return `anyerror!void`) raced against a `ms`
 /// deadline; returns `error.Timeout` when the deadline wins. The loser is
 /// canceled. `ms == 0` disables the deadline and invokes `f` inline.
+/// When `ms > 0` and `io` cannot spawn concurrent tasks, returns
+/// `error.ConcurrencyUnavailable` rather than silently running `f` unbounded.
 pub fn runTimed(io: std.Io, ms: u64, f: anytype, args: anytype) anyerror!void {
     if (ms == 0) return @call(.auto, f, args);
     return runTimedNs(io, @as(i96, ms) * std.time.ns_per_ms, f, args);
@@ -1434,4 +1460,44 @@ test "readSome drains .stream-only buffered readers and fails fast on zero progr
     // Fuzz-safety: `validateInboundFrame` must not panic when `fh.length >= 4` but `payload.len < 4`.
     const short_prio_hdr = parseHeader(&[_]u8{ 0x00, 0x00, 0x04, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00 });
     try testing.expectEqual(@as(?ErrorCode, .frame_size_error), validateInboundFrame(short_prio_hdr, &.{}));
+}
+
+test "Issues #73 & #74: runTimed fails fast on ConcurrencyUnavailable and header block caps scale" {
+    const testing = std.testing;
+    var no_conc: std.Io.Threaded = .init(testing.allocator, .{
+        .concurrent_limit = .nothing,
+        .environ = .empty,
+    });
+    defer no_conc.deinit();
+    const io = no_conc.io();
+
+    const Probe = struct {
+        called: bool = false,
+        fn work(self: *@This()) anyerror!void {
+            self.called = true;
+        }
+    };
+
+    var p1: Probe = .{};
+    try testing.expectError(error.ConcurrencyUnavailable, runTimed(io, 5_000, Probe.work, .{&p1}));
+    try testing.expect(!p1.called);
+
+    var p2_probe: Probe = .{};
+    try testing.expectError(error.ConcurrencyUnavailable, runTimedNs(io, 5 * std.time.ns_per_ms, Probe.work, .{&p2_probe}));
+    try testing.expect(!p2_probe.called);
+
+    // Timeout == 0 disables timed select and runs inline even with concurrent_limit = .nothing.
+    var p3: Probe = .{};
+    try runTimed(io, 0, Probe.work, .{&p3});
+    try testing.expect(p3.called);
+
+    var p4: Probe = .{};
+    try runTimedNs(io, 0, Probe.work, .{&p4});
+    try testing.expect(p4.called);
+
+    // Issue #74 helpers: `0` falls back to safe 256 KiB default; continuation frame cap scales.
+    try testing.expectEqual(@as(usize, default_max_header_block_bytes), effectiveMaxHeaderBlockBytes(0));
+    try testing.expectEqual(@as(usize, 512 * 1024), effectiveMaxHeaderBlockBytes(512 * 1024));
+    try testing.expectEqual(@as(usize, 256), effectiveMaxContinuationFrames(default_max_header_block_bytes, our_max_frame_size));
+    try testing.expect(effectiveMaxContinuationFrames(8 * 1024 * 1024, our_max_frame_size) > 512);
 }

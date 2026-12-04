@@ -120,15 +120,6 @@ fn packQueuedHeaders(gpa: std.mem.Allocator, decoded: []const Header) !QueuedHea
     return .{ .headers = out_hdrs, .slab = slab };
 }
 
-/// Hard cap on one response's accumulated header block across HEADERS +
-/// CONTINUATION (CVE-2024-27316 class); matches the server's bound.
-const max_header_block: usize = 256 * 1024;
-/// Cap on CONTINUATION frames per header block, mirroring the server's. Bytes
-/// are already bounded by `max_header_block`, but a zero-length CONTINUATION
-/// adds none, so a peer streaming empty ones makes no byte progress and the
-/// size cap never fires — `readContinuations` would loop forever. A legitimate
-/// block needs a handful (256KiB / 16KiB ⇒ ~16), so this is generous.
-const max_continuation_frames: usize = 256;
 /// Max DATA payload bytes coalesced into one `write_mu` acquisition + `w.flush()`
 /// batch (4 default 16 KiB frames). Keeps typical unary/POST payloads in 1 flush
 /// while bounding `write_mu` hold time so control frames and concurrent streams
@@ -158,7 +149,9 @@ pub const Config = struct {
     /// `keepalive_time_ms == 0` (`0` = unbounded unless keepalive is active).
     frame_read_timeout_ms: u64 = 30_000,
     /// Optional transport-managed read deadline hooks for readers whose blocking
-    /// waits live outside `std.Io` cancellation (e.g. C TLS `poll()` shims).
+    /// waits live outside `std.Io` cancellation (e.g. BoringSSL/OpenSSL C `poll()`
+    /// shims). Mandatory for such transports — otherwise `Client.deinit()`,
+    /// `frame_read_timeout_ms`, and keepalive probes cannot interrupt a blocked read.
     read_deadline: ?ReadDeadline = null,
     /// Optional keepalive PING interval (ms). 0 disables keepalive.
     keepalive_time_ms: u64 = 0,
@@ -178,8 +171,17 @@ pub const Config = struct {
     max_decoder_table_size: u32 = p2.our_header_table_size,
     /// `SETTINGS_MAX_HEADER_LIST_SIZE` advertised and enforced inbound on
     /// decoded response/trailer header lists. Set to `0` to disable the cap
-    /// and omit `SETTINGS_MAX_HEADER_LIST_SIZE`.
+    /// and omit `SETTINGS_MAX_HEADER_LIST_SIZE`. Note that compressed wire
+    /// header blocks (`HEADERS` + `CONTINUATION`) are independently bounded by
+    /// `max_header_block_bytes` (default `256 KiB`).
     max_header_list_size: u32 = @intCast(hpack.default_max_header_list_size),
+    /// Hard cap (bytes) on a single compressed `HEADERS` + `CONTINUATION` wire
+    /// block (CVE-2024-27316 anti-DoS cap), enforced on both inbound responses/
+    /// trailers and outbound `openStream*` requests. Defaults to `256 KiB`;
+    /// `0` falls back to `256 KiB` so the CONTINUATION memory bound is never
+    /// silently disabled. Raise alongside `max_header_list_size` for large
+    /// header workloads.
+    max_header_block_bytes: u32 = p2.default_max_header_block_bytes,
     /// Max non-ACK `PING`, post-preface non-ACK `SETTINGS`, `PRIORITY`,
     /// and tiny (`< 1024 B`) `WINDOW_UPDATE` frames allowed
     /// from the origin within `control_frame_window_ms` before tearing down
@@ -1058,6 +1060,10 @@ pub const Client = struct {
         return p2.clampMaxFrameSize(self.cfg.max_frame_size);
     }
 
+    fn maxHeaderBlockBytes(self: *const Client) usize {
+        return p2.effectiveMaxHeaderBlockBytes(self.cfg.max_header_block_bytes);
+    }
+
     inline fn rxRetainCap(self: *const Client) usize {
         return @max(p2.rx_ring_retain_cap, @as(usize, self.maxRecvFrame()) * 2);
     }
@@ -1894,17 +1900,18 @@ pub const Client = struct {
         }
         const init_prio = try self.resolveInitialPriority(head);
 
-        // Pre-validate huge header sets (`> ~256 KiB` worst case) using stateless
+        // Pre-validate huge header sets (`> ~max_block` worst case) using stateless
         // encoding BEFORE acquiring slots or mutating `fw.enc.dyn`.
+        const max_block = self.maxHeaderBlockBytes();
         var huge_stateless: std.ArrayList(u8) = .empty;
         defer huge_stateless.deinit(self.gpa);
-        const use_stateless = estimateMaxEncodedBytes(head) > max_header_block - 64;
+        const use_stateless = estimateMaxEncodedBytes(head) > max_block -| 64;
         if (use_stateless) {
             try hpack.Encoder.encodeRequestEx(self.gpa, &huge_stateless, head.method, head.scheme, head.path, head.authority, head.protocol, head.headers);
             if (emit_prio) |ps| {
                 try hpack.Encoder.encodeTrailers(self.gpa, &huge_stateless, &.{.{ .name = "priority", .value = ps }});
             }
-            if (huge_stateless.items.len > max_header_block - 20) return error.HeadersTooLarge;
+            if (huge_stateless.items.len > max_block -| 20) return error.HeadersTooLarge;
         }
 
         // Admission: block until a concurrency slot is free (peer
@@ -2535,7 +2542,7 @@ pub const Client = struct {
                     self.kill();
                     return error.ProtocolError;
                 };
-                if (frag.len > max_header_block) {
+                if (frag.len > self.maxHeaderBlockBytes()) {
                     self.sendGoaway(.enhance_your_calm);
                     self.kill();
                     return error.ProtocolError;
@@ -3305,14 +3312,16 @@ pub const Client = struct {
                 self.sendGoaway(.frame_size_error);
                 return error.FrameSizeError;
             }
+            const max_block = self.maxHeaderBlockBytes();
+            const max_cont = p2.effectiveMaxContinuationFrames(max_block, self.maxRecvFrame());
             frames += 1;
-            if (frames > max_continuation_frames) {
+            if (frames > max_cont) {
                 // Zero-length CONTINUATIONs never grow `block`, so the byte cap
                 // below cannot stop an endless stream of them; cap the count.
                 self.sendGoaway(.enhance_your_calm);
                 return error.ProtocolError;
             }
-            if (block.items.len + cf.length > max_header_block) {
+            if (cf.length > max_block -| block.items.len) {
                 self.sendGoaway(.enhance_your_calm);
                 return error.ProtocolError;
             }
@@ -3692,6 +3701,13 @@ pub const Client = struct {
         }
     }
 
+    fn requiresTimedReadSelect(self: *const Client, hard_deadline_ns: ?i96) bool {
+        return !p2.isThreadedIo(self.io) or
+            hard_deadline_ns != null or
+            self.cfg.frame_read_timeout_ms > 0 or
+            self.keepalive_time_ms.load(.acquire) > 0;
+    }
+
     fn waitReadChunkEx(self: *Client, dst: []u8, mid_frame: bool, wait_start_ns: i96, hard_deadline_ns: ?i96) !usize {
         if (self.cfg.read_deadline) |rd| {
             return self.waitReadChunkTransport(rd, dst, mid_frame, wait_start_ns, hard_deadline_ns);
@@ -3699,13 +3715,26 @@ pub const Client = struct {
         var buf: [2]ReadChunkOp = undefined;
         var sel = Io.Select(ReadChunkOp).init(self.io, &buf);
         errdefer while (sel.cancel()) |_| {};
-        sel.concurrent(.wake, keepaliveAndStopWaiter, .{ self, mid_frame, wait_start_ns, hard_deadline_ns }) catch {
+        sel.concurrent(.wake, keepaliveAndStopWaiter, .{ self, mid_frame, wait_start_ns, hard_deadline_ns }) catch |err| {
             try self.checkWaitReadDeadlineInline(mid_frame, wait_start_ns, hard_deadline_ns);
+            if (self.requiresTimedReadSelect(hard_deadline_ns)) {
+                self.kill();
+                return err;
+            }
             return p2.readSome(self.r, dst);
         };
-        sel.concurrent(.work, readChunkThunk, .{ self, dst }) catch {
-            while (sel.cancel()) |_| {}
+        sel.concurrent(.work, readChunkThunk, .{ self, dst }) catch |err| {
+            var wake_opt: ?ReaderWake = null;
+            while (sel.cancel()) |leftover| switch (leftover) {
+                .wake => |w| wake_opt = w,
+                .work => {},
+            };
+            if (wake_opt == .dead) return error.ConnectionClosed;
             try self.checkWaitReadDeadlineInline(mid_frame, wait_start_ns, hard_deadline_ns);
+            if (self.requiresTimedReadSelect(hard_deadline_ns)) {
+                self.kill();
+                return err;
+            }
             return p2.readSome(self.r, dst);
         };
         const first = try sel.await();
@@ -11655,5 +11684,301 @@ test "CDN audit: Client.endOp/deinit immediate heap destroy (no self.io/futex UA
         const cap_before = scratch_client.rx_scratch.capacity;
         scratch_client.releaseScratch();
         try testing.expectEqual(cap_before, scratch_client.rx_scratch.capacity);
+    }
+}
+
+test "Issue #73: Client timed writes and waitReadChunkEx fail fast on ConcurrencyUnavailable" {
+    const mkStream = struct {
+        fn wrap(fd: std.posix.fd_t) net.Stream {
+            return .{ .socket = .{
+                .handle = fd,
+                .address = net.IpAddress.parse("127.0.0.1", 0) catch unreachable,
+            } };
+        }
+    }.wrap;
+
+    var no_conc: Io.Threaded = .init(testing.allocator, .{
+        .concurrent_limit = .nothing,
+        .environ = .empty,
+    });
+    defer no_conc.deinit();
+    const io = no_conc.io();
+
+    var fds: [2]c_int = undefined;
+    if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds) != 0) return error.SocketPairFailed;
+    defer _ = std.c.close(fds[0]);
+    defer _ = std.c.close(fds[1]);
+
+    var crbuf: [64]u8 = undefined;
+    var cwbuf: [64]u8 = undefined;
+    var csr = mkStream(fds[0]).reader(io, &crbuf);
+    var csw = mkStream(fds[0]).writer(io, &cwbuf);
+
+    // 1. initWithConfig with write_timeout_ms > 0 fails fast with ConcurrencyUnavailable.
+    {
+        var c: Client = undefined;
+        try testing.expectError(error.ConcurrencyUnavailable, c.initWithConfig(io, testing.allocator, &csr.interface, &csw.interface, .{
+            .write_timeout_ms = 5_000,
+        }));
+    }
+
+    // 2. waitReadChunkEx with frame_read_timeout_ms > 0, keepalive_time_ms > 0,
+    //    or hard_deadline_ns != null fails fast instead of blocking unbounded.
+    const now = Io.Timestamp.now(io, .awake).nanoseconds;
+    var dst: [16]u8 = undefined;
+
+    {
+        var c: Client = .{
+            .io = io,
+            .gpa = testing.allocator,
+            .r = &csr.interface,
+            .w = &csw.interface,
+            .dec = hpack.Decoder.init(testing.allocator, p2.our_header_table_size),
+            .cfg = .{ .frame_read_timeout_ms = 5_000 },
+        };
+        defer c.deinit();
+        try testing.expectError(error.ConcurrencyUnavailable, c.waitReadChunkEx(&dst, false, now, null));
+        try testing.expect(c.isDead());
+    }
+    {
+        var c: Client = .{
+            .io = io,
+            .gpa = testing.allocator,
+            .r = &csr.interface,
+            .w = &csw.interface,
+            .dec = hpack.Decoder.init(testing.allocator, p2.our_header_table_size),
+            .cfg = .{ .frame_read_timeout_ms = 0, .keepalive_time_ms = 5_000 },
+            .keepalive_time_ms = .init(5_000),
+        };
+        defer c.deinit();
+        try testing.expectError(error.ConcurrencyUnavailable, c.waitReadChunkEx(&dst, false, now, null));
+        try testing.expect(c.isDead());
+    }
+    {
+        var c: Client = .{
+            .io = io,
+            .gpa = testing.allocator,
+            .r = &csr.interface,
+            .w = &csw.interface,
+            .dec = hpack.Decoder.init(testing.allocator, p2.our_header_table_size),
+            .cfg = .{ .frame_read_timeout_ms = 0, .keepalive_time_ms = 0 },
+        };
+        defer c.deinit();
+        try testing.expectError(error.ConcurrencyUnavailable, c.waitReadChunkEx(&dst, true, now, now + 5 * std.time.ns_per_s));
+        try testing.expect(c.isDead());
+    }
+    {
+        var non_threaded_vt = io.vtable.*;
+        const non_threaded_io: Io = .{
+            .userdata = io.userdata,
+            .vtable = &non_threaded_vt,
+        };
+        var c: Client = .{
+            .io = non_threaded_io,
+            .gpa = testing.allocator,
+            .r = &csr.interface,
+            .w = &csw.interface,
+            .dec = hpack.Decoder.init(testing.allocator, p2.our_header_table_size),
+            .cfg = .{ .frame_read_timeout_ms = 0, .keepalive_time_ms = 0 },
+        };
+        defer c.deinit();
+        try testing.expectError(error.ConcurrencyUnavailable, c.waitReadChunkEx(&dst, false, now, null));
+        try testing.expect(c.isDead());
+    }
+}
+
+test "Issue #74: Client.Config.max_header_block_bytes configures outbound and inbound wire header block cap" {
+    const io = testing.io;
+    const mkStream = struct {
+        fn wrap(fd: std.posix.fd_t) net.Stream {
+            return .{ .socket = .{
+                .handle = fd,
+                .address = net.IpAddress.parse("127.0.0.1", 0) catch unreachable,
+            } };
+        }
+    }.wrap;
+
+    // 1. Raised `max_header_block_bytes = 512 KiB` permits both >256 KiB outbound request
+    //    and >256 KiB inbound response header blocks across HEADERS + CONTINUATION.
+    {
+        var fds: [2]c_int = undefined;
+        if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds) != 0) return error.SocketPairFailed;
+        defer _ = std.c.close(fds[0]);
+        defer _ = std.c.close(fds[1]);
+
+        var crbuf: [8192]u8 = undefined;
+        var cwbuf: [8192]u8 = undefined;
+        var csr = mkStream(fds[0]).reader(io, &crbuf);
+        var csw = mkStream(fds[0]).writer(io, &cwbuf);
+        var client: Client = undefined;
+        try client.initWithConfig(io, testing.allocator, &csr.interface, &csw.interface, .{
+            .max_frame_size = 64 * 1024,
+            .max_header_list_size = 600 * 1024,
+            .max_header_block_bytes = 512 * 1024,
+        });
+        defer client.deinit();
+
+        var arbuf: [8192]u8 = undefined;
+        var awbuf: [8192]u8 = undefined;
+        var asr = mkStream(fds[1]).reader(io, &arbuf);
+        var asw = mkStream(fds[1]).writer(io, &awbuf);
+        try ctHandshake(&asr.interface, &asw.interface);
+
+        // `'~'` encodes literally (13-bit Huffman code), guaranteeing > 256 KiB wire block.
+        const big_val = try testing.allocator.alloc(u8, 300 * 1024);
+        defer testing.allocator.free(big_val);
+        @memset(big_val, '~');
+
+        // Spawn reader/responder on the mock peer so large outbound HEADERS+CONTINUATION
+        // doesn't stall on the AF_UNIX socket buffer.
+        const PeerState = struct {
+            asr_ptr: *Io.Reader,
+            asw_ptr: *Io.Writer,
+            big_val: []const u8,
+            req_wire_len: usize = 0,
+            err: ?anyerror = null,
+            fn run(st: *@This()) void {
+                st.runImpl() catch |e| {
+                    st.err = e;
+                };
+            }
+            fn runImpl(st: *@This()) !void {
+                var sid: u31 = 0;
+                while (true) {
+                    var f = try ctRead(testing.allocator, st.asr_ptr);
+                    defer f.deinit(testing.allocator);
+                    if (f.hdr.ftype == .headers) {
+                        sid = f.hdr.sid;
+                        st.req_wire_len += f.payload.len;
+                        if (f.hdr.flags & p2.flag_end_headers != 0) break;
+                    } else if (f.hdr.ftype == .continuation and f.hdr.sid == sid) {
+                        st.req_wire_len += f.payload.len;
+                        if (f.hdr.flags & p2.flag_end_headers != 0) break;
+                    }
+                }
+                var resp_blk: std.ArrayList(u8) = .empty;
+                defer resp_blk.deinit(testing.allocator);
+                try hpack.Encoder.encodeResponse(testing.allocator, &resp_blk, 200, &.{
+                    .{ .name = "x-big-resp", .value = st.big_val },
+                });
+                const chunk: usize = 64 * 1024;
+                var off: usize = 0;
+                var first = true;
+                while (off < resp_blk.items.len) {
+                    const take = @min(chunk, resp_blk.items.len - off);
+                    const is_last = off + take == resp_blk.items.len;
+                    const flags: u8 = (if (is_last) p2.flag_end_headers else 0) | (if (first) p2.flag_end_stream else 0);
+                    try ctWrite(st.asw_ptr, if (first) .headers else .continuation, flags, sid, resp_blk.items[off .. off + take]);
+                    off += take;
+                    first = false;
+                }
+            }
+        };
+        var peer: PeerState = .{ .asr_ptr = &asr.interface, .asw_ptr = &asw.interface, .big_val = big_val };
+        const th = try std.Thread.spawn(.{}, PeerState.run, .{&peer});
+        var joined = false;
+        defer if (!joined) {
+            _ = std.c.shutdown(fds[1], std.posix.SHUT.RDWR);
+            th.join();
+        };
+
+        const s = try client.openStream(.{
+            .method = "GET",
+            .path = "/big-client",
+            .authority = "origin.test",
+            .headers = &.{.{ .name = "x-big-req", .value = big_val }},
+        }, true);
+        defer s.close();
+
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const ev = try s.readEvent(arena.allocator());
+        try testing.expect(ev == .headers);
+        var found_len: usize = 0;
+        for (ev.headers.headers) |h| {
+            if (std.mem.eql(u8, h.name, "x-big-resp")) found_len = h.value.len;
+        }
+        try testing.expectEqual(@as(usize, 300 * 1024), found_len);
+        th.join();
+        joined = true;
+        if (peer.err) |e| return e;
+        try testing.expect(peer.req_wire_len > 256 * 1024);
+    }
+
+    // 2. Tightened `max_header_block_bytes` (including tiny `16` without underflow) enforces outbound
+    //    `HeadersTooLarge` without mutating `fw.enc.dyn`, and inbound `GOAWAY(ENHANCE_YOUR_CALM)`.
+    {
+        var fds: [2]c_int = undefined;
+        if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds) != 0) return error.SocketPairFailed;
+        defer _ = std.c.close(fds[0]);
+        defer _ = std.c.close(fds[1]);
+
+        var crbuf: [4096]u8 = undefined;
+        var cwbuf: [4096]u8 = undefined;
+        var csr = mkStream(fds[0]).reader(io, &crbuf);
+        var csw = mkStream(fds[0]).writer(io, &cwbuf);
+        var client: Client = undefined;
+        try client.initWithConfig(io, testing.allocator, &csr.interface, &csw.interface, .{
+            .max_header_block_bytes = 1024,
+        });
+        defer client.deinit();
+
+        var arbuf: [4096]u8 = undefined;
+        var awbuf: [4096]u8 = undefined;
+        var asr = mkStream(fds[1]).reader(io, &arbuf);
+        var asw = mkStream(fds[1]).writer(io, &awbuf);
+        try ctHandshake(&asr.interface, &asw.interface);
+
+        const big: [2048]u8 = @splat('~');
+        try testing.expectError(error.HeadersTooLarge, client.openStream(.{
+            .method = "GET",
+            .path = "/too-big",
+            .authority = "origin.test",
+            .headers = &.{.{ .name = "x-big", .value = &big }},
+        }, true));
+        try testing.expectEqual(@as(usize, 0), client.fw.enc.dyn.len());
+
+        // Tiny cap (< 64) must not underflow saturating arithmetic.
+        var tiny_buf: [64]u8 = undefined;
+        var tiny_r = Io.Reader.fixed(&tiny_buf);
+        var tiny_w = Io.Writer.fixed(&tiny_buf);
+        var tiny_client: Client = .{
+            .io = io,
+            .gpa = testing.allocator,
+            .r = &tiny_r,
+            .w = &tiny_w,
+            .dec = hpack.Decoder.init(testing.allocator, 4096),
+            .cfg = .{ .max_header_block_bytes = 16 },
+        };
+        defer tiny_client.deinit();
+        try testing.expectError(error.HeadersTooLarge, tiny_client.openStream(.{
+            .method = "GET",
+            .path = "/aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            .authority = "origin.test",
+        }, true));
+
+        // Inbound response header block > 1024 B triggers GOAWAY(ENHANCE_YOUR_CALM).
+        const s = try client.openStream(.{ .method = "GET", .path = "/ok", .authority = "origin.test" }, true);
+        defer s.close();
+        var rf = try ctRead(testing.allocator, &asr.interface);
+        rf.deinit(testing.allocator);
+
+        var resp_blk: std.ArrayList(u8) = .empty;
+        defer resp_blk.deinit(testing.allocator);
+        try hpack.Encoder.encodeResponse(testing.allocator, &resp_blk, 200, &.{
+            .{ .name = "x-big", .value = &big },
+        });
+        ctWrite(&asw.interface, .headers, p2.flag_end_headers | p2.flag_end_stream, s.id, resp_blk.items) catch {};
+
+        var got_enhance = false;
+        for (0..8) |_| {
+            var f = ctRead(testing.allocator, &asr.interface) catch break;
+            defer f.deinit(testing.allocator);
+            if (f.hdr.ftype == .goaway and f.payload.len >= 8) {
+                got_enhance = std.mem.readInt(u32, f.payload[4..8], .big) == @backingInt(p2.ErrorCode.enhance_your_calm);
+                break;
+            }
+        }
+        try testing.expect(got_enhance);
     }
 }

@@ -1287,6 +1287,9 @@ test "Issue #70: drainCtrlTimedLocked empty fast path and lockForBatch flush coa
 
     // Bailout safety: if the last batch waiter exits without explicit flushLocked(),
     // finishAndUnlockEx flushes the deferred bytes before releasing mu.
+    // Disable write_timeout_ms here because `no_conc` has `.concurrent_limit = .nothing`
+    // and timed flushes now fail fast with `error.ConcurrencyUnavailable` (#73).
+    fw.write_timeout_ms = 0;
     fw.lockForBatch();
     var w3: Waiter = .{ .fw_ptr = &fw, .bail_only = true };
     const th2 = try std.Thread.spawn(.{}, Waiter.run, .{&w3});
