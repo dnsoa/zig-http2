@@ -23,6 +23,31 @@ fn h2specHandler(ctx: *h2.Context) anyerror!void {
     try ctx.res.send(200, "text/plain", "hello\n");
 }
 
+const FallbackTracker = struct {
+    mu: Io.Mutex = .init,
+    cond: Io.Condition = .init,
+    active: usize = 0,
+
+    fn acquire(self: *FallbackTracker, io: Io) void {
+        self.mu.lockUncancelable(io);
+        self.active += 1;
+        self.mu.unlock(io);
+    }
+
+    fn release(self: *FallbackTracker, io: Io) void {
+        self.mu.lockUncancelable(io);
+        self.active -= 1;
+        if (self.active == 0) self.cond.broadcast(io);
+        self.mu.unlock(io);
+    }
+
+    fn waitAll(self: *FallbackTracker, io: Io) void {
+        self.mu.lockUncancelable(io);
+        while (self.active > 0) self.cond.waitUncancelable(io, &self.mu);
+        self.mu.unlock(io);
+    }
+};
+
 fn serveStream(srv: *h2.Server, stream: net.Stream) void {
     defer stream.close(srv.io);
     var rbuf: [16 * 1024]u8 = undefined;
@@ -30,6 +55,11 @@ fn serveStream(srv: *h2.Server, stream: net.Stream) void {
     var sr = stream.reader(srv.io, &rbuf);
     var sw = stream.writer(srv.io, &wbuf);
     h2.serveConn(srv, &sr.interface, &sw.interface, "127.0.0.1", "http");
+}
+
+fn serveFallbackStream(srv: *h2.Server, stream: net.Stream, tracker: *FallbackTracker) void {
+    defer tracker.release(srv.io);
+    serveStream(srv, stream);
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -53,6 +83,7 @@ pub fn main(init: std.process.Init) !void {
         try out.interface.flush();
     }
 
+    var tracker: FallbackTracker = .{};
     var srv: h2.Server = .{
         .io = io,
         .gpa = gpa,
@@ -69,6 +100,7 @@ pub fn main(init: std.process.Init) !void {
     defer {
         srv.requestStop();
         group.await(io) catch {};
+        tracker.waitAll(io);
     }
 
     while (true) {
@@ -77,9 +109,15 @@ pub fn main(init: std.process.Init) !void {
             else => continue,
         };
         group.concurrent(io, serveStream, .{ &srv, stream }) catch {
-            if (std.Thread.spawn(.{}, serveStream, .{ &srv, stream })) |th| {
-                th.detach();
-            } else |_| {
+            if (h2.proto.isThreadedIo(io)) {
+                tracker.acquire(io);
+                if (std.Thread.spawn(.{}, serveFallbackStream, .{ &srv, stream, &tracker })) |th| {
+                    th.detach();
+                } else |_| {
+                    tracker.release(io);
+                    stream.close(io);
+                }
+            } else {
                 stream.close(io);
             }
         };

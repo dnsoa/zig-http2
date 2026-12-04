@@ -120,10 +120,16 @@ pub const Response = struct {
     /// gRPC for `grpc-status`/`grpc-message`.
     trailers: std.ArrayList(Header) = .empty,
     content_length: ?u64 = null,
+    has_explicit_cl: bool = false,
     minor_version: u8 = 1,
     keep_alive: bool = true,
 
     head_sent: bool = false,
+    /// Internal guard set only on header-only completion paths (`finish()` with
+    /// empty body / `send()` when bodyless) so `H2Sink.sendHead` rejects
+    /// pre-head body writes after `DeadlineExceeded` while permitting empty
+    /// error-recovery heads (e.g. gRPC Trailers-Only `DEADLINE_EXCEEDED`).
+    allow_post_deadline_head: bool = false,
     /// Guard set by `finish()` so the trailing END_STREAM (and any trailers) is
     /// emitted exactly once. The driver also calls `finish()` after the handler
     /// returns, so it must be idempotent — otherwise a handler that finishes
@@ -160,10 +166,27 @@ pub const Response = struct {
         if (!proto.isValidOutboundHeaderName(name) or !proto.isValidFieldValue(value)) {
             return error.InvalidHeader;
         }
+        var parsed_cl: ?u64 = null;
+        if (std.ascii.eqlIgnoreCase(name, "content-length")) {
+            const cl = proto.parseContentLength(value) orelse return error.InvalidHeader;
+            if (self.content_length) |prev| {
+                if (prev != cl) return error.InvalidHeader;
+                if (self.has_explicit_cl) return;
+            }
+            parsed_cl = cl;
+        }
+        const nm = try self.arena.dupe(u8, name);
+        errdefer self.arena.free(nm);
+        const vl = try self.arena.dupe(u8, value);
+        errdefer self.arena.free(vl);
         try self.extra.append(self.arena, .{
-            .name = try self.arena.dupe(u8, name),
-            .value = try self.arena.dupe(u8, value),
+            .name = nm,
+            .value = vl,
         });
+        if (parsed_cl) |cl| {
+            self.content_length = cl;
+            self.has_explicit_cl = true;
+        }
     }
 
     pub fn setContentLength(self: *Response, n: u64) void {
@@ -179,9 +202,13 @@ pub const Response = struct {
         {
             return error.InvalidHeader;
         }
+        const nm = try self.arena.dupe(u8, name);
+        errdefer self.arena.free(nm);
+        const vl = try self.arena.dupe(u8, value);
+        errdefer self.arena.free(vl);
         try self.trailers.append(self.arena, .{
-            .name = try self.arena.dupe(u8, name),
-            .value = try self.arena.dupe(u8, value),
+            .name = nm,
+            .value = vl,
         });
     }
 
@@ -233,7 +260,10 @@ pub const Response = struct {
     fn flushCorkBuf(self: *Response) !void {
         if (self.cork_buf.items.len == 0) return;
         const pending = self.cork_buf.items;
-        try self.ensureHead();
+        self.ensureHead() catch |err| {
+            if (err == error.DeadlineExceeded) self.cork_buf.items.len = 0;
+            return err;
+        };
         // Clear already-committed/aborted corked bytes on `DeadlineExceeded` so
         // gRPC trailer recovery (`res.trailer("grpc-status", "4"); res.finish()`)
         // does not retry `writeBody` on an expired stream.
@@ -306,7 +336,10 @@ pub const Response = struct {
             // batch when the stack vector fits, preserving `cork_buf` on error.
             if (self.sink.vtable.writeBodyVec) |wbv| {
                 if (slices.len < 16) {
-                    try self.ensureHead();
+                    self.ensureHead() catch |err| {
+                        if (err == error.DeadlineExceeded) self.cork_buf.items.len = 0;
+                        return err;
+                    };
                     var combined: [16][]const u8 = undefined;
                     combined[0] = self.cork_buf.items;
                     @memcpy(combined[1 .. 1 + slices.len], slices);
@@ -343,6 +376,7 @@ pub const Response = struct {
         } else |err| switch (err) {
             error.NoSpaceLeft => {
                 const s = try std.fmt.allocPrint(self.arena, fmt, args);
+                defer self.arena.free(s);
                 return self.write(s);
             },
         }
@@ -366,21 +400,26 @@ pub const Response = struct {
         const prev_status = self.status_code;
         const prev_extra_len = self.extra.items.len;
         const prev_cl = self.content_length;
+        const prev_explicit_cl = self.has_explicit_cl;
         errdefer if (!self.head_sent) {
             self.status_code = prev_status;
             self.extra.items.len = prev_extra_len;
             self.content_length = prev_cl;
+            self.has_explicit_cl = prev_explicit_cl;
         };
 
         self.status(code);
         // RFC 9110 §8.6: MUST NOT emit `content-length` on 204 responses.
         const total_len: u64 = @as(u64, self.cork_buf.items.len) +| @as(u64, body.len);
+        const suppressed = self.bodySuppressed();
         if (code == 204) {
             self.content_length = null;
         } else {
+            if (!suppressed and self.has_explicit_cl and self.content_length != null and self.content_length.? != total_len) {
+                return error.InvalidHeader;
+            }
             self.setContentLength(total_len);
         }
-        const suppressed = self.bodySuppressed();
         if (self.trailers.items.len == 0 or code == 204 or code == 304) {
             if (self.sink.vtable.sendComplete) |send_complete| {
                 if (suppressed or self.cork_buf.items.len == 0 or total_len <= response_cork_watermark) {
@@ -434,10 +473,16 @@ pub const Response = struct {
         try self.header("content-type", content_type);
         if (suppressed) {
             self.cork_buf.items.len = 0;
+            self.allow_post_deadline_head = true;
+            defer self.allow_post_deadline_head = false;
             try self.ensureHead();
         } else if (body.len > 0) {
             const one = [_][]const u8{body};
             try self.writeVec(&one);
+        } else if (self.cork_buf.items.len == 0) {
+            self.allow_post_deadline_head = true;
+            defer self.allow_post_deadline_head = false;
+            try self.ensureHead();
         } else {
             try self.flushCorkBuf();
             try self.ensureHead();
@@ -469,7 +514,11 @@ pub const Response = struct {
         } else {
             try self.flushCorkBuf();
         }
-        try self.ensureHead();
+        if (!self.head_sent) {
+            self.allow_post_deadline_head = true;
+            defer self.allow_post_deadline_head = false;
+            try self.ensureHead();
+        }
         try self.sink.vtable.finish(self.sink.ctx, self);
         self.finished = true;
     }
@@ -1237,4 +1286,96 @@ test "Issue #70: Response.send fast path performs zero arena allocations when ex
     try std.testing.expectEqual(@as(usize, 7), fs.body_len);
     try std.testing.expectEqual(@as(usize, 0), res.extra.items.len);
     try std.testing.expectEqual(@as(usize, 0), failing.alloc_index);
+}
+
+test "Response validates content-length headers, guards post-deadline pre-head sends, and leaks nothing on OOM" {
+    // 1. Malformed or conflicting content-length is rejected cleanly before writing.
+    {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const NoopSink = struct {
+            fn sendHead(_: *anyopaque, _: *Response) anyerror!void {}
+            fn writeBody(_: *anyopaque, _: *Response, _: []const u8) anyerror!void {}
+            fn finish(_: *anyopaque, _: *Response) anyerror!void {}
+            const vtable: Sink.Vtable = .{ .sendHead = sendHead, .writeBody = writeBody, .finish = finish };
+        };
+        var dummy: u8 = 0;
+        var res: Response = .{ .arena = arena.allocator(), .sink = .{ .ctx = &dummy, .vtable = &NoopSink.vtable } };
+        try std.testing.expectError(error.InvalidHeader, res.header("content-length", "not-a-number"));
+        try res.header("content-length", "5");
+        try std.testing.expectError(error.InvalidHeader, res.header("content-length", "6"));
+        try std.testing.expectError(error.InvalidHeader, res.send(200, "text/plain", "hi"));
+        try std.testing.expectEqual(@as(usize, 1), res.extra.items.len);
+    }
+
+    // 2. Fallback Response.send() with trailers + DeadlineExceeded never sets allow_post_deadline_head
+    //    when body is non-empty, and clears cork_buf when ensureHead() returns DeadlineExceeded.
+    {
+        const HeadRejectSink = struct {
+            head_calls: usize = 0,
+            saw_allow_on_finish: bool = false,
+            fn sendHead(ctx: *anyopaque, res: *Response) anyerror!void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                self.head_calls += 1;
+                if (!res.allow_post_deadline_head) return error.DeadlineExceeded;
+                self.saw_allow_on_finish = true;
+            }
+            fn writeBody(_: *anyopaque, _: *Response, _: []const u8) anyerror!void {
+                return error.UnexpectedWrite;
+            }
+            fn finish(_: *anyopaque, _: *Response) anyerror!void {}
+            const vtable: Sink.Vtable = .{ .sendHead = sendHead, .writeBody = writeBody, .finish = finish };
+        };
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var s: HeadRejectSink = .{};
+        var res: Response = .{ .arena = arena.allocator(), .sink = .{ .ctx = &s, .vtable = &HeadRejectSink.vtable } };
+        try res.setCork(true);
+        try res.write("corked-");
+        try res.trailer("grpc-status", "0");
+        try std.testing.expectError(error.DeadlineExceeded, res.send(201, "application/grpc", "tail"));
+        try std.testing.expect(!res.head_sent);
+        try std.testing.expectEqual(@as(usize, 0), res.cork_buf.items.len);
+        try std.testing.expectEqual(@as(usize, 0), res.extra.items.len);
+
+        // Empty header-only recovery finish() allows post-deadline head.
+        res.trailers.items.len = 0;
+        try res.trailer("grpc-status", "4");
+        try res.finish();
+        try std.testing.expect(s.saw_allow_on_finish);
+    }
+
+    // 3. GPA OOM leak check for Response.header / trailer / print.
+    {
+        const NoopSink = struct {
+            fn sendHead(_: *anyopaque, _: *Response) anyerror!void {}
+            fn writeBody(_: *anyopaque, _: *Response, _: []const u8) anyerror!void {}
+            fn finish(_: *anyopaque, _: *Response) anyerror!void {}
+            const vtable: Sink.Vtable = .{ .sendHead = sendHead, .writeBody = writeBody, .finish = finish };
+        };
+        const big_fmt = try std.testing.allocator.alloc(u8, 1200);
+        defer std.testing.allocator.free(big_fmt);
+        @memset(big_fmt, 'z');
+        for (0..6) |fail_idx| {
+            var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_idx });
+            var dummy: u8 = 0;
+            var res: Response = .{ .arena = failing.allocator(), .sink = .{ .ctx = &dummy, .vtable = &NoopSink.vtable } };
+            defer {
+                for (res.extra.items) |h| {
+                    failing.allocator().free(h.name);
+                    failing.allocator().free(h.value);
+                }
+                res.extra.deinit(failing.allocator());
+                for (res.trailers.items) |h| {
+                    failing.allocator().free(h.name);
+                    failing.allocator().free(h.value);
+                }
+                res.trailers.deinit(failing.allocator());
+                res.cork_buf.deinit(failing.allocator());
+            }
+            _ = res.header("x-test", "value") catch {};
+            _ = res.trailer("x-trail", "tval") catch {};
+            _ = res.print("{s}", .{big_fmt}) catch {};
+        }
+    }
 }

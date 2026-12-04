@@ -88,10 +88,32 @@ pub const Decoder = struct {
     max_list_size: usize = default_max_header_list_size,
 
     pub fn init(gpa: std.mem.Allocator, max_table_size: usize) Decoder {
+        // RFC 9113 §6.5.2: the dynamic table starts at min(max_table_size, 4096)
+        // and only grows past 4096 when the peer emits an explicit TSU (001xxxxx).
         return .{
-            .dyn = hp.DynamicTable.initWithSize(gpa, max_table_size),
+            .dyn = hp.DynamicTable.initWithSize(gpa, @min(max_table_size, proto.our_header_table_size)),
             .max_table_size = max_table_size,
         };
+    }
+
+    /// Initializes a connection decoder starting at the RFC 9113 §6.5.2
+    /// initial 4096-byte table until the peer acknowledges our initial SETTINGS
+    /// via `applyAckedMaxTableSize`, allowing valid 0.5-RTT pipelined blocks
+    /// even when `target_max_table_size < 4096`.
+    pub fn initConn(gpa: std.mem.Allocator, target_max_table_size: usize) Decoder {
+        return .{
+            .dyn = hp.DynamicTable.initWithSize(gpa, proto.our_header_table_size),
+            .max_table_size = @max(proto.our_header_table_size, target_max_table_size),
+        };
+    }
+
+    /// Applies our advertised `SETTINGS_HEADER_TABLE_SIZE` once the peer
+    /// acknowledges our initial `SETTINGS` frame (`SETTINGS(ACK)`).
+    pub fn applyAckedMaxTableSize(self: *Decoder, target_max_table_size: usize) void {
+        self.max_table_size = target_max_table_size;
+        if (self.dyn.max_size > target_max_table_size) {
+            self.dyn.setMaxSize(target_max_table_size);
+        }
     }
 
     pub fn deinit(self: *Decoder) void {
@@ -2189,5 +2211,65 @@ test "Issue #70: single-allocation Huffman decode and StaticTable/EncoderContext
         try testing.expectEqual(@as(usize, 2), hs.len);
         try testing.expectEqualStrings(plain, hs[1].value);
         try testing.expectEqual(@as(usize, 1), ca.allocs);
+    }
+}
+
+test "Decoder enforces initial 4096 cap above 4096 and transitions cleanly on applyAckedMaxTableSize" {
+    // 1. max_table_size > 4096 keeps initial dyn.max_size at 4096 until explicit TSU.
+    {
+        var dec = Decoder.init(testing.allocator, 16_384);
+        defer dec.deinit();
+        try testing.expectEqual(@as(usize, 4096), dec.dyn.max_size);
+
+        var big_val: [2048]u8 = undefined;
+        @memset(&big_val, 'v');
+        var enc = EncoderContext.initWithMaxSize(4096);
+        defer enc.deinit(testing.allocator);
+
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var blk1: std.ArrayList(u8) = .empty;
+        defer blk1.deinit(testing.allocator);
+        try enc.encodeResponse(testing.allocator, &blk1, 200, &.{
+            .{ .name = "x-a", .value = &big_val },
+            .{ .name = "x-b", .value = &big_val },
+        }, null);
+        // Only x-b fits in 4096 (each entry = 3 + 2048 + 32 = 2083B; 2 entries = 4166 > 4096),
+        // so x-a MUST have been evicted! Accessing dynamic index 63 must fail.
+        _ = try dec.decode(arena.allocator(), blk1.items);
+        try testing.expectEqual(@as(usize, 1), dec.dyn.len());
+        const bad_idx63 = [_]u8{0xbf}; // indexed 63 (0x80 | 63)
+        try testing.expectError(Error.InvalidIndex, dec.decode(arena.allocator(), &bad_idx63));
+    }
+
+    // 2. initConn allows 0.5-RTT 4096-table blocks pre-ACK even when target_max_table_size == 0,
+    //    then evicts and enforces max_table_size == 0 after applyAckedMaxTableSize.
+    {
+        var dec = Decoder.initConn(testing.allocator, 0);
+        defer dec.deinit();
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+
+        var enc = EncoderContext.initWithMaxSize(4096);
+        defer enc.deinit(testing.allocator);
+        var b1: std.ArrayList(u8) = .empty;
+        defer b1.deinit(testing.allocator);
+        try enc.encodeRequest(testing.allocator, &b1, "GET", "https", "/p1", "a.test", &.{});
+        _ = try dec.decode(arena.allocator(), b1.items);
+        try testing.expect(dec.dyn.len() > 0);
+
+        // Second pre-ACK pipelined request referencing index 62 succeeds.
+        var b2: std.ArrayList(u8) = .empty;
+        defer b2.deinit(testing.allocator);
+        try enc.encodeRequest(testing.allocator, &b2, "GET", "https", "/p2", "a.test", &.{});
+        const hs2 = try dec.decode(arena.allocator(), b2.items);
+        try testing.expectEqualStrings("a.test", hs2[3].value);
+
+        // After SETTINGS(ACK), dyn shrinks to 0 and stale dynamic index 62 fails.
+        dec.applyAckedMaxTableSize(0);
+        try testing.expectEqual(@as(usize, 0), dec.dyn.max_size);
+        try testing.expectEqual(@as(usize, 0), dec.dyn.len());
+        const idx62 = [_]u8{0xbe};
+        try testing.expectError(Error.InvalidIndex, dec.decode(arena.allocator(), &idx62));
     }
 }

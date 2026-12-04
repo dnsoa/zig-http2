@@ -173,15 +173,32 @@ pub const ReadDeadline = struct {
     }
 };
 
+const threaded_vtable: *const std.Io.VTable = blk: {
+    var dummy = std.Io.Threaded.init_single_threaded;
+    break :blk dummy.io().vtable;
+};
+
+/// Returns `true` when `io` is backed by `std.Io.Threaded`, where raw OS
+/// threads spawned via `std.Thread.spawn` can safely invoke `std.Io` methods.
+/// Evented backends (`Uring`, `Dispatch`, `Kqueue`) bind `std.Io` calls to
+/// per-thread fiber state and crash if invoked from foreign OS threads.
+pub fn isThreadedIo(io: std.Io) bool {
+    return io.vtable == threaded_vtable;
+}
+
+pub const read_some_max_zero_reads: usize = 32_768;
+
 /// Reads at least 1 byte (up to `dst.len`) from `r` into `dst`.
 ///
 /// Unlike a bare `r.readVec(&.{dst})`, this handles `.stream`-only `Io.Reader`
 /// implementations (such as TLS adapters whose `defaultReadVec` fills `r.buffer`
-/// and returns `0` whenever `dst.len < r.buffer.len - r.end`). If `r.readVec`
-/// returns `0` without advancing `r.bufferedLen()`, returns `error.ReadFailed`
-/// immediately rather than spinning so callers' deadlines, stop flags, and
-/// cancellation checks stay responsive. Real EOF always surfaces as
-/// `error.EndOfStream`.
+/// and returns `0` whenever `dst.len < r.buffer.len - r.end`) as well as
+/// `std.crypto.tls.Client` returning `0` on non-application records
+/// (`NewSessionTicket`, `KeyUpdate`, `close_notify`) or partial ciphertext
+/// records. Rebases empty drained buffers so `.stream`-only readers keep using
+/// `r.buffer`, and bounds consecutive zero-progress reads at
+/// `read_some_max_zero_reads` before returning `error.ReadFailed`. Real EOF
+/// always surfaces as `error.EndOfStream`.
 pub fn readSome(r: *std.Io.Reader, dst: []u8) std.Io.Reader.Error!usize {
     if (dst.len == 0) return 0;
     const avail = r.buffered();
@@ -191,15 +208,24 @@ pub fn readSome(r: *std.Io.Reader, dst: []u8) std.Io.Reader.Error!usize {
         r.toss(take);
         return take;
     }
-    var bufs = [_][]u8{dst};
-    const n = try r.readVec(&bufs);
-    if (n > 0) return n;
-    const filled = r.buffered();
-    if (filled.len == 0) return error.ReadFailed;
-    const take = @min(filled.len, dst.len);
-    @memcpy(dst[0..take], filled[0..take]);
-    r.toss(take);
-    return take;
+    var zero_reads: usize = 0;
+    while (true) {
+        if (r.end > 0 and r.buffer.len > 0 and r.seek == r.end) {
+            try r.rebase(r.buffer.len);
+        }
+        var bufs = [_][]u8{dst};
+        const n = try r.readVec(&bufs);
+        if (n > 0) return n;
+        const filled = r.buffered();
+        if (filled.len > 0) {
+            const take = @min(filled.len, dst.len);
+            @memcpy(dst[0..take], filled[0..take]);
+            r.toss(take);
+            return take;
+        }
+        zero_reads += 1;
+        if (zero_reads >= read_some_max_zero_reads) return error.ReadFailed;
+    }
 }
 
 /// Bounded circular byte buffer for inbound HTTP/2 stream DATA (`O(window_size)`
@@ -299,50 +325,60 @@ pub fn putSetting(buf: *[6]u8, id: u16, value: u32) void {
     std.mem.writeInt(u32, buf[2..6], value, .big);
 }
 
-/// Returns a connection-error code when `fh`/`payload` violate framing rules
-/// (RFC 7540 §4/§6), or null when the frame is structurally acceptable. Shared
-/// by the server read loop and the client reader thread — both must reject the
-/// same mistakes, so the rules live once here.
-pub fn validateInboundFrame(fh: ParsedHeader, payload: []const u8) ?ErrorCode {
+/// Validates 9-byte frame-header invariants (stream id and payload length/flags)
+/// BEFORE allocating scratch space or waiting for payload bytes.
+pub fn validateInboundFrameHeader(fh: ParsedHeader) ?ErrorCode {
     switch (fh.ftype) {
         .settings => {
             if (fh.sid != 0) return .protocol_error;
-            if (fh.flags & flag_ack != 0 and payload.len != 0) return .frame_size_error;
-            if (payload.len % 6 != 0) return .frame_size_error;
+            if (fh.flags & flag_ack != 0 and fh.length != 0) return .frame_size_error;
+            if (fh.length % 6 != 0) return .frame_size_error;
         },
         .ping => {
             if (fh.sid != 0) return .protocol_error;
-            if (payload.len != 8) return .frame_size_error;
+            if (fh.length != 8) return .frame_size_error;
         },
         .headers, .data, .continuation => {
             if (fh.sid == 0) return .protocol_error;
         },
         .rst_stream => {
             if (fh.sid == 0) return .protocol_error;
-            if (payload.len != 4) return .frame_size_error; // RFC 7540 §6.4
+            if (fh.length != 4) return .frame_size_error; // RFC 7540 §6.4
         },
         .priority => {
             if (fh.sid == 0) return .protocol_error;
-            if (payload.len != 5) return .frame_size_error; // RFC 7540 §6.3
+            if (fh.length != 5) return .frame_size_error; // RFC 7540 §6.3
         },
         .goaway => {
             if (fh.sid != 0) return .protocol_error;
-            if (payload.len < 8) return .frame_size_error;
+            if (fh.length < 8) return .frame_size_error;
         },
         .window_update => {
-            if (payload.len != 4) return .frame_size_error;
+            if (fh.length != 4) return .frame_size_error;
         },
         .push_promise => {
             if (fh.sid == 0) return .protocol_error; // RFC 9113 §6.6
-            if (payload.len < 4) return .frame_size_error;
+            if (fh.length < 4) return .frame_size_error;
         },
         .priority_update => {
             if (fh.sid != 0) return .protocol_error; // RFC 9218 §7.1
-            if (payload.len < 4) return .frame_size_error; // RFC 9218 §7.1
-            const elem_id = std.mem.readInt(u32, payload[0..4], .big) & 0x7fff_ffff;
-            if (elem_id == 0) return .protocol_error;
+            if (fh.length < 4) return .frame_size_error; // RFC 9218 §7.1
         },
         else => {},
+    }
+    return null;
+}
+
+/// Returns a connection-error code when `fh`/`payload` violate framing rules
+/// (RFC 7540 §4/§6), or null when the frame is structurally acceptable. Shared
+/// by the server read loop and the client reader thread — both must reject the
+/// same mistakes, so the rules live once here.
+pub fn validateInboundFrame(fh: ParsedHeader, payload: []const u8) ?ErrorCode {
+    if (validateInboundFrameHeader(fh)) |code| return code;
+    if (fh.ftype == .priority_update) {
+        if (payload.len < 4) return .frame_size_error;
+        const elem_id = std.mem.readInt(u32, payload[0..4], .big) & 0x7fff_ffff;
+        if (elem_id == 0) return .protocol_error;
     }
     return null;
 }
@@ -1252,7 +1288,7 @@ test "readSome drains .stream-only buffered readers and fails fast on zero progr
     try testing.expectError(error.EndOfStream, readSome(&cr.interface, &rest));
 
     // 2. Zero-progress `.stream` returning 0 without advancing buffer must
-    //    return `error.ReadFailed` in a single call (never spin).
+    //    return `error.ReadFailed` after `read_some_max_zero_reads` (bounded, never spin).
     const ZeroProgressReader = struct {
         calls: usize = 0,
         interface: std.Io.Reader,
@@ -1273,5 +1309,96 @@ test "readSome drains .stream-only buffered readers and fails fast on zero progr
         },
     };
     try testing.expectError(error.ReadFailed, readSome(&zr.interface, &hdr));
-    try testing.expectEqual(@as(usize, 1), zr.calls);
+    try testing.expectEqual(read_some_max_zero_reads, zr.calls);
+
+    // 3. `readVec` returning 0 on transient TLS control records (`NewSessionTicket` /
+    //    partial ciphertext) then decrypting application_data and `close_notify` -> `EndOfStream`.
+    const TlsStyleReader = struct {
+        step: usize = 0,
+        eof: bool = false,
+        interface: std.Io.Reader,
+
+        fn streamImpl(_: *std.Io.Reader, _: *std.Io.Writer, _: std.Io.Limit) std.Io.Reader.StreamError!usize {
+            return error.EndOfStream;
+        }
+        fn readVecImpl(io_r: *std.Io.Reader, _: [][]u8) std.Io.Reader.Error!usize {
+            const self: *@This() = @alignCast(@fieldParentPtr("interface", io_r));
+            if (self.eof) return error.EndOfStream;
+            self.step += 1;
+            switch (self.step) {
+                1, 2 => return 0, // e.g. partial TLS record + NewSessionTicket
+                3 => {
+                    const msg = "tls-data!";
+                    @memcpy(io_r.buffer[io_r.end..][0..msg.len], msg);
+                    io_r.end += msg.len;
+                    return 0;
+                },
+                4 => {
+                    self.eof = true; // close_notify returns 0 once, next call EndOfStream
+                    return 0;
+                },
+                else => return error.EndOfStream,
+            }
+        }
+    };
+    var tbuf: [64]u8 = undefined;
+    var tr = TlsStyleReader{
+        .interface = .{
+            .vtable = &.{ .stream = TlsStyleReader.streamImpl, .readVec = TlsStyleReader.readVecImpl },
+            .buffer = &tbuf,
+            .seek = 0,
+            .end = 0,
+        },
+    };
+    try testing.expectEqual(@as(usize, 9), try readSome(&tr.interface, &hdr));
+    try testing.expectEqualStrings("tls-data!", &hdr);
+    try testing.expectError(error.EndOfStream, readSome(&tr.interface, &hdr));
+
+    // 4. `.stream`-only reader exceeding `r.buffer.len` rebases empty `seek == end`
+    //    instead of bypassing `r.buffer` for small reads.
+    const SmallBufStreamReader = struct {
+        data: []const u8,
+        pos: usize = 0,
+        calls: usize = 0,
+        interface: std.Io.Reader,
+
+        fn streamImpl(io_r: *std.Io.Reader, io_w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+            const self: *@This() = @alignCast(@fieldParentPtr("interface", io_r));
+            self.calls += 1;
+            if (self.pos >= self.data.len) return error.EndOfStream;
+            const dst = limit.slice(try io_w.writableSliceGreedy(1));
+            const n = @min(dst.len, self.data.len - self.pos);
+            @memcpy(dst[0..n], self.data[self.pos..][0..n]);
+            self.pos += n;
+            io_w.advance(n);
+            return n;
+        }
+    };
+    var sbuf: [32]u8 = undefined;
+    const stream_data = "0123456789abcdef0123456789abcdef" ++ "ABCDEFGHIJKLMNOP";
+    var sr = SmallBufStreamReader{
+        .data = stream_data,
+        .interface = .{
+            .vtable = &.{ .stream = SmallBufStreamReader.streamImpl },
+            .buffer = &sbuf,
+            .seek = 0,
+            .end = 0,
+        },
+    };
+    var b32: [32]u8 = undefined;
+    var total_read: usize = 0;
+    while (total_read < 32) {
+        total_read += try readSome(&sr.interface, b32[total_read..]);
+    }
+    try testing.expectEqualStrings(stream_data[0..32], &b32);
+    // Now `r.seek == r.end == 32 == sbuf.len`: reading 4 bytes must rebase and fill `sbuf` (16B) in 1 call.
+    var b4: [4]u8 = undefined;
+    try testing.expectEqual(@as(usize, 4), try readSome(&sr.interface, &b4));
+    try testing.expectEqualStrings("ABCD", &b4);
+    try testing.expectEqual(@as(usize, 12), sr.interface.bufferedLen());
+    try testing.expect(isThreadedIo(testing.io));
+    try testing.expect(validateInboundFrameHeader(.{ .length = 100, .ftype = .ping, .flags = 0, .sid = 0 }) == .frame_size_error);
+    // Fuzz-safety: `validateInboundFrame` must not panic when `fh.length >= 4` but `payload.len < 4`.
+    const short_prio_hdr = parseHeader(&[_]u8{ 0x00, 0x00, 0x04, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00 });
+    try testing.expectEqual(@as(?ErrorCode, .frame_size_error), validateInboundFrame(short_prio_hdr, &.{}));
 }

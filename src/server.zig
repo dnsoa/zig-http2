@@ -438,6 +438,11 @@ const H2Stream = struct {
     /// before freeing `self` (replaces the old `deadline_thread.join()`).
     watchdog_done: Io.Event = .unset,
 
+    /// Total response DATA bytes written to the wire and optional committed
+    /// `content-length` header value (`null` when omitted or body forbidden).
+    committed_content_length: ?u64 = null,
+    tx_body_bytes: u64 = 0,
+
     const close_flag_rx: u8 = 1 << 0;
     const close_flag_tx: u8 = 1 << 1;
     const close_flag_both: u8 = close_flag_rx | close_flag_tx;
@@ -446,7 +451,16 @@ const H2Stream = struct {
     /// watchdog, subsequent calls wake it up to re-read the new deadline.
     /// Only called from this stream's worker thread (handler → ctx.setDeadline).
     fn armDeadline(self: *H2Stream, deadline: Io.Timestamp) void {
+        if (self.timed_out.load(.acquire)) return;
         const conn = self.conn;
+        if (Io.Timestamp.now(conn.io, .awake).nanoseconds >= deadline.nanoseconds) {
+            self.deadline_mu.lockUncancelable(conn.io);
+            self.deadline = deadline;
+            if (self.armed) self.wake_event.set(conn.io);
+            self.deadline_mu.unlock(conn.io);
+            fireDeadline(self);
+            return;
+        }
         self.deadline_mu.lockUncancelable(conn.io);
         self.deadline = deadline; // write the deadline (source of truth) first
         if (self.armed) {
@@ -457,6 +471,22 @@ const H2Stream = struct {
         self.deadline_mu.unlock(conn.io);
         self.armed = true;
         if (!spawnTask(conn, deadlineWaiter, .{self})) self.armed = false;
+    }
+
+    fn isDeadlineExpired(self: *H2Stream) bool {
+        if (self.timed_out.load(.acquire)) return true;
+        if (!self.armed and self.deadline != null) {
+            self.deadline_mu.lockUncancelable(self.conn.io);
+            const dl_opt = self.deadline;
+            self.deadline_mu.unlock(self.conn.io);
+            if (dl_opt) |dl| {
+                if (Io.Timestamp.now(self.conn.io, .awake).nanoseconds >= dl.nanoseconds) {
+                    self.timed_out.store(true, .release);
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     fn arena(self: *H2Stream) std.mem.Allocator {
@@ -486,7 +516,7 @@ const H2Stream = struct {
         defer if (waiting) conn.notePeerWaitEnd();
         self.rx_mu.lockUncancelable(conn.io);
         while (true) {
-            if (self.timed_out.load(.acquire)) {
+            if (self.isDeadlineExpired()) {
                 self.rx_mu.unlock(conn.io);
                 return error.DeadlineExceeded;
             }
@@ -498,19 +528,22 @@ const H2Stream = struct {
                 const n = self.rx_buf.readWithShrink(buf, conn.gpa, conn.rxRetainCap());
                 // Credit the stream flow-control window for consumed bytes unless
                 // the peer already half-closed its send side (`rx_eof`).
+                const finished_rx = self.rx_eof and self.rx_buf.len == 0;
                 const d = if (n > 0 and !self.rx_eof) self.creditStreamLocked(@intCast(n)) else 0;
                 self.rx_mu.unlock(conn.io);
                 if (waiting) {
                     conn.notePeerWaitEnd();
                     waiting = false;
                 }
-                const dc = if (n > 0) creditConn(conn, @intCast(n)) else 0;
+                const dc = if (n > 0) creditConnEx(conn, @intCast(n), finished_rx, true) else 0;
                 sendWindowUpdates(conn, self.id, d, dc);
                 return n;
             }
             if (self.rx_eof) {
                 self.req.trailers = self.rx_trailers;
                 self.rx_mu.unlock(conn.io);
+                const dc = creditConnEx(conn, 0, true, false);
+                if (dc > 0) sendWindowUpdate(conn, 0, dc);
                 return 0;
             }
             if (!waiting) {
@@ -578,7 +611,7 @@ const H2Stream = struct {
                 var waiting = false;
                 defer if (waiting) conn.notePeerWaitEnd();
                 while (true) {
-                    if (self.timed_out.load(.acquire)) {
+                    if (self.isDeadlineExpired()) {
                         conn.sched.leaveAndWake(conn.io, self, conn.send_window);
                         conn.send_mu.unlock(conn.io);
                         return error.DeadlineExceeded;
@@ -811,7 +844,7 @@ const H2Sink = struct {
     fn sendInformational(ctx: *anyopaque, status_code: u16, headers: []const types.Header) anyerror!void {
         const self: *H2Sink = @ptrCast(@alignCast(ctx));
         const st = self.stream;
-        if (st.timed_out.load(.acquire)) return error.DeadlineExceeded;
+        if (st.isDeadlineExpired()) return error.DeadlineExceeded;
         if (st.reset.load(.acquire) or st.conn.closing.load(.acquire)) return error.StreamReset;
         _ = try st.conn.encodeAndWriteResponse(st, status_code, headers, null, true, "", false, false);
     }
@@ -834,6 +867,7 @@ const H2Sink = struct {
     fn sendHead(ctx: *anyopaque, res: *types.Response) anyerror!void {
         const self: *H2Sink = @ptrCast(@alignCast(ctx));
         const st = self.stream;
+        if (st.isDeadlineExpired() and !res.allow_post_deadline_head) return error.DeadlineExceeded;
         if (st.reset.load(.acquire) or st.conn.closing.load(.acquire)) return error.StreamReset;
         if (!isValidFinalStatus(res.status_code)) return error.InvalidHeader;
         const forbid_cl = contentLengthForbidden(st, res.status_code);
@@ -845,9 +879,13 @@ const H2Sink = struct {
         const self: *H2Sink = @ptrCast(@alignCast(ctx));
         const st = self.stream;
         if (bodyForbidden(st, res.status_code)) {
-            if (st.timed_out.load(.acquire)) return error.DeadlineExceeded;
+            if (st.isDeadlineExpired()) return error.DeadlineExceeded;
             if (st.reset.load(.acquire) or st.conn.closing.load(.acquire)) return error.StreamReset;
             return;
+        }
+        if (st.committed_content_length) |cl| {
+            const next_total = std.math.add(u64, st.tx_body_bytes, bytes.len) catch return error.ContentLengthMismatch;
+            if (next_total > cl) return error.ContentLengthMismatch;
         }
         try st.sendBody(bytes);
     }
@@ -856,9 +894,17 @@ const H2Sink = struct {
         const self: *H2Sink = @ptrCast(@alignCast(ctx));
         const st = self.stream;
         if (bodyForbidden(st, res.status_code)) {
-            if (st.timed_out.load(.acquire)) return error.DeadlineExceeded;
+            if (st.isDeadlineExpired()) return error.DeadlineExceeded;
             if (st.reset.load(.acquire) or st.conn.closing.load(.acquire)) return error.StreamReset;
             return;
+        }
+        if (st.committed_content_length) |cl| {
+            var total: u64 = 0;
+            for (slices) |s| {
+                total = std.math.add(u64, total, s.len) catch return error.ContentLengthMismatch;
+            }
+            const next_total = std.math.add(u64, st.tx_body_bytes, total) catch return error.ContentLengthMismatch;
+            if (next_total > cl) return error.ContentLengthMismatch;
         }
         try st.sendBodyVec(slices);
     }
@@ -866,7 +912,7 @@ const H2Sink = struct {
     fn flushSink(ctx: *anyopaque, _: *types.Response) anyerror!void {
         const self: *H2Sink = @ptrCast(@alignCast(ctx));
         const st = self.stream;
-        if (st.timed_out.load(.acquire)) return error.DeadlineExceeded;
+        if (st.isDeadlineExpired()) return error.DeadlineExceeded;
         if (st.reset.load(.acquire) or st.conn.closing.load(.acquire)) return error.StreamReset;
         try st.conn.cw.flush(true);
     }
@@ -884,17 +930,24 @@ const H2Sink = struct {
 
         const forbid_cl = contentLengthForbidden(st, res.status_code);
         const cl = if (forbid_cl) null else res.content_length;
-        if (body.len == 0 or bodyForbidden(st, res.status_code)) {
+        const body_forbidden = bodyForbidden(st, res.status_code);
+        if (!body_forbidden) {
+            if (cl) |expected| {
+                if (expected != body.len) return error.ContentLengthMismatch;
+            }
+        }
+        if (body.len == 0 or body_forbidden) {
             // Allow header-only completion (e.g. gRPC Trailers-Only DEADLINE_EXCEEDED
             // or empty 504) after `DeadlineExceeded`, matching `sendHead` + `finish`.
             _ = try conn.encodeAndWriteResponse(st, res.status_code, res.extra.items, cl, forbid_cl, "", true, false);
             st.response_finished.store(true, .release);
             return;
         }
-        if (st.timed_out.load(.acquire)) return error.DeadlineExceeded;
+        if (st.isDeadlineExpired()) return error.DeadlineExceeded;
 
         const first_n = try conn.encodeAndWriteResponse(st, res.status_code, res.extra.items, cl, forbid_cl, body, true, true);
         res.head_sent = true;
+        errdefer res.body_bytes +|= @as(u64, first_n);
         if (first_n < body.len) {
             try st.sendBodyImpl(body[first_n..], true);
         }
@@ -905,6 +958,11 @@ const H2Sink = struct {
         const self: *H2Sink = @ptrCast(@alignCast(ctx));
         const st = self.stream;
         if (st.reset.load(.acquire) or st.conn.closing.load(.acquire)) return error.StreamReset;
+        if (!bodyForbidden(st, res.status_code)) {
+            if (st.committed_content_length) |cl| {
+                if (st.tx_body_bytes != cl) return error.ContentLengthMismatch;
+            }
+        }
         if (res.trailers.items.len > 0 and res.status_code != 204 and res.status_code != 304) {
             try st.conn.encodeAndWriteTrailers(st, res.trailers.items);
         } else {
@@ -917,6 +975,7 @@ const H2Sink = struct {
 const EarlyClosedSlot = struct {
     sid: u31 = 0,
     recv_window: i64 = 0,
+    server_reset: bool = false,
 };
 
 const OpenedRange = struct {
@@ -983,6 +1042,7 @@ const Connection = struct {
     opened_ranges: [64]OpenedRange = @splat(.{}),
     opened_range_last: usize = 0,
     opened_range_count: usize = 0,
+    opened_evicted_hi: u31 = 0,
     /// Highest client-initiated stream ID accepted for processing (for GOAWAY).
     last_stream_id: u31 = 0,
     /// Last stream ID emitted in any prior GOAWAY, keeping subsequent GOAWAY
@@ -1035,6 +1095,9 @@ const Connection = struct {
     /// `last_activity_ns` only advances on substantive traffic (not `PING(ACK)`/`SETTINGS(ACK)`
     /// or unknown frames) so active keepalive probes never defeat `idle_timeout_ms`.
     last_activity_ns: std.atomic.Value(i64) = .init(0),
+    /// Monotonic timestamp (awake clock ns) of the last genuine stream payload
+    /// or stream lifecycle progress (excludes PING/SETTINGS/WINDOW_UPDATE).
+    last_stream_progress_ns: std.atomic.Value(i64) = .init(0),
     last_rx_ns: std.atomic.Value(i64) = .init(0),
     ka_ping_sent_ns: std.atomic.Value(i64) = .init(0),
     ka_ping_outstanding: std.atomic.Value(bool) = .init(false),
@@ -1060,9 +1123,15 @@ const Connection = struct {
     /// Control-frame and empty-DATA flood accounting (reader-thread-only, #36).
     flood: FloodGuard = .{},
 
+    inline fn noteStreamProgress(self: *Connection) void {
+        self.last_stream_progress_ns.store(clampAwakeNs64(Io.Timestamp.now(self.io, .awake).nanoseconds), .release);
+    }
+
     inline fn noteOutboundActivity(self: *Connection) void {
+        const now_ns = clampAwakeNs64(Io.Timestamp.now(self.io, .awake).nanoseconds);
+        self.last_stream_progress_ns.store(now_ns, .release);
         if (self.srv.config.idle_timeout_ms > 0) {
-            self.last_activity_ns.store(clampAwakeNs64(Io.Timestamp.now(self.io, .awake).nanoseconds), .release);
+            self.last_activity_ns.store(now_ns, .release);
         }
     }
 
@@ -1131,7 +1200,11 @@ const Connection = struct {
                 last.hi = sid;
                 return;
             }
-            self.opened_range_last = (self.opened_range_last + 1) % self.opened_ranges.len;
+            const next = (self.opened_range_last + 1) % self.opened_ranges.len;
+            if (self.opened_range_count == self.opened_ranges.len) {
+                self.opened_evicted_hi = @max(self.opened_evicted_hi, self.opened_ranges[next].hi);
+            }
+            self.opened_range_last = next;
         } else {
             self.opened_range_last = 0;
         }
@@ -1143,10 +1216,20 @@ const Connection = struct {
 
     fn wasStreamOpened(self: *const Connection, sid: u31) bool {
         if (sid % 2 == 0) return false;
+        if (sid <= self.opened_evicted_hi) return true;
         for (self.opened_ranges[0..self.opened_range_count]) |r| {
             if (sid >= r.lo and sid <= r.hi) return true;
         }
         return false;
+    }
+
+    fn recordEarlyClosedLocked(self: *Connection, sid: u31, recv_window: i64, server_reset: bool) void {
+        self.early_closed[self.early_closed_pos] = .{
+            .sid = sid,
+            .recv_window = recv_window,
+            .server_reset = server_reset,
+        };
+        self.early_closed_pos = (self.early_closed_pos + 1) % self.early_closed.len;
     }
 
     inline fn markStreamHalfClosed(self: *Connection, st: *H2Stream, bit: u8) void {
@@ -1197,8 +1280,10 @@ const Connection = struct {
 
     fn recycleStream(self: *Connection, st: *H2Stream) void {
         self.releaseStreamSlot(st);
+        const now_ns = clampAwakeNs64(Io.Timestamp.now(self.io, .awake).nanoseconds);
+        self.last_stream_progress_ns.store(now_ns, .release);
         if (self.srv.config.idle_timeout_ms > 0) {
-            self.last_activity_ns.store(clampAwakeNs64(Io.Timestamp.now(self.io, .awake).nanoseconds), .release);
+            self.last_activity_ns.store(now_ns, .release);
         }
         st.slot_counted = false;
         st.global_counted = false;
@@ -1214,7 +1299,9 @@ const Connection = struct {
         if (!self.closing.load(.acquire)) {
             // Retain up to 32 KiB (> 16 KiB `response_cork_watermark` + headers)
             // so corked responses reuse the warm arena block without gpa churn.
-            _ = st.arena_state.reset(.{ .retain_with_limit = 32 * 1024 });
+            if (!st.arena_state.reset(.{ .retain_with_limit = 32 * 1024 })) {
+                _ = st.arena_state.reset(.free_all);
+            }
             self.streams_mu.lockUncancelable(self.io);
             if (self.stream_pool_len < stream_pool_cap) {
                 self.stream_pool[self.stream_pool_len] = st;
@@ -1475,6 +1562,7 @@ const Connection = struct {
         else |e|
             e;
         try self.cw.finishAndUnlock(err_opt);
+        st.tx_body_bytes +|= @as(u64, byte_count);
         self.noteOutboundActivity();
         return true;
     }
@@ -1598,7 +1686,7 @@ const Connection = struct {
             self.cw.finishAndUnlock(err) catch {};
             return err;
         };
-        if (reserve_body_window and st.timed_out.load(.acquire)) {
+        if (reserve_body_window and st.isDeadlineExpired()) {
             try self.cw.finishAndUnlock(null);
             return error.DeadlineExceeded;
         }
@@ -1657,6 +1745,18 @@ const Connection = struct {
             e;
         self.cw.resetHpackBuf(self.gpa);
         try self.cw.finishAndUnlock(err_opt);
+        if (status_code >= 200) {
+            var resolved_cl: ?u64 = if (forbid_cl) null else auto_cl;
+            if (!forbid_cl) {
+                for (headers) |h| {
+                    if (std.ascii.eqlIgnoreCase(h.name, "content-length")) {
+                        if (proto2.parseContentLength(h.value)) |pcl| resolved_cl = pcl;
+                    }
+                }
+            }
+            st.committed_content_length = resolved_cl;
+            st.tx_body_bytes +|= @as(u64, data_slice.len);
+        }
         self.noteOutboundActivity();
         return data_slice.len;
     }
@@ -1812,26 +1912,206 @@ fn readSliceTimedTransport(conn: *Connection, rd: ReadDeadline, r: *Io.Reader, b
     }
 }
 
+const SliceWait = enum { stopped, drained, timeout, aborted, canceled };
+const SliceReadOp = union(enum) { work: anyerror!void, wait: SliceWait, abort: bool };
+
+fn sliceWaitThunk(conn: *Connection, slice_dl_ns: ?i96) SliceWait {
+    while (true) {
+        conn.io.checkCancel() catch return .canceled;
+        if (conn.closing.load(.acquire)) return .aborted;
+        if (!conn.draining and broadcastIfStopped(conn.srv)) {
+            if (!conn.hasActiveWorkers()) return .stopped;
+            conn.enterDraining();
+            if (conn.goaway_last_id == null) sendGoaway(conn, .no_error);
+        }
+        if (conn.draining) {
+            conn.workers_mu.lockUncancelable(conn.io);
+            if (conn.active_workers == 0) {
+                conn.workers_mu.unlock(conn.io);
+                return .drained;
+            }
+            const drain_dl = nextDrainDeadlineNsLocked(conn);
+            var earliest = slice_dl_ns;
+            if (drain_dl) |ddl| {
+                earliest = if (earliest) |edl| @min(edl, ddl) else ddl;
+            }
+            if (earliest) |dl| {
+                const now = Io.Timestamp.now(conn.io, .awake).nanoseconds;
+                if (now >= dl) {
+                    conn.workers_mu.unlock(conn.io);
+                    return .timeout;
+                }
+                conn.drain_wake.reset();
+                conn.workers_mu.unlock(conn.io);
+                conn.drain_wake.waitTimeout(conn.io, .{
+                    .duration = .{ .raw = .{ .nanoseconds = dl - now }, .clock = .awake },
+                }) catch |err| switch (err) {
+                    error.Timeout => continue,
+                    error.Canceled => return .canceled,
+                };
+            } else {
+                conn.drain_wake.reset();
+                conn.workers_mu.unlock(conn.io);
+                conn.drain_wake.wait(conn.io) catch return .canceled;
+            }
+            continue;
+        }
+        if (slice_dl_ns) |dl| {
+            if (Io.Timestamp.now(conn.io, .awake).nanoseconds >= dl) return .timeout;
+        }
+        switch (waitStopSlice(conn.srv, conn, slice_dl_ns)) {
+            .stopped => continue,
+            .aborted => return .aborted,
+            .canceled => return .canceled,
+            .retry => continue,
+        }
+    }
+}
+
 /// Deadline-bounded readSliceAll; skips the timer when the bytes are already
 /// buffered (the common case for a payload right after its frame header).
 fn readSliceTimed(conn: *Connection, r: *Io.Reader, buf: []u8, ms: u64) !void {
-    if (r.bufferedLen() >= buf.len) return r.readSliceAll(buf);
-    if (conn.read_deadline) |rd| {
-        const budget_ns: i96 = if (ms > 0) @as(i96, ms) * std.time.ns_per_ms else 0;
-        return readSliceTimedTransport(conn, rd, r, buf, budget_ns);
-    }
-    return runTimed(conn.io, ms, readSliceThunk, .{ r, buf });
+    const budget_ns: i96 = if (ms > 0) @as(i96, ms) * std.time.ns_per_ms else 0;
+    return readSliceTimedNs(conn, r, buf, budget_ns);
 }
 
 /// Nanosecond-precision deadline-bounded readSliceAll for tight multi-frame
 /// sequences (e.g. CONTINUATION loops) so sub-millisecond remainders are never
-/// rounded up across frames.
+/// rounded up across frames, while still honoring `Server.requestStop()`,
+/// `conn.closing`, drain completion, and `drain_timeout_ms`.
 fn readSliceTimedNs(conn: *Connection, r: *Io.Reader, buf: []u8, ns: i96) !void {
     if (r.bufferedLen() >= buf.len) return r.readSliceAll(buf);
     if (conn.read_deadline) |rd| {
         return readSliceTimedTransport(conn, rd, r, buf, ns);
     }
-    return proto2.runTimedNs(conn.io, ns, readSliceThunk, .{ r, buf });
+    if (conn.closing.load(.acquire)) return error.WriteFailed;
+    if (!conn.draining and broadcastIfStopped(conn.srv)) {
+        if (!conn.hasActiveWorkers()) return error.Stopped;
+        conn.enterDraining();
+        if (conn.goaway_last_id == null) sendGoaway(conn, .no_error);
+    }
+    const slice_dl_ns: ?i96 = if (ns > 0)
+        Io.Timestamp.now(conn.io, .awake).nanoseconds + ns
+    else
+        null;
+    if (conn.draining) {
+        conn.workers_mu.lockUncancelable(conn.io);
+        const done_now = conn.active_workers == 0;
+        const drain_dl = if (!done_now) nextDrainDeadlineNsLocked(conn) else null;
+        conn.workers_mu.unlock(conn.io);
+        if (done_now) return error.Drained;
+        if (drain_dl) |ddl| {
+            if (Io.Timestamp.now(conn.io, .awake).nanoseconds >= ddl) return error.Timeout;
+        }
+    }
+
+    var sel_buf: [3]SliceReadOp = undefined;
+    var sel = Io.Select(SliceReadOp).init(conn.io, &sel_buf);
+    errdefer while (sel.cancel()) |_| {};
+
+    const fallbackCheck = struct {
+        fn check(c_ptr: *Connection, r_ptr: *Io.Reader, dst: []u8, dl_ns: ?i96) !void {
+            if (c_ptr.closing.load(.acquire)) return error.WriteFailed;
+            if (!c_ptr.draining and broadcastIfStopped(c_ptr.srv)) {
+                if (!c_ptr.hasActiveWorkers()) return error.Stopped;
+                c_ptr.enterDraining();
+                if (c_ptr.goaway_last_id == null) sendGoaway(c_ptr, .no_error);
+            }
+            if (c_ptr.draining) {
+                c_ptr.workers_mu.lockUncancelable(c_ptr.io);
+                const done = c_ptr.active_workers == 0;
+                const ddl = if (!done) nextDrainDeadlineNsLocked(c_ptr) else null;
+                c_ptr.workers_mu.unlock(c_ptr.io);
+                if (done) return error.Drained;
+                if (ddl) |d| if (Io.Timestamp.now(c_ptr.io, .awake).nanoseconds >= d) return error.Timeout;
+            }
+            if (dl_ns) |d| if (Io.Timestamp.now(c_ptr.io, .awake).nanoseconds >= d) return error.Timeout;
+            if (!proto2.isThreadedIo(c_ptr.io)) return error.Timeout;
+            return r_ptr.readSliceAll(dst);
+        }
+    }.check;
+
+    sel.concurrent(.wait, sliceWaitThunk, .{ conn, slice_dl_ns }) catch {
+        return fallbackCheck(conn, r, buf, slice_dl_ns);
+    };
+    sel.concurrent(.abort, waitConnClose, .{conn}) catch {
+        var wait_opt: ?SliceWait = null;
+        while (sel.cancel()) |leftover| switch (leftover) {
+            .wait => |w| wait_opt = w,
+            .work, .abort => {},
+        };
+        if (wait_opt) |w| switch (w) {
+            .stopped => return error.Stopped,
+            .drained => return error.Drained,
+            .timeout => return error.Timeout,
+            .aborted => return error.WriteFailed,
+            .canceled => {},
+        };
+        return fallbackCheck(conn, r, buf, slice_dl_ns);
+    };
+    sel.concurrent(.work, readSliceThunk, .{ r, buf }) catch {
+        var wait_opt: ?SliceWait = null;
+        var aborted_fb = false;
+        while (sel.cancel()) |leftover| switch (leftover) {
+            .wait => |w| wait_opt = w,
+            .abort => |a| if (a) {
+                aborted_fb = true;
+            },
+            .work => {},
+        };
+        if (aborted_fb or conn.closing.load(.acquire)) return error.WriteFailed;
+        if (wait_opt) |w| switch (w) {
+            .stopped => return error.Stopped,
+            .drained => return error.Drained,
+            .timeout => return error.Timeout,
+            .aborted => return error.WriteFailed,
+            .canceled => {},
+        };
+        return fallbackCheck(conn, r, buf, slice_dl_ns);
+    };
+
+    const first = try sel.await();
+    var work_ok = switch (first) {
+        .work => |res| if (res) |_| true else |_| false,
+        .wait, .abort => false,
+    };
+    var work_err: ?anyerror = switch (first) {
+        .work => |res| if (res) |_| null else |e| e,
+        .wait, .abort => null,
+    };
+    var wait_res: ?SliceWait = switch (first) {
+        .wait => |w| w,
+        .work, .abort => null,
+    };
+    var aborted = switch (first) {
+        .abort => |a| a,
+        .work, .wait => false,
+    };
+    while (sel.cancel()) |leftover| switch (leftover) {
+        .work => |res| if (res) |_| {
+            work_ok = true;
+        } else |e| {
+            if (work_err == null) work_err = e;
+        },
+        .wait => |w| {
+            wait_res = w;
+        },
+        .abort => |a| if (a) {
+            aborted = true;
+        },
+    };
+    if (work_ok) return;
+    if (aborted or conn.closing.load(.acquire)) return error.WriteFailed;
+    if (first == .work) return work_err orelse error.Canceled;
+    if (work_err) |e| if (e == error.EndOfStream) return error.EndOfStream;
+    if (wait_res) |w| switch (w) {
+        .stopped => return error.Stopped,
+        .drained => return error.Drained,
+        .timeout => return error.Timeout,
+        .aborted => return error.WriteFailed,
+        .canceled => {},
+    };
+    return work_err orelse error.Canceled;
 }
 
 const IdleWait = enum { stopped, timeout, aborted, canceled };
@@ -2073,8 +2353,22 @@ fn readIdleHeaderTransport(
     while (got < hb.len) {
         try conn.io.checkCancel();
         if (conn.closing.load(.acquire)) return error.WriteFailed;
-        if (broadcastIfStopped(srv)) {
-            if (got == 0 or !conn.hasActiveWorkers()) return .stopped;
+        var drain_dl_ns: ?i96 = null;
+        if (got == 0) {
+            if (broadcastIfStopped(srv)) return .stopped;
+        } else {
+            if (!conn.draining and broadcastIfStopped(srv)) {
+                if (!conn.hasActiveWorkers()) return .stopped;
+                conn.enterDraining();
+                if (conn.goaway_last_id == null) sendGoaway(conn, .no_error);
+            }
+            if (conn.draining) {
+                conn.workers_mu.lockUncancelable(conn.io);
+                const done_now = conn.active_workers == 0;
+                if (!done_now) drain_dl_ns = nextDrainDeadlineNsLocked(conn);
+                conn.workers_mu.unlock(conn.io);
+                if (done_now) return .stopped;
+            }
         }
 
         const avail = r.buffered();
@@ -2091,12 +2385,17 @@ fn readIdleHeaderTransport(
             continue;
         }
 
-        const earliest_dl: ?i96 = if (got == 0) switch (mon.step(conn, slice_ns)) {
+        var earliest_dl: ?i96 = if (got == 0) switch (mon.step(conn, slice_ns)) {
             .wait => |dl| dl,
             .timeout => return error.Timeout,
             .aborted => return error.WriteFailed,
             .canceled => return error.Canceled,
         } else partial_dl_ns;
+        if (got > 0) {
+            if (drain_dl_ns) |ddl| {
+                earliest_dl = if (earliest_dl) |edl| @min(edl, ddl) else ddl;
+            }
+        }
 
         var wait_ns: i96 = slice_ns;
         if (earliest_dl) |dl| {
@@ -2158,6 +2457,7 @@ fn readIdleHeader(conn: *Connection, r: *Io.Reader, hb: *[9]u8, timeout_ms: u64,
     sel.concurrent(.wait, idleWaitThunk, .{ conn, timeout_ms, allow_keepalive }) catch {
         if (conn.closing.load(.acquire)) return error.WriteFailed;
         if (broadcastIfStopped(conn.srv)) return .stopped;
+        if (!proto2.isThreadedIo(conn.io)) return error.Timeout;
         try r.readSliceAll(hb);
         return .frame;
     };
@@ -2174,6 +2474,7 @@ fn readIdleHeader(conn: *Connection, r: *Io.Reader, hb: *[9]u8, timeout_ms: u64,
             .aborted => return error.WriteFailed,
             .canceled => {},
         };
+        if (!proto2.isThreadedIo(conn.io)) return error.Timeout;
         try r.readSliceAll(hb);
         return .frame;
     };
@@ -2194,6 +2495,7 @@ fn readIdleHeader(conn: *Connection, r: *Io.Reader, hb: *[9]u8, timeout_ms: u64,
             .aborted => return error.WriteFailed,
             .canceled => {},
         };
+        if (!proto2.isThreadedIo(conn.io)) return error.Timeout;
         try r.readSliceAll(hb);
         return .frame;
     };
@@ -2265,6 +2567,8 @@ fn peerWaitBoundMs(cfg: Config) u64 {
     return if (cfg.head_timeout_ms > 0) cfg.head_timeout_ms else cfg.idle_timeout_ms;
 }
 
+const max_peer_wait_progress_multiplier: i96 = 4;
+
 /// Caller holds `conn.workers_mu`. Returns the earliest anchored deadline (ns,
 /// `.awake`) at which the drain read loop must stop and flip `closing`, or null
 /// when no deadline is currently active.
@@ -2279,9 +2583,12 @@ fn nextDrainDeadlineNsLocked(conn: *const Connection) ?i96 {
     if (conn.peer_waiters > 0) {
         const peer_ms = peerWaitBoundMs(cfg);
         if (peer_ms > 0) {
+            const peer_ns: i96 = @as(i96, peer_ms) * std.time.ns_per_ms;
             const since = conn.peer_wait_since_ns.?;
-            const base = if (conn.drain_started_ns) |ds| @max(since, ds) else since;
-            const dl = base + @as(i96, peer_ms) * std.time.ns_per_ms;
+            const anchor = if (conn.drain_started_ns) |ds| @max(since, ds) else since;
+            const prog: i96 = @intCast(conn.last_stream_progress_ns.load(.acquire));
+            const base = @max(anchor, prog);
+            const dl = @min(base + peer_ns, anchor + peer_ns * max_peer_wait_progress_multiplier);
             earliest = if (earliest) |e| @min(e, dl) else dl;
         }
     }
@@ -2433,6 +2740,37 @@ fn readDrainHeader(conn: *Connection, r: *Io.Reader, hb: *[9]u8) !bool {
         }
     }.check;
 
+    const drainConcurrencyFallback = struct {
+        fn run(c_ptr: *Connection, r_ptr: *Io.Reader, hdr_buf: *[9]u8) !bool {
+            if (!proto2.isThreadedIo(c_ptr.io)) return error.Timeout;
+            c_ptr.workers_mu.lockUncancelable(c_ptr.io);
+            while (c_ptr.active_workers > 0 and c_ptr.peer_waiters == 0 and !c_ptr.closing.load(.acquire)) {
+                const now = Io.Timestamp.now(c_ptr.io, .awake).nanoseconds;
+                var wait_ns: i96 = 20 * std.time.ns_per_ms;
+                if (nextDrainDeadlineNsLocked(c_ptr)) |dl| {
+                    if (now >= dl) {
+                        c_ptr.workers_mu.unlock(c_ptr.io);
+                        return error.Timeout;
+                    }
+                    wait_ns = @min(wait_ns, dl - now);
+                }
+                c_ptr.drain_wake.reset();
+                c_ptr.workers_mu.unlock(c_ptr.io);
+                c_ptr.drain_wake.waitTimeout(c_ptr.io, .{
+                    .duration = .{ .raw = .{ .nanoseconds = wait_ns }, .clock = .awake },
+                }) catch {};
+                c_ptr.workers_mu.lockUncancelable(c_ptr.io);
+            }
+            const closed_now = c_ptr.closing.load(.acquire);
+            const done = c_ptr.active_workers == 0;
+            c_ptr.workers_mu.unlock(c_ptr.io);
+            if (closed_now) return error.WriteFailed;
+            if (done) return false;
+            try r_ptr.readSliceAll(hdr_buf);
+            return true;
+        }
+    }.run;
+
     var buf: [3]DrainOp = undefined;
     var sel = Io.Select(DrainOp).init(conn.io, &buf);
     errdefer while (sel.cancel()) |_| {};
@@ -2440,8 +2778,7 @@ fn readDrainHeader(conn: *Connection, r: *Io.Reader, hb: *[9]u8) !bool {
     // never started without its timeout/abort guards if concurrency slots exhaust.
     sel.concurrent(.wait, waitWorkersDrained, .{conn}) catch {
         if (try recheckFallback(conn)) |res| return res;
-        try r.readSliceAll(hb);
-        return true;
+        return drainConcurrencyFallback(conn, r, hb);
     };
     sel.concurrent(.timeout, drainTimerThunk, .{conn}) catch {
         var wait_opt: ?DrainWait = null;
@@ -2452,8 +2789,7 @@ fn readDrainHeader(conn: *Connection, r: *Io.Reader, hb: *[9]u8) !bool {
         if (conn.closing.load(.acquire) or wait_opt == .aborted) return error.WriteFailed;
         if (wait_opt == .drained) return false;
         if (try recheckFallback(conn)) |res| return res;
-        try r.readSliceAll(hb);
-        return true;
+        return drainConcurrencyFallback(conn, r, hb);
     };
     sel.concurrent(.work, readSliceThunk, .{ r, hb }) catch {
         var wait_opt: ?DrainWait = null;
@@ -2469,8 +2805,7 @@ fn readDrainHeader(conn: *Connection, r: *Io.Reader, hb: *[9]u8) !bool {
         if (wait_opt == .drained) return false;
         if (timed_out_fb) return error.Timeout;
         if (try recheckFallback(conn)) |res| return res;
-        try r.readSliceAll(hb);
-        return true;
+        return drainConcurrencyFallback(conn, r, hb);
     };
     const first = try sel.await();
     var work_ok = switch (first) {
@@ -2590,9 +2925,15 @@ fn readPreface(srv: *Server, read_deadline: ?ReadDeadline, r: *Io.Reader, pf: *[
     var buf: [2]PrefaceOp = undefined;
     var sel = Io.Select(PrefaceOp).init(srv.io, &buf);
     errdefer while (sel.cancel()) |_| {};
-    sel.concurrent(.wait, prefaceWaitThunk, .{srv}) catch return r.readSliceAll(pf);
+    sel.concurrent(.wait, prefaceWaitThunk, .{srv}) catch {
+        if (broadcastIfStopped(srv)) return error.Stopped;
+        if (!proto2.isThreadedIo(srv.io)) return error.Timeout;
+        return r.readSliceAll(pf);
+    };
     sel.concurrent(.work, readSliceThunk, .{ r, pf[0..] }) catch {
         while (sel.cancel()) |_| {}
+        if (broadcastIfStopped(srv)) return error.Stopped;
+        if (!proto2.isThreadedIo(srv.io)) return error.Timeout;
         return r.readSliceAll(pf);
     };
     const first = try sel.await();
@@ -2660,7 +3001,7 @@ pub fn serveConnWithOptions(srv: *Server, r: *Io.Reader, w: *Io.Writer, opts: Co
         return;
     }
 
-    var dec = hpack.Decoder.init(srv.gpa, srv.config.max_decoder_table_size);
+    var dec = hpack.Decoder.initConn(srv.gpa, srv.config.max_decoder_table_size);
     dec.max_list_size = srv.config.max_header_list_size;
 
     const init_now_ns: i64 = clampAwakeNs64(Io.Timestamp.now(srv.io, .awake).nanoseconds);
@@ -2682,6 +3023,7 @@ pub fn serveConnWithOptions(srv: *Server, r: *Io.Reader, w: *Io.Writer, opts: Co
         .conn_userdata = opts.conn_userdata,
         .read_deadline = opts.read_deadline,
         .last_activity_ns = .init(init_now_ns),
+        .last_stream_progress_ns = .init(init_now_ns),
         .last_rx_ns = .init(if (srv.config.keepalive_time_ms > 0) init_now_ns else 0),
     };
     conn.bindWriter();
@@ -2727,7 +3069,17 @@ fn readLoop(conn: *Connection, r: *Io.Reader) bool {
                 cfg.head_timeout_ms
             else
                 cfg.idle_timeout_ms;
-            const res = readIdleHeader(conn, r, &hb, wait_ms, peer_settings_seen) catch return false; // EOF / error / idle -> done
+            const res = readIdleHeader(conn, r, &hb, wait_ms, peer_settings_seen) catch |err| {
+                if (err == error.Stopped) {
+                    if (!goaway_sent) {
+                        conn.enterDraining();
+                        if (conn.goaway_last_id == null) sendGoaway(conn, .no_error);
+                        goaway_sent = true;
+                    }
+                    return true;
+                }
+                return err == error.Drained;
+            };
             if (res == .stopped) {
                 if (!goaway_sent) {
                     conn.enterDraining();
@@ -2740,6 +3092,24 @@ fn readLoop(conn: *Connection, r: *Io.Reader) bool {
         const fh = parseHeader(&hb);
         if (fh.length > effectiveMaxFrameSize(conn.srv.config)) {
             sendGoaway(conn, .frame_size_error);
+            return false;
+        }
+        if (proto2.validateInboundFrameHeader(fh)) |code| {
+            sendGoaway(conn, code);
+            return false;
+        }
+        // RFC 9113 §3.4: the client connection preface MUST be followed by a
+        // non-ACK SETTINGS frame; any other initial frame is a PROTOCOL_ERROR.
+        const is_initial_settings = !peer_settings_seen;
+        if (!peer_settings_seen) {
+            if (fh.ftype != .settings or (fh.flags & flag_ack != 0)) {
+                sendGoaway(conn, .protocol_error);
+                return false;
+            }
+            peer_settings_seen = true;
+        }
+        if (fh.ftype == .continuation or fh.ftype == .push_promise) {
+            sendGoaway(conn, .protocol_error);
             return false;
         }
         const payload = conn.borrowScratch(fh.length) catch return false;
@@ -2763,17 +3133,6 @@ fn readLoop(conn: *Connection, r: *Io.Reader) bool {
             return false;
         }
 
-        // RFC 9113 §3.4: the client connection preface MUST be followed by a
-        // non-ACK SETTINGS frame; any other initial frame is a PROTOCOL_ERROR.
-        const is_initial_settings = !peer_settings_seen;
-        if (!peer_settings_seen) {
-            if (fh.ftype != .settings or (fh.flags & flag_ack != 0)) {
-                sendGoaway(conn, .protocol_error);
-                return false;
-            }
-            peer_settings_seen = true;
-        }
-
         // Only validated, effective frames update keepalive `last_rx_ns` or
         // `last_activity_ns` inside their respective handlers below so malformed,
         // closed-stream, empty, or no-op frames cannot defeat `idle_timeout_ms`
@@ -2783,6 +3142,9 @@ fn readLoop(conn: *Connection, r: *Io.Reader) bool {
                 if (fh.flags & flag_ack != 0) {
                     if (conn.unacked_settings_sent > 0) {
                         conn.unacked_settings_sent -= 1;
+                        if (conn.unacked_settings_sent == 0) {
+                            conn.decoder.applyAckedMaxTableSize(conn.srv.config.max_decoder_table_size);
+                        }
                         conn.noteInboundRx(false);
                     } else {
                         const now_ns = Io.Timestamp.now(conn.io, .awake).nanoseconds;
@@ -3098,7 +3460,7 @@ fn handleWindowUpdate(conn: *Connection, fh: ParsedHeader, payload: []const u8) 
                     }
                 }
             } else if (conn.streams.get(fh.sid)) |st| {
-                if (!st.reset.load(.acquire)) {
+                if (!st.reset.load(.acquire) and (st.close_flags.load(.acquire) & H2Stream.close_flag_tx) == 0) {
                     if (st.send_window + incr > 0x7fff_ffff) {
                         st.reset.store(true, .release);
                         overflow_st = st;
@@ -3262,10 +3624,12 @@ fn handleData(conn: *Connection, fh: ParsedHeader, payload: []const u8) bool {
     conn.streams_mu.lockUncancelable(conn.io);
     const s = conn.streams.get(fh.sid) orelse {
         var half_closed_local = false;
+        var was_server_reset = false;
         var early_fc_overflow = false;
         for (&conn.early_closed) |*slot| {
             if (slot.sid == fh.sid) {
                 half_closed_local = true;
+                was_server_reset = slot.server_reset;
                 slot.recv_window -= @as(i64, @intCast(payload.len));
                 if (slot.recv_window < 0) {
                     early_fc_overflow = true;
@@ -3293,16 +3657,24 @@ fn handleData(conn: *Connection, fh: ParsedHeader, payload: []const u8) bool {
             const d = creditConnEx(conn, @intCast(payload.len), end_stream, false);
             if (d > 0) sendWindowUpdate(conn, 0, d);
         }
-        // If we responded early without reading the request body, the stream is
-        // still half-closed (local) from the client's perspective, so in-flight
-        // DATA within its stream window is valid and silently discarded (RFC 9113 §5.1).
+        // If we responded early without reading the request body (or reset/refused
+        // the stream locally while client DATA was already in-flight), DATA within
+        // its stream window is valid in-flight traffic and silently discarded (RFC 9113 §5.1).
         if (early_fc_overflow) {
-            rstStreamCode(conn, fh.sid, .flow_control_error);
-            if (recordServerResetFlood(conn)) return false;
+            if (was_server_reset) {
+                const now_ns = Io.Timestamp.now(conn.io, .awake).nanoseconds;
+                if (conn.flood.recordControl(now_ns, conn.srv.config)) {
+                    sendGoaway(conn, .enhance_your_calm);
+                    return false;
+                }
+            } else {
+                rstStreamCode(conn, fh.sid, .flow_control_error);
+                if (recordServerResetFlood(conn)) return false;
+            }
         } else if (!half_closed_local) {
             rstStreamCode(conn, fh.sid, .stream_closed);
             if (recordServerResetFlood(conn)) return false;
-        } else if (data.len > 0 or end_stream) {
+        } else if (!was_server_reset and (data.len > 0 or end_stream)) {
             conn.noteInboundRx(false);
         }
         if (data.len == 0 and !end_stream) {
@@ -3452,8 +3824,9 @@ fn handleData(conn: *Connection, fh: ParsedHeader, payload: []const u8) bool {
     } else {
         conn.flood.resetEmptyData();
         conn.noteInboundRx(true);
+        conn.noteStreamProgress();
     }
-    const dc = if (overhead > 0) creditConn(conn, overhead) else 0;
+    const dc = if (fc_len > 0) creditConn(conn, overhead) else 0;
     sendWindowUpdates(conn, fh.sid, d, dc);
     return true;
 }
@@ -3606,6 +3979,15 @@ fn handleHeaders(conn: *Connection, r: *Io.Reader, fh: ParsedHeader, first: []co
                 sendGoaway(conn, .enhance_your_calm);
                 return error.ProtocolError;
             }
+            if (cf.length == 0 and (cf.flags & flag_end_headers == 0)) {
+                const now_ns = Io.Timestamp.now(conn.io, .awake).nanoseconds;
+                if (conn.flood.recordEmptyData(now_ns, conn.srv.config)) {
+                    sendGoaway(conn, .enhance_your_calm);
+                    return error.ProtocolError;
+                }
+            } else {
+                conn.flood.resetEmptyData();
+            }
             if (cf.length > 0) {
                 const dst_ns = try remainingContNs(conn.io, cont_deadline_ns);
                 try cont_block.ensureUnusedCapacity(gpa, cf.length);
@@ -3647,21 +4029,30 @@ fn handleHeaders(conn: *Connection, r: *Io.Reader, fh: ParsedHeader, first: []co
     //     sent HEADERS on 3): RFC 9113 §5.1.1 mandates `GOAWAY(PROTOCOL_ERROR)`.
     if (fh.sid <= conn.highest_stream_id) {
         var was_early_closed = false;
+        var was_server_reset = false;
         conn.streams_mu.lockUncancelable(conn.io);
         for (&conn.early_closed) |*slot| {
             if (slot.sid == fh.sid) {
+                was_server_reset = slot.server_reset;
                 slot.* = .{}; // one-shot exemption for a single late trailer block; clear so floods on `sid` are counted
                 was_early_closed = true;
                 break;
             }
         }
         conn.streams_mu.unlock(conn.io);
-        // RFC 9113 §5.1 / §8.1: if we sent an early response (half-closed local)
-        // without reading the request body, a single valid trailing
-        // HEADERS(END_STREAM) closes the stream cleanly after HPACK decoding;
-        // missing END_STREAM or malformed trailer fields trigger PROTOCOL_ERROR
-        // and count against `recordServerResetFlood`.
         if (was_early_closed) {
+            if (was_server_reset) {
+                decodeDiscard(conn, hdr_block) catch |err| {
+                    sendGoaway(conn, hpackErrorToCode(err));
+                    return error.ProtocolError;
+                };
+                const now_ns = Io.Timestamp.now(conn.io, .awake).nanoseconds;
+                if (conn.flood.recordControl(now_ns, conn.srv.config)) {
+                    sendGoaway(conn, .enhance_your_calm);
+                    return error.ProtocolError;
+                }
+                return;
+            }
             if (fh.flags & flag_end_stream == 0) {
                 try refuseStream(conn, fh.sid, hdr_block, .protocol_error);
                 if (recordServerResetFlood(conn)) return error.ProtocolError;
@@ -3695,6 +4086,15 @@ fn handleHeaders(conn: *Connection, r: *Io.Reader, fh: ParsedHeader, first: []co
     conn.highest_stream_id = fh.sid;
     conn.recordOpenedStreamId(fh.sid);
 
+    const recordRefusedSlot = struct {
+        fn rec(c_ptr: *Connection, sid: u31, hdr_flags: u8) void {
+            if ((hdr_flags & flag_end_stream) != 0) return;
+            c_ptr.streams_mu.lockUncancelable(c_ptr.io);
+            c_ptr.recordEarlyClosedLocked(sid, @intCast(clampInitialWindow(c_ptr.srv.config.initial_window_size)), true);
+            c_ptr.streams_mu.unlock(c_ptr.io);
+        }
+    }.rec;
+
     // Graceful shutdown: stop accepting new streams once the server is stopping
     // or the peer sent a graceful GOAWAY. Still charge `recordReset` so a peer
     // that triggered `draining` via `GOAWAY(NO_ERROR)` cannot flood unbounded
@@ -3705,6 +4105,7 @@ fn handleHeaders(conn: *Connection, r: *Io.Reader, fh: ParsedHeader, first: []co
             sendGoaway(conn, .enhance_your_calm);
             return error.ProtocolError;
         }
+        recordRefusedSlot(conn, fh.sid, fh.flags);
         return refuseStream(conn, fh.sid, hdr_block, .refused_stream);
     }
 
@@ -3717,6 +4118,7 @@ fn handleHeaders(conn: *Connection, r: *Io.Reader, fh: ParsedHeader, first: []co
             sendGoaway(conn, .enhance_your_calm);
             return error.ProtocolError;
         }
+        recordRefusedSlot(conn, fh.sid, fh.flags);
         return refuseStream(conn, fh.sid, hdr_block, .refused_stream);
     }
     _ = conn.active_stream_slots.fetchAdd(1, .acq_rel);
@@ -3727,6 +4129,7 @@ fn handleHeaders(conn: *Connection, r: *Io.Reader, fh: ParsedHeader, first: []co
     const st = conn.acquireStream(fh.sid, true) orelse {
         _ = conn.active_stream_slots.fetchSub(1, .acq_rel);
         conn.srv.releaseGlobalStream();
+        recordRefusedSlot(conn, fh.sid, fh.flags);
         return refuseStream(conn, fh.sid, hdr_block, .internal_error);
     };
     const arena = st.arena();
@@ -3738,6 +4141,7 @@ fn handleHeaders(conn: *Connection, r: *Io.Reader, fh: ParsedHeader, first: []co
     conn.last_stream_id = fh.sid;
     st.req = buildRequestEx(arena, decoded, conn.srv.config.enable_connect_protocol) catch |err| {
         conn.recycleStream(st);
+        recordRefusedSlot(conn, fh.sid, fh.flags);
         // Either way the stream gets a reset: without one the peer waits for a
         // response that will never come.
         rstStreamCode(conn, fh.sid, if (err == error.BadRequest) .protocol_error else .internal_error);
@@ -3766,17 +4170,19 @@ fn handleHeaders(conn: *Connection, r: *Io.Reader, fh: ParsedHeader, first: []co
     conn.streams.put(gpa, fh.sid, st) catch {
         conn.streams_mu.unlock(conn.io);
         conn.recycleStream(st);
+        recordRefusedSlot(conn, fh.sid, fh.flags);
         rstStreamCode(conn, fh.sid, .internal_error);
         return;
     };
     conn.streams_opened +%= 1;
     conn.streams_mu.unlock(conn.io);
     conn.noteInboundRx(true);
+    conn.noteStreamProgress();
 
     // Dispatch the worker as soon as headers decode. The request body (if any)
     // streams to the handler through `ctx.body_reader`; a bodyless request
     // (END_STREAM on HEADERS) has `rx_eof` preset so the reader returns 0.
-    spawnWorker(conn, st);
+    if (!spawnWorker(conn, st)) return error.ProtocolError;
 }
 
 /// Rejects one stream with `code` while keeping the connection usable.
@@ -3906,8 +4312,10 @@ fn handleTrailingHeaders(conn: *Connection, fh: ParsedHeader, block: []const u8)
     conn.streams_mu.lockUncancelable(conn.io);
     const s = conn.streams.get(fh.sid) orelse {
         var was_early_closed = false;
+        var was_server_reset = false;
         for (&conn.early_closed) |*slot| {
             if (slot.sid == fh.sid) {
+                was_server_reset = slot.server_reset;
                 slot.* = .{};
                 was_early_closed = true;
                 break;
@@ -3918,6 +4326,14 @@ fn handleTrailingHeaders(conn: *Connection, fh: ParsedHeader, block: []const u8)
         // HEADERS. HPACK is already decoded above; close cleanly if END_STREAM
         // and fields are valid, else emit RST_STREAM(PROTOCOL_ERROR) + charge flood.
         if (was_early_closed) {
+            if (was_server_reset) {
+                const now_ns = Io.Timestamp.now(conn.io, .awake).nanoseconds;
+                if (conn.flood.recordControl(now_ns, conn.srv.config)) {
+                    sendGoaway(conn, .enhance_your_calm);
+                    return error.ProtocolError;
+                }
+                return;
+            }
             const code_opt: ?ErrorCode = if (fh.flags & flag_end_stream == 0) .protocol_error else invalid_code;
             if (code_opt) |code| {
                 rstStreamCode(conn, fh.sid, code);
@@ -3973,6 +4389,7 @@ fn handleTrailingHeaders(conn: *Connection, fh: ParsedHeader, block: []const u8)
     s.rx_mu.unlock(conn.io);
     conn.streams_mu.unlock(conn.io);
     conn.noteInboundRx(true);
+    conn.noteStreamProgress();
 }
 
 /// Launches a connection task: prefers the Io backend (Io.Group.concurrent) to let
@@ -4007,6 +4424,10 @@ fn reapExitedFallbackThreads(conn: *Connection) void {
 }
 
 fn spawnFallbackThread(conn: *Connection, comptime f: anytype, args: std.meta.ArgsTuple(@TypeOf(f))) bool {
+    if (!proto2.isThreadedIo(conn.io)) {
+        conn.decrementActiveWorkers();
+        return false;
+    }
     reapExitedFallbackThreads(conn);
     const ft = conn.gpa.create(FallbackThread) catch {
         conn.decrementActiveWorkers();
@@ -4062,14 +4483,25 @@ fn spawnTask(conn: *Connection, comptime f: anytype, args: std.meta.ArgsTuple(@T
 }
 
 /// Registers worker accounting and spawns the per-stream worker task.
-fn spawnWorker(conn: *Connection, st: *H2Stream) void {
-    if (spawnTask(conn, runStream, .{st})) return;
+/// Returns `false` if refusal tripped `recordServerResetFlood` (`GOAWAY` sent).
+fn spawnWorker(conn: *Connection, st: *H2Stream) bool {
+    if (spawnTask(conn, runStream, .{st})) return true;
     // Neither a group task nor a fallback thread could start: reclaim the
     // stream. HEADERS were already decoded and acknowledged, so without an
     // explicit RST the peer waits for a response that will never come.
-    rstStreamCode(conn, st.id, .refused_stream);
-    removeStream(conn, st.id);
+    const sid = st.id;
+    const need_slot = !st.rx_eof;
+    const sw = st.recv_window;
+    rstStreamCode(conn, sid, .refused_stream);
+    conn.streams_mu.lockUncancelable(conn.io);
+    _ = conn.streams.remove(sid);
+    if (need_slot) {
+        conn.recordEarlyClosedLocked(sid, @max(@as(i64, 0), sw), true);
+    }
+    conn.streams_mu.unlock(conn.io);
     conn.recycleStream(st);
+    if (recordServerResetFlood(conn)) return false;
+    return true;
 }
 
 fn buildRequest(arena: std.mem.Allocator, decoded: []const hpack.Header) !types.Request {
@@ -4349,29 +4781,40 @@ fn runStream(st: *H2Stream) void {
         // either case. Skipping the RST when the head is already out leaves the
         // client blocked forever waiting for an END_STREAM that never arrives.
         if (st.reset.load(.acquire) or conn.closing.load(.acquire)) return;
-        if (st.timed_out.load(.acquire)) {
-            if (!res.finished) rstStreamCode(conn, st.id, .cancel);
+        if (st.isDeadlineExpired()) {
+            if (!res.finished) {
+                st.reset.store(true, .release);
+                rstStreamCode(conn, st.id, .cancel);
+            }
             return;
         }
         log.warn("h2 handler error: {t}", .{err});
-        if (!res.finished) rstStreamCode(conn, st.id, .internal_error);
+        if (!res.finished) {
+            st.reset.store(true, .release);
+            rstStreamCode(conn, st.id, .internal_error);
+        }
         return;
     };
     // Normal completion: ensure the response head + END_STREAM are emitted, or
     // RST_STREAM(CANCEL) if the deadline expired without the handler finishing
     // the response itself (e.g. via gRPC DEADLINE_EXCEEDED trailers).
     if (st.reset.load(.acquire) or conn.closing.load(.acquire)) return;
-    if (st.timed_out.load(.acquire)) {
-        if (!res.finished) rstStreamCode(conn, st.id, .cancel);
+    if (st.isDeadlineExpired()) {
+        if (!res.finished) {
+            st.reset.store(true, .release);
+            rstStreamCode(conn, st.id, .cancel);
+        }
         return;
     }
     res.finish() catch |err| {
         if (st.reset.load(.acquire) or conn.closing.load(.acquire) or res.finished) return;
-        if (st.timed_out.load(.acquire)) {
+        if (st.isDeadlineExpired()) {
+            st.reset.store(true, .release);
             rstStreamCode(conn, st.id, .cancel);
             return;
         }
         log.warn("h2 response finish error: {t}", .{err});
+        st.reset.store(true, .release);
         rstStreamCode(conn, st.id, .internal_error);
     };
 }
@@ -4382,10 +4825,13 @@ fn removeCompletedStream(conn: *Connection, st: *H2Stream) bool {
     _ = conn.streams.remove(st.id);
     // After streams.remove, the reader can no longer deliver DATA/trailers to
     // `st`, so `rx_eof` is stable here.
-    if (st.response_finished.load(.acquire) and !st.reset.load(.acquire) and !st.rx_eof) {
-        conn.early_closed[conn.early_closed_pos] = .{ .sid = st.id, .recv_window = st.recv_window };
-        conn.early_closed_pos = (conn.early_closed_pos + 1) % conn.early_closed.len;
-        early_closed = true;
+    if (!st.rx_eof) {
+        if (st.response_finished.load(.acquire) and !st.reset.load(.acquire)) {
+            conn.recordEarlyClosedLocked(st.id, st.recv_window, false);
+            early_closed = true;
+        } else if (st.reset.load(.acquire) and !st.peer_reset.load(.acquire)) {
+            conn.recordEarlyClosedLocked(st.id, @max(@as(i64, 0), st.recv_window), true);
+        }
     }
     conn.streams_mu.unlock(conn.io);
     return early_closed;
@@ -12583,7 +13029,8 @@ test "RFC 9113 §5.1.1: HEADERS on never-opened smaller stream ID is GOAWAY(PROT
             sid += 4;
         }
         try testing.expectEqual(conn.opened_ranges.len, conn.opened_range_count);
-        try testing.expect(!conn.wasStreamOpened(1)); // evicted oldest slot
+        try testing.expect(conn.opened_evicted_hi >= 11);
+        try testing.expect(conn.wasStreamOpened(1)); // below opened_evicted_hi after ring eviction
         try testing.expect(conn.wasStreamOpened(sid - 4));
         try testing.expect(!conn.wasStreamOpened(sid - 6));
 
@@ -13869,4 +14316,475 @@ test "Issues #66 & #69: server SETTINGS single-pass coalescing, ReadDeadline mid
         try testing.expectEqual(@as(u32, 0), conn.fallback_live.load(.acquire));
         try testing.expectEqual(@as(usize, 0), conn.fallback_threads.items.len);
     }
+}
+
+test "Server P1-2: spawnFallbackThread rejects non-Threaded Io" {
+    {
+        var non_threaded_vt = testing.io.vtable.*;
+        const non_threaded_io: Io = .{
+            .userdata = testing.io.userdata,
+            .vtable = &non_threaded_vt,
+        };
+        try testing.expect(!proto2.isThreadedIo(non_threaded_io));
+
+        const Dummy = struct {
+            fn work() void {}
+        };
+        var wire_buf: [64]u8 = undefined;
+        var fixed_w = Io.Writer.fixed(&wire_buf);
+        var srv: Server = .{ .io = non_threaded_io, .gpa = testing.allocator, .handler = h2TestHandler };
+        var conn: Connection = .{
+            .srv = &srv,
+            .gpa = testing.allocator,
+            .io = non_threaded_io,
+            .cw = .{ .io = non_threaded_io, .w = &fixed_w, .gpa = testing.allocator },
+            .decoder = hpack.Decoder.init(testing.allocator, 4096),
+        };
+        defer conn.deinit();
+        conn.active_workers = 1;
+        try testing.expect(!spawnFallbackThread(&conn, Dummy.work, .{}));
+        try testing.expectEqual(@as(u32, 0), conn.active_workers);
+        try testing.expectEqual(@as(u32, 0), conn.fallback_live.load(.acquire));
+    }
+}
+
+test "Server P1-4: half-closed (local) WINDOW_UPDATE ignores huge incr and caps floods" {
+    {
+        const HalfClosedState = struct {
+            head_sent: Io.Event = .unset,
+            release: Io.Event = .unset,
+            fn handle(ctx: *types.Context) anyerror!void {
+                const st: *@This() = @ptrCast(@alignCast(ctx.userdata.?));
+                try ctx.res.send(200, "text/plain", "done");
+                st.head_sent.set(testing.io);
+                st.release.waitUncancelable(testing.io);
+            }
+        };
+        var st: HalfClosedState = .{};
+        const fds = try newSocketPair();
+        errdefer _ = c.close(fds[1]);
+        var srv: Server = .{
+            .io = testing.io,
+            .gpa = testing.allocator,
+            .handler = HalfClosedState.handle,
+            .userdata = &st,
+            .config = .{ .max_control_frames_per_window = 4, .control_frame_window_ms = 10_000 },
+        };
+        var joined = false;
+        const th = try std.Thread.spawn(.{}, serveRawH2OnFd, .{ &srv, fds[0] });
+        defer {
+            st.release.set(testing.io);
+            if (!joined) th.join();
+        }
+        defer _ = c.close(fds[1]);
+
+        var rbuf: [4096]u8 = undefined;
+        var wbuf: [4096]u8 = undefined;
+        var reader = peerStream(fds[1]).reader(testing.io, &rbuf);
+        var writer = peerStream(fds[1]).writer(testing.io, &wbuf);
+        try rawHandshake(&reader.interface, &writer.interface);
+
+        // Open stream 1 WITHOUT END_STREAM -> handler sends full END_STREAM response (`close_flag_tx` set)
+        // while staying parked before returning so stream 1 remains in `half-closed (local)`.
+        try writeFrame(&writer.interface, .headers, flag_end_headers, 1, &trailers_req_block);
+        while (true) {
+            var f = try readFrameAlloc(testing.allocator, &reader.interface);
+            const es = f.header.sid == 1 and (f.header.flags & flag_end_stream) != 0;
+            f.deinit(testing.allocator);
+            if (es) break;
+        }
+        st.head_sent.waitUncancelable(testing.io);
+
+        var wu_max: [4]u8 = undefined;
+        std.mem.writeInt(u32, &wu_max, 0x7fff_ffff, .big);
+        try writeFrame(&writer.interface, .window_update, 0, 1, &wu_max);
+        const ping_p: [8]u8 = @splat(0x31);
+        try writeFrame(&writer.interface, .ping, 0, 0, &ping_p);
+        while (true) {
+            var f = try readFrameAlloc(testing.allocator, &reader.interface);
+            defer f.deinit(testing.allocator);
+            try testing.expect(f.header.ftype != .rst_stream);
+            if (f.header.ftype == .ping and (f.header.flags & flag_ack) != 0) break;
+        }
+
+        // Flooding 5 more non-small WINDOW_UPDATEs on the half-closed(local) stream trips ENHANCE_YOUR_CALM.
+        var wu4k: [4]u8 = undefined;
+        std.mem.writeInt(u32, &wu4k, 4096, .big);
+        for (0..5) |_| writeFrame(&writer.interface, .window_update, 0, 1, &wu4k) catch break;
+        var ga = try readFrameOfType(testing.allocator, &reader.interface, .goaway);
+        defer ga.deinit(testing.allocator);
+        try testing.expectEqual(@backingInt(ErrorCode.enhance_your_calm), std.mem.readInt(u32, ga.payload[4..8], .big));
+        st.release.set(testing.io);
+        th.join();
+        joined = true;
+    }
+}
+
+test "Server P1-5: server-reset EarlyClosedSlot absorbs pipelined DATA within recv_window" {
+    {
+        const fds = try newSocketPair();
+        errdefer _ = c.close(fds[1]);
+        var srv: Server = .{
+            .io = testing.io,
+            .gpa = testing.allocator,
+            .handler = h2TestHandler,
+            .config = .{ .max_control_frames_per_window = 4, .control_frame_window_ms = 10_000 },
+        };
+        var joined = false;
+        const th = try std.Thread.spawn(.{}, serveRawH2OnFd, .{ &srv, fds[0] });
+        defer {
+            srv.requestStop();
+            if (!joined) th.join();
+        }
+        defer _ = c.close(fds[1]);
+
+        var rbuf: [4096]u8 = undefined;
+        var wbuf: [4096]u8 = undefined;
+        var reader = peerStream(fds[1]).reader(testing.io, &rbuf);
+        var writer = peerStream(fds[1]).writer(testing.io, &wbuf);
+        try rawHandshake(&reader.interface, &writer.interface);
+
+        // Stream 1: BadRequest (missing :path/:scheme, only `:method: GET` = 0x82, NO END_STREAM)
+        // triggers 1 RST_STREAM(PROTOCOL_ERROR) + `server_reset = true` EarlyClosedSlot.
+        const bad_hdr = [_]u8{0x82};
+        try writeFrame(&writer.interface, .headers, flag_end_headers, 1, &bad_hdr);
+        // Pipeline 6 valid in-flight DATA frames (> max_control_frames_per_window = 4).
+        for (0..5) |_| try writeFrame(&writer.interface, .data, 0, 1, "inflight!!");
+        try writeFrame(&writer.interface, .data, flag_end_stream, 1, "final!");
+        // Follow with valid stream 3 to prove connection survived and only 1 RST_STREAM(1) arrived.
+        try writeFrame(&writer.interface, .headers, flag_end_headers | flag_end_stream, 3, &trailers_req_block);
+
+        var rst1_count: usize = 0;
+        var s3_done = false;
+        while (!s3_done) {
+            var f = try readFrameAlloc(testing.allocator, &reader.interface);
+            defer f.deinit(testing.allocator);
+            try testing.expect(f.header.ftype != .goaway);
+            if (f.header.ftype == .rst_stream and f.header.sid == 1) rst1_count += 1;
+            if (f.header.sid == 3 and (f.header.flags & flag_end_stream) != 0) s3_done = true;
+        }
+        try testing.expectEqual(@as(usize, 1), rst1_count);
+        srv.requestStop();
+        th.join();
+        joined = true;
+    }
+}
+
+test "Server P1-6: readIdleHeaderTransport wakes promptly on stop mid-header" {
+    {
+        const PartialHdrRunner = struct {
+            fn run(s: *Server, fd: std.posix.fd_t, pr_out: *std.atomic.Value(?*PollDeadlineReader), ready: *Io.Event) void {
+                defer _ = c.close(fd);
+                var rbuf: [4096]u8 = undefined;
+                var wbuf: [4096]u8 = undefined;
+                var pr = PollDeadlineReader.init(s.io, fd, &rbuf, true) catch return;
+                defer pr.deinit();
+                pr_out.store(&pr, .release);
+                ready.set(s.io);
+                var sw = peerStream(fd).writer(s.io, &wbuf);
+                serveConnWithOptions(s, &pr.interface, &sw.interface, .{
+                    .scheme = "https",
+                    .read_deadline = pr.hooks(10_000),
+                    .write_timeout_ms = 0,
+                });
+            }
+        };
+        var pr_ptr: std.atomic.Value(?*PollDeadlineReader) = .init(null);
+        var ready: Io.Event = .unset;
+        var srv: Server = .{
+            .io = testing.io,
+            .gpa = testing.allocator,
+            .handler = h2TestHandler,
+            .config = .{ .head_timeout_ms = 5_000, .idle_timeout_ms = 5_000, .drain_timeout_ms = 120 },
+        };
+        const fds = try newSocketPair();
+        var joined = false;
+        const th = try std.Thread.spawn(.{}, PartialHdrRunner.run, .{ &srv, fds[0], &pr_ptr, &ready });
+        defer if (!joined) {
+            srv.requestStop();
+            th.join();
+        };
+        defer _ = c.close(fds[1]);
+
+        var rbuf: [4096]u8 = undefined;
+        var wbuf: [4096]u8 = undefined;
+        var r = peerStream(fds[1]).reader(testing.io, &rbuf);
+        var w = peerStream(fds[1]).writer(testing.io, &wbuf);
+        try rawHandshake(&r.interface, &w.interface);
+
+        try writeFrame(&w.interface, .headers, flag_end_headers | flag_end_stream, 1, &trailers_req_block);
+        while (true) {
+            var f = try readFrameAlloc(testing.allocator, &r.interface);
+            const es = f.header.sid == 1 and (f.header.flags & flag_end_stream) != 0;
+            f.deinit(testing.allocator);
+            if (es) break;
+        }
+
+        ready.waitUncancelable(testing.io);
+        const pr = pr_ptr.load(.acquire).?;
+        const before_b = pr.bytes_read.load(.acquire);
+        try w.interface.writeAll(&[_]u8{ 0x00, 0x00, 0x10 }); // 3 of 9 frame header bytes
+        try w.interface.flush();
+        while (pr.bytes_read.load(.acquire) < before_b + 3 or !pr.in_poll.load(.acquire)) {
+            Io.sleep(testing.io, .{ .nanoseconds = 2 * std.time.ns_per_ms }, .awake) catch {};
+        }
+
+        const t0 = Io.Timestamp.now(testing.io, .awake).nanoseconds;
+        srv.requestStop();
+        var ga = try readFrameOfType(testing.allocator, &r.interface, .goaway);
+        defer ga.deinit(testing.allocator);
+        try testing.expectEqual(@backingInt(ErrorCode.no_error), std.mem.readInt(u32, ga.payload[4..8], .big));
+        th.join();
+        joined = true;
+        const elapsed_ms = @divTrunc(Io.Timestamp.now(testing.io, .awake).nanoseconds - t0, std.time.ns_per_ms);
+        try testing.expect(elapsed_ms < 1_500);
+    }
+}
+
+test "Server P2-2: 0.5-RTT max_decoder_table_size = 0 allows pre-ACK dynamic entries then enforces 0" {
+    {
+        const fds = try newSocketPair();
+        errdefer _ = c.close(fds[1]);
+        var srv: Server = .{
+            .io = testing.io,
+            .gpa = testing.allocator,
+            .handler = h2TestHandler,
+            .config = .{ .max_decoder_table_size = 0 },
+        };
+        const th = try std.Thread.spawn(.{}, serveRawH2OnFd, .{ &srv, fds[0] });
+        defer th.join();
+        defer _ = c.close(fds[1]);
+
+        var rbuf: [4096]u8 = undefined;
+        var wbuf: [4096]u8 = undefined;
+        var r = peerStream(fds[1]).reader(testing.io, &rbuf);
+        var w = peerStream(fds[1]).writer(testing.io, &wbuf);
+        try w.interface.writeAll(preface);
+        try w.interface.flush();
+        var srv_s = try readFrameOfType(testing.allocator, &r.interface, .settings);
+        srv_s.deinit(testing.allocator);
+        try writeFrame(&w.interface, .settings, 0, 0, "");
+        // Pipeline streams 1 & 3 using 4096 default dynamic table BEFORE ACKing server's SETTINGS(0).
+        var enc = hpack.EncoderContext.initWithMaxSize(4096);
+        defer enc.deinit(testing.allocator);
+        var blk1: std.ArrayList(u8) = .empty;
+        defer blk1.deinit(testing.allocator);
+        try enc.encodeRequest(testing.allocator, &blk1, "GET", "https", "/r1", "a.test", &.{
+            .{ .name = "x-custom-rtt", .value = "zero-point-five" },
+        });
+        try writeFrame(&w.interface, .headers, flag_end_headers | flag_end_stream, 1, blk1.items);
+
+        var blk3: std.ArrayList(u8) = .empty;
+        defer blk3.deinit(testing.allocator);
+        try enc.encodeRequest(testing.allocator, &blk3, "GET", "https", "/r3", "a.test", &.{
+            .{ .name = "x-custom-rtt", .value = "zero-point-five" },
+        });
+        try writeFrame(&w.interface, .headers, flag_end_headers | flag_end_stream, 3, blk3.items);
+
+        var done_1 = false;
+        var done_3 = false;
+        while (!done_1 or !done_3) {
+            var f = try readFrameAlloc(testing.allocator, &r.interface);
+            if ((f.header.flags & flag_end_stream) != 0) {
+                if (f.header.sid == 1) done_1 = true;
+                if (f.header.sid == 3) done_3 = true;
+            }
+            f.deinit(testing.allocator);
+        }
+
+        // Now ACK server's SETTINGS(max_header_table_size=0), locking max_table_size = 0.
+        try writeFrame(&w.interface, .settings, flag_ack, 0, "");
+        // Emit TSU for size 32 (0x3f, 0x01) + static GET -> must fail with COMPRESSION_ERROR.
+        const bad_tsu = [_]u8{ 0x3f, 0x01, 0x82, 0x86, 0x84, 0x81 };
+        try writeFrame(&w.interface, .headers, flag_end_headers | flag_end_stream, 5, &bad_tsu);
+        var ga = try readFrameOfType(testing.allocator, &r.interface, .goaway);
+        defer ga.deinit(testing.allocator);
+        try testing.expectEqual(@backingInt(ErrorCode.compression_error), std.mem.readInt(u32, ga.payload[4..8], .big));
+    }
+}
+
+test "Server P2-3 & P3-2: immediate expired deadline, fallback sendHead cork clear, CL validation" {
+    {
+        const DeadlineState = struct {
+            checked: std.atomic.Value(bool) = .init(false),
+            fn handle(ctx: *types.Context) anyerror!void {
+                const state: *@This() = @ptrCast(@alignCast(ctx.userdata.?));
+                const past = Io.Timestamp{ .nanoseconds = Io.Timestamp.now(testing.io, .awake).nanoseconds - 1_000_000 };
+                ctx.setDeadline(past);
+                // Cork pre-loaded body + 18 KiB hits send() fallback -> ensureHead returns
+                // DeadlineExceeded without sending :status 200 and clears cork_buf cleanly.
+                ctx.res.corked = true;
+                try ctx.res.write("pre");
+                var big: [18 * 1024]u8 = undefined;
+                @memset(&big, 'b');
+                try testing.expectError(error.DeadlineExceeded, ctx.res.send(200, "text/plain", &big));
+                try testing.expect(!ctx.res.head_sent);
+                try testing.expectEqual(@as(usize, 0), ctx.res.cork_buf.items.len);
+                try testing.expectError(error.InvalidHeader, ctx.res.header("content-length", "not-a-num"));
+                state.checked.store(true, .release);
+                try ctx.res.send(504, "text/plain", "");
+            }
+        };
+        var ds: DeadlineState = .{};
+        const fds = try newSocketPair();
+        errdefer _ = c.close(fds[1]);
+        var srv: Server = .{ .io = testing.io, .gpa = testing.allocator, .handler = DeadlineState.handle, .userdata = &ds };
+        var joined = false;
+        const th = try std.Thread.spawn(.{}, serveRawH2OnFd, .{ &srv, fds[0] });
+        defer {
+            srv.requestStop();
+            if (!joined) th.join();
+        }
+        defer _ = c.close(fds[1]);
+
+        var rbuf: [4096]u8 = undefined;
+        var wbuf: [4096]u8 = undefined;
+        var r = peerStream(fds[1]).reader(testing.io, &rbuf);
+        var w = peerStream(fds[1]).writer(testing.io, &wbuf);
+        try rawHandshake(&r.interface, &w.interface);
+
+        // Stream 1: P2-3 pre-head DeadlineExceeded + 504 recovery.
+        try writeFrame(&w.interface, .headers, flag_end_headers | flag_end_stream, 1, &trailers_req_block);
+        var body1: std.ArrayList(u8) = .empty;
+        defer body1.deinit(testing.allocator);
+        var status1: []const u8 = "";
+        var dec = hpack.Decoder.init(testing.allocator, 4096);
+        defer dec.deinit();
+        var dec_arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer dec_arena.deinit();
+        while (true) {
+            var f = try readFrameAlloc(testing.allocator, &r.interface);
+            defer f.deinit(testing.allocator);
+            if (f.header.sid == 1 and f.header.ftype == .headers) {
+                const hs = try dec.decode(dec_arena.allocator(), f.payload);
+                for (hs) |h| {
+                    if (std.mem.eql(u8, h.name, ":status")) status1 = h.value;
+                }
+            } else if (f.header.sid == 1 and f.header.ftype == .data) {
+                try body1.appendSlice(testing.allocator, f.payload);
+            }
+            if (f.header.sid == 1 and (f.header.flags & flag_end_stream) != 0) break;
+        }
+        try testing.expect(ds.checked.load(.acquire));
+        try testing.expectEqualStrings("504", status1);
+        try testing.expectEqual(@as(usize, 0), body1.items.len);
+
+        srv.requestStop();
+        th.join();
+        joined = true;
+
+        // ContentLengthMismatch unit test against H2Sink directly when written bytes < declared CL.
+        const ClMismatch = struct {
+            fn handle(ctx: *types.Context) anyerror!void {
+                try ctx.res.header("content-length", "10");
+                try ctx.res.write("hi");
+                try ctx.res.flush();
+                try testing.expectError(error.ContentLengthMismatch, ctx.res.finish());
+            }
+        };
+        const fds2 = try newSocketPair();
+        errdefer _ = c.close(fds2[1]);
+        var srv2: Server = .{ .io = testing.io, .gpa = testing.allocator, .handler = ClMismatch.handle };
+        const th2 = try std.Thread.spawn(.{}, serveRawH2OnFd, .{ &srv2, fds2[0] });
+        defer {
+            srv2.requestStop();
+            th2.join();
+        }
+        defer _ = c.close(fds2[1]);
+        var r2 = peerStream(fds2[1]).reader(testing.io, &rbuf);
+        var w2 = peerStream(fds2[1]).writer(testing.io, &wbuf);
+        try rawHandshake(&r2.interface, &w2.interface);
+        try writeFrame(&w2.interface, .headers, flag_end_headers | flag_end_stream, 1, &trailers_req_block);
+        var rst = try readFrameOfType(testing.allocator, &r2.interface, .rst_stream);
+        defer rst.deinit(testing.allocator);
+        try testing.expectEqual(@as(u31, 1), rst.header.sid);
+    }
+}
+
+test "Server P2-5: wire eviction past 64 disjoint ranges keeps late HEADERS stream-scoped" {
+    {
+        const fds = try newSocketPair();
+        errdefer _ = c.close(fds[1]);
+        var srv: Server = .{ .io = testing.io, .gpa = testing.allocator, .handler = h2TestHandler };
+        var joined = false;
+        const th = try std.Thread.spawn(.{}, serveRawH2OnFd, .{ &srv, fds[0] });
+        defer {
+            srv.requestStop();
+            if (!joined) th.join();
+        }
+        defer _ = c.close(fds[1]);
+
+        var rbuf: [4096]u8 = undefined;
+        var wbuf: [4096]u8 = undefined;
+        var r = peerStream(fds[1]).reader(testing.io, &rbuf);
+        var w = peerStream(fds[1]).writer(testing.io, &wbuf);
+        try rawHandshake(&r.interface, &w.interface);
+
+        var sid: u31 = 1;
+        for (0..68) |_| {
+            try writeFrame(&w.interface, .headers, flag_end_headers | flag_end_stream, sid, &trailers_req_block);
+            while (true) {
+                var f = try readFrameAlloc(testing.allocator, &r.interface);
+                const es = f.header.sid == sid and (f.header.flags & flag_end_stream) != 0;
+                f.deinit(testing.allocator);
+                if (es) break;
+            }
+            sid += 4;
+        }
+        // Stream 1 was evicted from the 64-slot ring; late HEADERS on 1 must RST_STREAM(STREAM_CLOSED).
+        try writeFrame(&w.interface, .headers, flag_end_headers | flag_end_stream, 1, &trailers_req_block);
+        var rst = try readFrameOfType(testing.allocator, &r.interface, .rst_stream);
+        defer rst.deinit(testing.allocator);
+        try testing.expectEqual(@as(u31, 1), rst.header.sid);
+        try testing.expectEqual(@backingInt(ErrorCode.stream_closed), std.mem.readInt(u32, rst.payload[0..4], .big));
+
+        // Connection stays alive to serve stream `sid`.
+        try writeFrame(&w.interface, .headers, flag_end_headers | flag_end_stream, sid, &trailers_req_block);
+        while (true) {
+            var f = try readFrameAlloc(testing.allocator, &r.interface);
+            defer f.deinit(testing.allocator);
+            try testing.expect(f.header.ftype != .goaway);
+            if (f.header.sid == sid and (f.header.flags & flag_end_stream) != 0) break;
+        }
+        srv.requestStop();
+        th.join();
+        joined = true;
+    }
+}
+
+test "Server R1-M2: nextDrainDeadlineNsLocked caps peer-wait extension from concurrent stream progress" {
+    var wire_buf: [64]u8 = undefined;
+    var fixed_w = Io.Writer.fixed(&wire_buf);
+    var srv: Server = .{
+        .io = testing.io,
+        .gpa = testing.allocator,
+        .handler = h2TestHandler,
+        .config = .{ .head_timeout_ms = 100, .idle_timeout_ms = 100, .drain_timeout_ms = 0 },
+    };
+    var conn: Connection = .{
+        .srv = &srv,
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .cw = .{ .io = testing.io, .w = &fixed_w, .gpa = testing.allocator },
+        .decoder = hpack.Decoder.init(testing.allocator, 4096),
+    };
+    defer conn.deinit();
+
+    const ms = std.time.ns_per_ms;
+    const t0: i96 = 1_000 * ms;
+    conn.drain_started_ns = t0;
+    conn.peer_waiters = 1;
+    conn.peer_wait_since_ns = t0;
+
+    // 1. No stream progress since anchor -> exact 1x peerWaitBoundMs (t0 + 100ms).
+    conn.last_stream_progress_ns.store(@intCast(t0 - 50 * ms), .release);
+    try testing.expectEqual(@as(?i96, t0 + 100 * ms), nextDrainDeadlineNsLocked(&conn));
+
+    // 2. Concurrent active stream progress within cap extends deadline smoothly (t0 + 150ms + 100ms).
+    conn.last_stream_progress_ns.store(@intCast(t0 + 150 * ms), .release);
+    try testing.expectEqual(@as(?i96, t0 + 250 * ms), nextDrainDeadlineNsLocked(&conn));
+
+    // 3. Indefinite concurrent stream progress is strictly capped at 4x peerWaitBoundMs (t0 + 400ms).
+    conn.last_stream_progress_ns.store(@intCast(t0 + 10_000 * ms), .release);
+    try testing.expectEqual(@as(?i96, t0 + 400 * ms), nextDrainDeadlineNsLocked(&conn));
 }
