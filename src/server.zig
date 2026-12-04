@@ -2567,6 +2567,8 @@ fn peerWaitBoundMs(cfg: Config) u64 {
     return if (cfg.head_timeout_ms > 0) cfg.head_timeout_ms else cfg.idle_timeout_ms;
 }
 
+const max_peer_wait_progress_multiplier: i96 = 4;
+
 /// Caller holds `conn.workers_mu`. Returns the earliest anchored deadline (ns,
 /// `.awake`) at which the drain read loop must stop and flip `closing`, or null
 /// when no deadline is currently active.
@@ -2581,11 +2583,12 @@ fn nextDrainDeadlineNsLocked(conn: *const Connection) ?i96 {
     if (conn.peer_waiters > 0) {
         const peer_ms = peerWaitBoundMs(cfg);
         if (peer_ms > 0) {
+            const peer_ns: i96 = @as(i96, peer_ms) * std.time.ns_per_ms;
             const since = conn.peer_wait_since_ns.?;
+            const anchor = if (conn.drain_started_ns) |ds| @max(since, ds) else since;
             const prog: i96 = @intCast(conn.last_stream_progress_ns.load(.acquire));
-            var base = @max(since, prog);
-            if (conn.drain_started_ns) |ds| base = @max(base, ds);
-            const dl = base + @as(i96, peer_ms) * std.time.ns_per_ms;
+            const base = @max(anchor, prog);
+            const dl = @min(base + peer_ns, anchor + peer_ns * max_peer_wait_progress_multiplier);
             earliest = if (earliest) |e| @min(e, dl) else dl;
         }
     }
@@ -14747,4 +14750,41 @@ test "Server P2-5: wire eviction past 64 disjoint ranges keeps late HEADERS stre
         th.join();
         joined = true;
     }
+}
+
+test "Server R1-M2: nextDrainDeadlineNsLocked caps peer-wait extension from concurrent stream progress" {
+    var wire_buf: [64]u8 = undefined;
+    var fixed_w = Io.Writer.fixed(&wire_buf);
+    var srv: Server = .{
+        .io = testing.io,
+        .gpa = testing.allocator,
+        .handler = h2TestHandler,
+        .config = .{ .head_timeout_ms = 100, .idle_timeout_ms = 100, .drain_timeout_ms = 0 },
+    };
+    var conn: Connection = .{
+        .srv = &srv,
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .cw = .{ .io = testing.io, .w = &fixed_w, .gpa = testing.allocator },
+        .decoder = hpack.Decoder.init(testing.allocator, 4096),
+    };
+    defer conn.deinit();
+
+    const ms = std.time.ns_per_ms;
+    const t0: i96 = 1_000 * ms;
+    conn.drain_started_ns = t0;
+    conn.peer_waiters = 1;
+    conn.peer_wait_since_ns = t0;
+
+    // 1. No stream progress since anchor -> exact 1x peerWaitBoundMs (t0 + 100ms).
+    conn.last_stream_progress_ns.store(@intCast(t0 - 50 * ms), .release);
+    try testing.expectEqual(@as(?i96, t0 + 100 * ms), nextDrainDeadlineNsLocked(&conn));
+
+    // 2. Concurrent active stream progress within cap extends deadline smoothly (t0 + 150ms + 100ms).
+    conn.last_stream_progress_ns.store(@intCast(t0 + 150 * ms), .release);
+    try testing.expectEqual(@as(?i96, t0 + 250 * ms), nextDrainDeadlineNsLocked(&conn));
+
+    // 3. Indefinite concurrent stream progress is strictly capped at 4x peerWaitBoundMs (t0 + 400ms).
+    conn.last_stream_progress_ns.store(@intCast(t0 + 10_000 * ms), .release);
+    try testing.expectEqual(@as(?i96, t0 + 400 * ms), nextDrainDeadlineNsLocked(&conn));
 }

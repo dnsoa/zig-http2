@@ -376,6 +376,7 @@ pub fn validateInboundFrameHeader(fh: ParsedHeader) ?ErrorCode {
 pub fn validateInboundFrame(fh: ParsedHeader, payload: []const u8) ?ErrorCode {
     if (validateInboundFrameHeader(fh)) |code| return code;
     if (fh.ftype == .priority_update) {
+        if (payload.len < 4) return .frame_size_error;
         const elem_id = std.mem.readInt(u32, payload[0..4], .big) & 0x7fff_ffff;
         if (elem_id == 0) return .protocol_error;
     }
@@ -1397,4 +1398,7 @@ test "readSome drains .stream-only buffered readers and fails fast on zero progr
     try testing.expectEqual(@as(usize, 12), sr.interface.bufferedLen());
     try testing.expect(isThreadedIo(testing.io));
     try testing.expect(validateInboundFrameHeader(.{ .length = 100, .ftype = .ping, .flags = 0, .sid = 0 }) == .frame_size_error);
+    // Fuzz-safety: `validateInboundFrame` must not panic when `fh.length >= 4` but `payload.len < 4`.
+    const short_prio_hdr = parseHeader(&[_]u8{ 0x00, 0x00, 0x04, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00 });
+    try testing.expectEqual(@as(?ErrorCode, .frame_size_error), validateInboundFrame(short_prio_hdr, &.{}));
 }
