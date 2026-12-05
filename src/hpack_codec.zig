@@ -445,7 +445,7 @@ pub const DynamicTable = struct {
         };
 
         var new_storage_opt: ?[]u8 = if (!fits_current_storage) blk: {
-            var cap: usize = if (self.storage.len == 0) 512 else self.storage.len;
+            var cap: usize = if (self.storage.len == 0) 256 else self.storage.len;
             const min_cap = @min(full_storage, @max(needed_str_bytes *| 2, str_len));
             while (cap < min_cap or cap <= self.storage.len) {
                 if (cap >= full_storage / 2) {

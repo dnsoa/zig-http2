@@ -66,13 +66,17 @@ const DecodeBump = struct {
     hint_cap: usize = 0,
     is_arena: bool = false,
 
-    fn init(arena: std.mem.Allocator, block_len: usize) DecodeBump {
+    fn init(arena: std.mem.Allocator, block_len: usize, include_headers_slice: bool) DecodeBump {
         if (!isArenaAllocator(arena) or block_len == 0) {
             return .{ .arena = arena };
         }
+        const hint_cap: usize = if (include_headers_slice)
+            @min(@as(usize, 2048), @max(@as(usize, 384), block_len *| 4 + 384))
+        else
+            @min(@as(usize, 1024), @max(@as(usize, 96), block_len *| 4));
         return .{
             .arena = arena,
-            .hint_cap = @min(@as(usize, 4096), @max(@as(usize, 1024), block_len *| 4)),
+            .hint_cap = hint_cap,
             .is_arena = true,
         };
     }
@@ -241,7 +245,7 @@ pub const Decoder = struct {
     pub fn decode(self: *Decoder, arena: std.mem.Allocator, block: []const u8) Error![]Header {
         var inline_hdrs: [32]Header = undefined;
         var out: std.ArrayList(Header) = .empty;
-        var bump = DecodeBump.init(arena, block.len);
+        var bump = DecodeBump.init(arena, block.len, true);
         const inline_len = self.decodeIntoBuffers(&bump, block, &inline_hdrs, &out) catch |err| {
             const items = if (out.items.len > 0) out.items else inline_hdrs[0..0];
             for (items) |h| {
@@ -284,7 +288,7 @@ pub const Decoder = struct {
         scratch: *[32]Header,
         overflow: *std.ArrayList(Header),
     ) Error![]const Header {
-        var bump = DecodeBump.init(arena, block.len);
+        var bump = DecodeBump.init(arena, block.len, false);
         const inline_len = self.decodeIntoBuffers(&bump, block, scratch, overflow) catch |err| {
             for (overflow.items) |h| {
                 bump.freeIfStandalone(h.name);

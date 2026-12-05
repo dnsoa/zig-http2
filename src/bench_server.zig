@@ -358,7 +358,7 @@ pub fn main(init: std.process.Init) !void {
             .max_frame_size = max_frame,
             .initial_window_size = 1 << 20,
             .connection_window_size = 8 << 20,
-            .stream_pool_cap = 16,
+            .stream_pool_cap = 8,
         },
     };
 
@@ -367,7 +367,7 @@ pub fn main(init: std.process.Init) !void {
             error.Canceled => break,
             else => continue,
         };
-        if (std.Thread.spawn(.{}, serveStream, .{ &srv, stream, use_poll })) |th| {
+        if (std.Thread.spawn(.{ .stack_size = 256 * 1024 }, serveStream, .{ &srv, stream, use_poll })) |th| {
             th.detach();
         } else |_| {
             stream.close(io);

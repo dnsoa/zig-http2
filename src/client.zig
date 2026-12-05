@@ -61,11 +61,11 @@ pub const Event = union(enum) {
     goaway,
 };
 
-const max_pooled_hdr_slab_bytes: usize = 4 * 1024;
+const max_pooled_hdr_slab_bytes: usize = 512;
 
 /// Contiguous single-slab header block queued on a `Stream`: both the `[]Header`
 /// array and all non-static name/value bytes reside in `slab` (reusing `Stream.hdr_slab`
-/// on pooled streams when `<= 4 KiB`; static-table strings stay zero-copy).
+/// on pooled streams when `<= 512 B`; static-table strings stay zero-copy).
 const QueuedHeaders = struct {
     headers: []const Header,
     slab: []align(@alignOf(Header)) u8 = &.{},
@@ -318,9 +318,9 @@ pub const Stream = struct {
     fn packHeadersLocked(self: *Stream, gpa: std.mem.Allocator, decoded: []const Header) !QueuedHeaders {
         if (decoded.len == 0) return .{ .headers = &.{} };
         const sz = try measureQueuedHeaders(decoded);
-        if (!self.hdr_slab_in_use and sz.total_bytes <= max_pooled_hdr_slab_bytes) {
+        if (!self.hdr_slab_in_use and self.client.cfg.stream_pool_cap > 0 and sz.total_bytes <= max_pooled_hdr_slab_bytes) {
             if (self.hdr_slab.len < sz.total_bytes) {
-                const cap = @min(max_pooled_hdr_slab_bytes, @max(sz.total_bytes, 512));
+                const cap = @min(max_pooled_hdr_slab_bytes, @max(sz.total_bytes, 160));
                 const new_slab = try gpa.alignedAlloc(u8, .of(Header), cap);
                 if (self.hdr_slab.len > 0) gpa.free(self.hdr_slab);
                 self.hdr_slab = new_slab;
@@ -2657,7 +2657,7 @@ pub const Client = struct {
                     self.hdr_decode_arena = std.heap.ArenaAllocator.init(self.gpa);
                 }
                 const has_bg_reader = self.reader_thread != null or self.reader_group_started.load(.acquire);
-                defer _ = self.hdr_decode_arena.?.reset(if (has_bg_reader) .{ .retain_with_limit = 8 * 1024 } else .free_all);
+                defer _ = self.hdr_decode_arena.?.reset(if (has_bg_reader) .{ .retain_with_limit = 1024 } else .free_all);
 
                 var hdr_scratch: [32]Header = undefined;
                 var hdr_overflow: std.ArrayList(Header) = .empty;
