@@ -595,6 +595,11 @@ pub const Context = struct {
 
 pub const Handler = *const fn (ctx: *Context) anyerror!void;
 
+/// Non-blocking reader-thread handler invoked for bodyless requests (`!ctx.has_body`).
+/// Return `true` when the response was handled inline, or `false` (before sending
+/// headers) to hand the decoded request off to `Server.handler` on the worker pool.
+pub const InlineHandler = *const fn (ctx: *Context) anyerror!bool;
+
 test "Context.setDeadlineIn handles u64 values above maxInt(i64) without panicking (#23)" {
     const Capture = struct {
         seen: ?std.Io.Timestamp = null,

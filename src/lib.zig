@@ -50,6 +50,7 @@ pub const Sink = types.Sink;
 pub const Context = types.Context;
 pub const BodyReader = types.BodyReader;
 pub const Handler = types.Handler;
+pub const InlineHandler = types.InlineHandler;
 
 pub const Server = server_mod.Server;
 pub const Config = server_mod.Config;
@@ -84,6 +85,7 @@ test "Stream re-export names the client stream type" {
     // re-export must be exactly the type openStream hands out.
     if (Stream != client_mod.Stream) @compileError("h2.Stream must be the client stream type");
     if (HeaderValueIterator != types.HeaderValueIterator) @compileError("h2.HeaderValueIterator must be types.HeaderValueIterator");
+    if (InlineHandler != types.InlineHandler) @compileError("h2.InlineHandler must be types.InlineHandler");
     if (ConnOptions != server_mod.ConnOptions) @compileError("h2.ConnOptions must be server_mod.ConnOptions");
     if (ReadDeadline != server_mod.ReadDeadline) @compileError("h2.ReadDeadline must be server_mod.ReadDeadline");
     _ = serveConnWithOptions;
@@ -982,4 +984,98 @@ test "Server and Client operate end-to-end over .stream-only Io.Reader (defaultR
         out_n += n;
     }
     try testing.expectEqualStrings("hello-tls-adapter", out[0..out_n]);
+}
+
+test "high-rate small (<1KiB) GET/POST streams do not self-trigger small WINDOW_UPDATE ENHANCE_YOUR_CALM" {
+    const std = @import("std");
+    const testing = std.testing;
+    const Io = std.Io;
+
+    const Helper = struct {
+        fn handle(ctx: *Context) anyerror!void {
+            var buf: [128]u8 = undefined;
+            var got: usize = 0;
+            if (ctx.body_reader) |br| {
+                while (got < buf.len) {
+                    const n = try br.read(buf[got..]);
+                    if (n == 0) break;
+                    got += n;
+                }
+            }
+            try ctx.res.send(200, "application/json", if (got > 0) buf[0..got] else "{\"status\":\"ok\",\"cache\":\"HIT\"}");
+        }
+
+        fn serve(srv: *Server, fd: std.posix.fd_t) void {
+            defer _ = std.c.close(fd);
+            const s: Io.net.Stream = .{ .socket = .{
+                .handle = fd,
+                .address = Io.net.IpAddress.parse("127.0.0.1", 0) catch unreachable,
+            } };
+            var rbuf: [8192]u8 = undefined;
+            var wbuf: [8192]u8 = undefined;
+            var sr = s.reader(srv.io, &rbuf);
+            var sw = s.writer(srv.io, &wbuf);
+            serveConn(srv, &sr.interface, &sw.interface, "127.0.0.1", "https");
+        }
+    };
+
+    var fds: [2]c_int = undefined;
+    if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds) != 0) return error.SocketPairFailed;
+
+    var srv: Server = .{
+        .io = testing.io,
+        .gpa = testing.allocator,
+        .handler = Helper.handle,
+        .config = .{ .idle_timeout_ms = 5_000, .head_timeout_ms = 5_000, .write_timeout_ms = 0 },
+    };
+    const th = try std.Thread.spawn(.{}, Helper.serve, .{ &srv, fds[0] });
+    defer th.join();
+    defer _ = std.c.close(fds[1]);
+
+    const peer: Io.net.Stream = .{ .socket = .{
+        .handle = fds[1],
+        .address = Io.net.IpAddress.parse("127.0.0.1", 0) catch unreachable,
+    } };
+    var rbuf: [8192]u8 = undefined;
+    var wbuf: [8192]u8 = undefined;
+    var cr = peer.reader(testing.io, &rbuf);
+    var cw = peer.writer(testing.io, &wbuf);
+
+    var client: Client = undefined;
+    try client.initWithConfig(testing.io, testing.allocator, &cr.interface, &cw.interface, .{
+        .write_timeout_ms = 0,
+    });
+    defer {
+        peer.shutdown(testing.io, .both) catch {};
+        client.deinit();
+    }
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+
+    // 600 small (44 B) POST + echo requests exceed the default 500/10s FloodGuard limit
+    // on BOTH Server and Client if sub-1KiB stream-0 WINDOW_UPDATE frames were flushed per stream.
+    const small_body = "{\"status\":\"ok\",\"cache\":\"HIT\",\"pop\":\"iad-01\"}";
+    for (0..600) |_| {
+        const st = try client.openStreamWithBody(.{
+            .method = "POST",
+            .scheme = "https",
+            .authority = "example.com",
+            .path = "/small-echo",
+        }, small_body, true);
+        defer st.close();
+
+        _ = arena_state.reset(.retain_capacity);
+        const ev = try st.readEvent(arena_state.allocator());
+        try testing.expect(ev == .headers);
+        var out: [64]u8 = undefined;
+        var out_n: usize = 0;
+        while (true) {
+            const n = try st.readBody(out[out_n..]);
+            if (n == 0) break;
+            out_n += n;
+        }
+        try testing.expectEqualStrings(small_body, out[0..out_n]);
+    }
+    try testing.expectEqual(@as(?@TypeOf(client.goAway().?), null), client.goAway());
 }

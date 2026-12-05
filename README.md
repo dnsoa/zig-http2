@@ -231,6 +231,11 @@ zig build soak -Doptimize=ReleaseSafe -Dsoak-rounds=100  # deeper concurrent cha
 # RFC 9113 / 7541 protocol conformance via h2spec (uses h2spec, go run, or docker)
 ./scripts/run_h2spec.sh
 
+# Build and run the benchmark suite (ReleaseFast by default; supports --filter=<name> and --quick)
+zig build bench
+zig build bench -- --filter=hpack
+./scripts/bench_compare.sh          # head-to-head vs nghttp2 (nghttpd/libnghttp2) & Go net/http via h2load
+
 # Build and run the end-to-end example (server + client over AF_UNIX socketpair)
 zig build example
 ./zig-out/bin/zig-http2-example

@@ -50,6 +50,111 @@ pub fn freeHeaders(alloc: std.mem.Allocator, hs: []const Header) void {
 /// (newest first).
 const static_len = hp.StaticTable.entries.len;
 
+const arena_vtable: *const std.mem.Allocator.VTable = blk: {
+    var dummy = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    break :blk dummy.allocator().vtable;
+};
+
+inline fn isArenaAllocator(alloc: std.mem.Allocator) bool {
+    return alloc.vtable == arena_vtable;
+}
+
+const DecodeBump = struct {
+    arena: std.mem.Allocator,
+    buf: []align(@alignOf(Header)) u8 = &.{},
+    pos: usize = 0,
+    hint_cap: usize = 0,
+    is_arena: bool = false,
+
+    fn init(arena: std.mem.Allocator, block_len: usize) DecodeBump {
+        if (!isArenaAllocator(arena) or block_len == 0) {
+            return .{ .arena = arena };
+        }
+        return .{
+            .arena = arena,
+            .hint_cap = @min(@as(usize, 4096), @max(@as(usize, 1024), block_len *| 4)),
+            .is_arena = true,
+        };
+    }
+
+    inline fn ensureSlab(self: *DecodeBump, min_need: usize) Error!void {
+        if (self.is_arena and self.buf.len == 0 and min_need <= self.hint_cap) {
+            self.buf = try self.arena.alignedAlloc(u8, .of(Header), self.hint_cap);
+        }
+    }
+
+    inline fn contains(self: *const DecodeBump, s: []const u8) bool {
+        if (self.buf.len == 0) return false;
+        const start = @intFromPtr(self.buf.ptr);
+        const p = @intFromPtr(s.ptr);
+        return p >= start and p <= start + self.buf.len;
+    }
+
+    inline fn freeIfStandalone(self: *const DecodeBump, s: []const u8) void {
+        if (s.len > 0 and !hp.StaticTable.isStaticSlice(s) and !self.contains(s)) {
+            self.arena.free(s);
+        }
+    }
+
+    inline fn allocBytes(self: *DecodeBump, n: usize) Error![]u8 {
+        if (n == 0) return &.{};
+        try self.ensureSlab(n);
+        if (self.buf.len - self.pos >= n) {
+            const out = self.buf[self.pos .. self.pos + n];
+            self.pos += n;
+            return out;
+        }
+        return self.arena.alloc(u8, n);
+    }
+
+    inline fn dupeBytes(self: *DecodeBump, src: []const u8) Error![]u8 {
+        if (src.len == 0) return &.{};
+        const dst = try self.allocBytes(src.len);
+        @memcpy(dst, src);
+        return dst;
+    }
+
+    inline fn trimUnused(self: *DecodeBump) void {
+        if (self.buf.len == 0) return;
+        if (self.pos == 0) {
+            self.arena.free(self.buf);
+            self.buf = &.{};
+        } else if (self.pos < self.buf.len) {
+            _ = self.arena.resize(self.buf, self.pos);
+        }
+    }
+
+    fn finishHeaders(self: *DecodeBump, src: []const Header) Error![]Header {
+        if (src.len == 0) {
+            self.trimUnused();
+            return try self.arena.alloc(Header, 0);
+        }
+        if (self.buf.len > 0) {
+            const aligned_pos = std.mem.alignForward(usize, self.pos, @alignOf(Header));
+            const hdr_bytes = src.len * @sizeOf(Header);
+            if (aligned_pos <= self.buf.len and self.buf.len - aligned_pos >= hdr_bytes) {
+                const dst: []Header = @as([*]Header, @ptrCast(@alignCast(self.buf.ptr + aligned_pos)))[0..src.len];
+                @memcpy(dst, src);
+                self.pos = aligned_pos + hdr_bytes;
+                self.trimUnused();
+                return dst;
+            }
+        }
+        self.trimUnused();
+        const res = try self.arena.alloc(Header, src.len);
+        @memcpy(res, src);
+        return res;
+    }
+
+    fn rollback(self: *DecodeBump) void {
+        if (self.buf.len > 0) {
+            self.arena.free(self.buf);
+            self.buf = &.{};
+            self.pos = 0;
+        }
+    }
+};
+
 pub const Error = error{
     InvalidIndex,
     InvalidZeroIndex,
@@ -134,15 +239,83 @@ pub const Decoder = struct {
     /// dynamic-table and literal strings are duped onto `arena` so they stay
     /// valid after later dynamic evictions (safe to hand to a worker thread).
     pub fn decode(self: *Decoder, arena: std.mem.Allocator, block: []const u8) Error![]Header {
+        var inline_hdrs: [32]Header = undefined;
         var out: std.ArrayList(Header) = .empty;
-        // On any decode error (e.g. a malformed/hostile block), free everything
-        // heap-allocated so a caller passing `gpa` does not leak.
-        errdefer {
-            for (out.items) |h| {
-                freeSlice(arena, h.name);
-                freeSlice(arena, h.value);
+        var bump = DecodeBump.init(arena, block.len);
+        const inline_len = self.decodeIntoBuffers(&bump, block, &inline_hdrs, &out) catch |err| {
+            const items = if (out.items.len > 0) out.items else inline_hdrs[0..0];
+            for (items) |h| {
+                bump.freeIfStandalone(h.name);
+                bump.freeIfStandalone(h.value);
             }
             out.deinit(arena);
+            bump.rollback();
+            return err;
+        };
+        if (out.items.len > 0) {
+            errdefer {
+                for (out.items) |h| {
+                    bump.freeIfStandalone(h.name);
+                    bump.freeIfStandalone(h.value);
+                }
+                out.deinit(arena);
+                bump.rollback();
+            }
+            bump.trimUnused();
+            return out.toOwnedSlice(arena);
+        }
+        return bump.finishHeaders(inline_hdrs[0..inline_len]) catch |err| {
+            for (inline_hdrs[0..inline_len]) |h| {
+                bump.freeIfStandalone(h.name);
+                bump.freeIfStandalone(h.value);
+            }
+            bump.rollback();
+            return err;
+        };
+    }
+
+    /// Like `decode`, borrowing `scratch` directly on the caller's stack for
+    /// blocks with `<= 32` headers (`overflow` is used only when `> 32` headers;
+    /// caller must pass an `ArenaAllocator` or call `overflow.deinit(arena)`).
+    pub fn decodeScratch(
+        self: *Decoder,
+        arena: std.mem.Allocator,
+        block: []const u8,
+        scratch: *[32]Header,
+        overflow: *std.ArrayList(Header),
+    ) Error![]const Header {
+        var bump = DecodeBump.init(arena, block.len);
+        const inline_len = self.decodeIntoBuffers(&bump, block, scratch, overflow) catch |err| {
+            for (overflow.items) |h| {
+                bump.freeIfStandalone(h.name);
+                bump.freeIfStandalone(h.value);
+            }
+            overflow.deinit(arena);
+            overflow.* = .empty;
+            bump.rollback();
+            return err;
+        };
+        bump.trimUnused();
+        if (overflow.items.len > 0) return overflow.items;
+        return scratch[0..inline_len];
+    }
+
+    fn decodeIntoBuffers(
+        self: *Decoder,
+        bump: *DecodeBump,
+        block: []const u8,
+        inline_hdrs: *[32]Header,
+        out: *std.ArrayList(Header),
+    ) Error!usize {
+        const arena = bump.arena;
+        var inline_len: usize = 0;
+        errdefer {
+            if (out.items.len == 0) {
+                for (inline_hdrs[0..inline_len]) |h| {
+                    bump.freeIfStandalone(h.name);
+                    bump.freeIfStandalone(h.value);
+                }
+            }
         }
         var list_size: usize = 0;
         var saw_field = false;
@@ -150,42 +323,53 @@ pub const Decoder = struct {
         while (i < block.len) {
             const b = block[i];
             if (b & 0x80 != 0) {
-                // 6.1 Indexed Header Field (7-bit prefix).
                 saw_field = true;
-                const n = try decInt(block[i..], 7);
-                i += n.len;
-                const e = try self.lookup(n.value);
-                try self.account(&list_size, e.name, e.value);
-                if (n.value <= static_len) {
-                    try out.append(arena, .{ .name = e.name, .value = e.value });
+                const low7 = b & 0x7f;
+                const idx: u64 = if (low7 < 0x7f) blk: {
+                    i += 1;
+                    break :blk low7;
+                } else blk: {
+                    const r = hp.decodeInteger(block[i..], 7) catch return Error.Truncated;
+                    i += r.len;
+                    break :blk r.value;
+                };
+                if (idx == 0) return Error.InvalidZeroIndex;
+                if (idx <= static_len) {
+                    const e = hp.StaticTable.entries[@intCast(idx - 1)];
+                    try self.account(&list_size, e.name, e.value);
+                    try pushDecodedHeader(arena, inline_hdrs, &inline_len, out, .{ .name = e.name, .value = e.value });
                 } else {
-                    try ownEntry(arena, &out, e);
+                    const dyn_idx = std.math.cast(usize, idx - static_len - 1) orelse return Error.InvalidIndex;
+                    const e = self.dyn.get(dyn_idx) orelse return Error.InvalidIndex;
+                    try self.account(&list_size, e.name, e.value);
+                    const name = if (isStaticSlice(e.name)) e.name else try bump.dupeBytes(e.name);
+                    errdefer bump.freeIfStandalone(name);
+                    const value = try bump.dupeBytes(e.value);
+                    errdefer bump.freeIfStandalone(value);
+                    try pushDecodedHeader(arena, inline_hdrs, &inline_len, out, .{ .name = name, .value = value });
                 }
             } else if (b & 0xC0 == 0x40) {
-                // 6.2.1 Literal with Incremental Indexing (6-bit prefix).
                 saw_field = true;
-                const h = try self.literal(arena, block[i..], 6, list_size);
+                const h = try self.literal(bump, block[i..], 6, list_size);
                 i += h.consumed;
-                try own(arena, &out, h.name, h.value);
+                try ownBump(bump, inline_hdrs, &inline_len, out, h.name, h.value);
                 try self.account(&list_size, h.name, h.value);
-                try self.dyn.add(h.name, h.value);
+                try self.dyn.addWithStatic(h.name, h.value, h.static_hint);
             } else if (b & 0xE0 == 0x20) {
-                // 6.3 Dynamic Table Size Update (5-bit prefix).
                 if (saw_field) return Error.InvalidTableSizeUpdate;
                 const n = try decInt(block[i..], 5);
                 i += n.len;
                 if (n.value > self.max_table_size) return Error.TableSizeExceeded;
                 self.dyn.setMaxSize(@intCast(n.value));
             } else {
-                // 6.2.2 Literal without Indexing / 6.2.3 Never Indexed (4-bit prefix).
                 saw_field = true;
-                const h = try self.literal(arena, block[i..], 4, list_size);
+                const h = try self.literal(bump, block[i..], 4, list_size);
                 i += h.consumed;
-                try own(arena, &out, h.name, h.value);
+                try ownBump(bump, inline_hdrs, &inline_len, out, h.name, h.value);
                 try self.account(&list_size, h.name, h.value);
             }
         }
-        return out.toOwnedSlice(arena);
+        return inline_len;
     }
 
     /// Advances the HPACK dynamic table and enforces all wire/Huffman/`max_list_size`
@@ -296,23 +480,40 @@ pub const Decoder = struct {
         if (self.max_list_size != 0 and list_size.* > self.max_list_size) return Error.HeaderListTooLarge;
     }
 
-    const Literal = struct { name: []const u8, value: []const u8, consumed: usize };
+    const Literal = struct { name: []const u8, value: []const u8, consumed: usize, static_hint: ?u8 };
 
-    fn own(arena: std.mem.Allocator, out: *std.ArrayList(Header), name: []const u8, value: []const u8) Error!void {
-        errdefer {
-            freeSlice(arena, name);
-            freeSlice(arena, value);
+    inline fn pushDecodedHeader(
+        arena: std.mem.Allocator,
+        inline_hdrs: *[32]Header,
+        inline_len: *usize,
+        out: *std.ArrayList(Header),
+        h: Header,
+    ) Error!void {
+        if (out.items.len == 0 and inline_len.* < inline_hdrs.len) {
+            inline_hdrs[inline_len.*] = h;
+            inline_len.* += 1;
+            return;
         }
-        try out.append(arena, .{ .name = name, .value = value });
+        if (out.items.len == 0) {
+            try out.ensureTotalCapacity(arena, 64);
+            out.appendSliceAssumeCapacity(inline_hdrs[0..inline_len.*]);
+        }
+        try out.append(arena, h);
     }
 
-    /// Dupes a dynamic-table entry onto `arena` and hands ownership to `out`.
-    fn ownEntry(arena: std.mem.Allocator, out: *std.ArrayList(Header), e: hp.StaticTable.Entry) Error!void {
-        const name = try arena.dupe(u8, e.name);
-        errdefer arena.free(name);
-        const value = try arena.dupe(u8, e.value);
-        errdefer arena.free(value);
-        try out.append(arena, .{ .name = name, .value = value });
+    fn ownBump(
+        bump: *DecodeBump,
+        inline_hdrs: *[32]Header,
+        inline_len: *usize,
+        out: *std.ArrayList(Header),
+        name: []const u8,
+        value: []const u8,
+    ) Error!void {
+        errdefer {
+            bump.freeIfStandalone(name);
+            bump.freeIfStandalone(value);
+        }
+        try pushDecodedHeader(bump.arena, inline_hdrs, inline_len, out, .{ .name = name, .value = value });
     }
 
     fn remainingFieldBudget(self: *const Decoder, list_size: usize) Error!?usize {
@@ -321,14 +522,11 @@ pub const Decoder = struct {
         return self.max_list_size - list_size - 32;
     }
 
-    /// Decodes a literal representation whose first byte has a `prefix_bits`-wide
-    /// name index (0 ⇒ literal name follows). Static-table names are borrowed
-    /// from `.rodata`; dynamic names and literal strings land on `arena`.
-    /// Enforces `max_list_size` before allocating/decoding oversized literals.
-    fn literal(self: *const Decoder, arena: std.mem.Allocator, data: []const u8, prefix_bits: u4, list_size: usize) Error!Literal {
+    fn literal(self: *const Decoder, bump: *DecodeBump, data: []const u8, comptime prefix_bits: u4, list_size: usize) Error!Literal {
         const n = try decInt(data, prefix_bits);
         var i = n.len;
         var name: []const u8 = undefined;
+        var static_hint: ?u8 = null;
         var rem_budget: ?usize = null;
         if (n.value != 0) {
             const e = try self.lookup(n.value);
@@ -337,18 +535,26 @@ pub const Decoder = struct {
                 if (e.name.len > rb) return Error.HeaderListTooLarge;
                 rem_budget = rb - e.name.len;
             }
-            name = if (n.value <= static_len) e.name else try arena.dupe(u8, e.name);
+            if (n.value <= static_len) {
+                name = e.name;
+                static_hint = @intCast(n.value);
+            } else if (isStaticSlice(e.name)) {
+                name = e.name;
+            } else {
+                name = try bump.dupeBytes(e.name);
+                static_hint = 0;
+            }
         } else {
             rem_budget = try self.remainingFieldBudget(list_size);
-            const s = try decStrBounded(data[i..], arena, rem_budget);
+            const s = try decStrBump(data[i..], bump, rem_budget);
             name = s.value;
             i += s.len;
             if (rem_budget) |rb| rem_budget = rb - name.len;
         }
-        errdefer freeSlice(arena, name);
-        const v = try decStrBounded(data[i..], arena, rem_budget);
+        errdefer bump.freeIfStandalone(name);
+        const v = try decStrBump(data[i..], bump, rem_budget);
         i += v.len;
-        return .{ .name = name, .value = v.value, .consumed = i };
+        return .{ .name = name, .value = v.value, .consumed = i, .static_hint = static_hint };
     }
 };
 
@@ -359,7 +565,7 @@ pub const Decoder = struct {
 /// Must be invoked exclusively under the connection's outbound write lock in
 /// exact on-wire `HEADERS` emission order.
 pub const EncoderContext = struct {
-    dyn: hp.DynamicTable = .{ .max_size = 4096 },
+    dyn: hp.DynamicTable = .{ .max_size = 4096, .index_enabled = true },
     local_max_size: usize = 4096,
     peer_max_size: usize = 4096,
     pending_min_size: ?usize = null,
@@ -368,7 +574,7 @@ pub const EncoderContext = struct {
     pub fn initWithMaxSize(local_max: usize) EncoderContext {
         const eff = @min(local_max, 4096);
         return .{
-            .dyn = .{ .max_size = eff },
+            .dyn = .{ .max_size = eff, .index_enabled = true },
             .local_max_size = local_max,
             .peer_max_size = 4096,
             .pending_min_size = if (eff < 4096) eff else null,
@@ -461,22 +667,45 @@ pub const EncoderContext = struct {
         auto_content_length: ?u64,
         forbid_content_length: bool,
     ) Error!void {
-        // Pre-validate status and all application headers BEFORE mutating `self.dyn`
-        // or flushing pending table-size updates so an invalid header never
-        // desynchronizes the connection's HPACK state.
         try validateResponseFields(status, headers);
+        return self.encodeResponseExUnchecked(gpa, out, status, headers, auto_content_length, forbid_content_length);
+    }
+
+    pub fn encodeResponseExUnchecked(
+        self: *EncoderContext,
+        gpa: std.mem.Allocator,
+        out: *std.ArrayList(u8),
+        status: u16,
+        headers: []const Header,
+        auto_content_length: ?u64,
+        forbid_content_length: bool,
+    ) Error!void {
         try self.flushPendingTableSizeUpdates(gpa, out);
 
-        var sbuf: [5]u8 = undefined;
-        const status_str = std.fmt.bufPrint(&sbuf, "{d}", .{status}) catch unreachable;
-        try self.emitFieldLower(gpa, out, ":status", status_str);
+        const static_status_byte: ?u8 = switch (status) {
+            200 => 0x80 | 8,
+            204 => 0x80 | 9,
+            206 => 0x80 | 10,
+            304 => 0x80 | 11,
+            400 => 0x80 | 12,
+            404 => 0x80 | 13,
+            500 => 0x80 | 14,
+            else => null,
+        };
+        if (static_status_byte) |b| {
+            try out.append(gpa, b);
+        } else {
+            var sbuf: [5]u8 = undefined;
+            const status_str = std.fmt.bufPrint(&sbuf, "{d}", .{status}) catch unreachable;
+            try self.emitFieldLower(gpa, out, ":status", status_str);
+        }
 
         // RFC 9110 §8.6: MUST NOT send `content-length` on 1xx, 204, or 2xx CONNECT responses.
         const forbid_cl = forbid_content_length or status < 200 or status == 204;
         var saw_cl = false;
         for (headers) |h| {
-            if (isConnectionSpecific(h.name) or std.ascii.eqlIgnoreCase(h.name, "te")) continue;
-            if (std.ascii.eqlIgnoreCase(h.name, "content-length")) {
+            if (isConnectionSpecific(h.name) or (h.name.len == 2 and std.ascii.eqlIgnoreCase(h.name, "te"))) continue;
+            if (h.name.len == 14 and std.ascii.eqlIgnoreCase(h.name, "content-length")) {
                 if (forbid_cl) continue;
                 saw_cl = true;
             }
@@ -485,9 +714,7 @@ pub const EncoderContext = struct {
         if (!forbid_cl) {
             if (auto_content_length) |cl| {
                 if (!saw_cl) {
-                    var cl_buf: [20]u8 = undefined;
-                    const cl_str = std.fmt.bufPrint(&cl_buf, "{d}", .{cl}) catch unreachable;
-                    try self.emitFieldLower(gpa, out, "content-length", cl_str);
+                    try emitContentLengthLiteral(gpa, out, cl);
                 }
             }
         }
@@ -518,20 +745,52 @@ pub const EncoderContext = struct {
         headers: []const Header,
     ) Error!void {
         try validateRequestFields(method, scheme, path, authority, protocol, headers);
-        const is_plain_connect = std.mem.eql(u8, method, "CONNECT") and protocol == null;
+        return self.encodeRequestExUnchecked(gpa, out, method, scheme, path, authority, protocol, headers);
+    }
+
+    pub fn encodeRequestExUnchecked(
+        self: *EncoderContext,
+        gpa: std.mem.Allocator,
+        out: *std.ArrayList(u8),
+        method: []const u8,
+        scheme: []const u8,
+        path: []const u8,
+        authority: []const u8,
+        protocol: ?[]const u8,
+        headers: []const Header,
+    ) Error!void {
+        const is_plain_connect = method.len == 7 and std.mem.eql(u8, method, "CONNECT") and protocol == null;
         try self.flushPendingTableSizeUpdates(gpa, out);
 
-        try self.emitFieldLower(gpa, out, ":method", method);
+        if (std.mem.eql(u8, method, "GET")) {
+            try out.append(gpa, 0x80 | 2);
+        } else if (std.mem.eql(u8, method, "POST")) {
+            try out.append(gpa, 0x80 | 3);
+        } else {
+            try self.emitFieldLower(gpa, out, ":method", method);
+        }
         if (protocol) |proto_val| try self.emitFieldLower(gpa, out, ":protocol", proto_val);
         if (!is_plain_connect) {
-            try self.emitFieldLower(gpa, out, ":scheme", scheme);
-            try self.emitFieldLower(gpa, out, ":path", path);
+            if (std.mem.eql(u8, scheme, "https")) {
+                try out.append(gpa, 0x80 | 7);
+            } else if (std.mem.eql(u8, scheme, "http")) {
+                try out.append(gpa, 0x80 | 6);
+            } else {
+                try self.emitFieldLower(gpa, out, ":scheme", scheme);
+            }
+            if (path.len == 1 and path[0] == '/') {
+                try out.append(gpa, 0x80 | 4);
+            } else if (path.len == 11 and std.mem.eql(u8, path, "/index.html")) {
+                try out.append(gpa, 0x80 | 5);
+            } else {
+                try Encoder.emitLiteral(gpa, out, 4, "", path, false);
+            }
         }
-        if (authority.len > 0) try self.emitFieldLower(gpa, out, ":authority", authority);
+        if (authority.len > 0) try self.emitFieldLowerWithStatic(gpa, out, ":authority", authority, 1);
 
         for (headers) |h| {
             if (isConnectionSpecific(h.name)) continue;
-            if (std.ascii.eqlIgnoreCase(h.name, "te")) {
+            if (h.name.len == 2 and std.ascii.eqlIgnoreCase(h.name, "te")) {
                 const trimmed = std.mem.trim(u8, h.value, " \t");
                 if (!std.ascii.eqlIgnoreCase(trimmed, "trailers")) continue;
                 try self.emitFieldLower(gpa, out, "te", "trailers");
@@ -548,6 +807,15 @@ pub const EncoderContext = struct {
         headers: []const Header,
     ) Error!void {
         try validateTrailerFields(headers);
+        return self.encodeTrailersUnchecked(gpa, out, headers);
+    }
+
+    pub fn encodeTrailersUnchecked(
+        self: *EncoderContext,
+        gpa: std.mem.Allocator,
+        out: *std.ArrayList(u8),
+        headers: []const Header,
+    ) Error!void {
         try self.flushPendingTableSizeUpdates(gpa, out);
         for (headers) |h| {
             try self.emitField(gpa, out, h.name, h.value);
@@ -570,34 +838,50 @@ pub const EncoderContext = struct {
     }
 
     fn emitFieldLower(self: *EncoderContext, gpa: std.mem.Allocator, out: *std.ArrayList(u8), lname: []const u8, value: []const u8) Error!void {
+        return self.emitFieldLowerWithStatic(gpa, out, lname, value, null);
+    }
+
+    fn emitFieldLowerWithStatic(
+        self: *EncoderContext,
+        gpa: std.mem.Allocator,
+        out: *std.ArrayList(u8),
+        lname: []const u8,
+        value: []const u8,
+        known_static: ?u8,
+    ) Error!void {
         // 1. Sensitive fields MUST always be emitted as Never Indexed (0x10)
         //    and MUST NOT enter or match dynamic table values (RFC 7541 §7.1.3).
         if (isSensitiveLower(lname)) {
-            const nidx = hp.StaticTable.findName(lname) orelse
-                if (self.dyn.find(lname, "").name_only) |dn| static_len + 1 + dn else 0;
+            const s_nidx: usize = if (known_static) |ks| ks else (hp.StaticTable.findNameLower(lname) orelse 0);
+            const nidx = if (s_nidx != 0) s_nidx else if (self.dyn.findWithStatic(lname, "", 0).name_only) |dn| static_len + 1 + dn else 0;
             return Encoder.emitLiteral(gpa, out, nidx, if (nidx == 0) lname else "", value, true);
         }
 
         // 2. Exact `(lname, value)` match in the static table (1-byte indexed).
         if (hp.StaticTable.findNameValue(lname, value)) |s_idx| {
-            return Encoder.emitIndexed(gpa, out, s_idx);
+            return out.append(gpa, 0x80 | @as(u8, @intCast(s_idx)));
         }
+
+        const s_nidx: usize = if (known_static) |ks| ks else (hp.StaticTable.findNameLower(lname) orelse 0);
 
         // Never-indexed high-churn fields are never inserted into `self.dyn`,
         // so skip scanning `self.dyn` completely for them.
         if (shouldSkipIndexingLower(lname)) {
-            const s_nidx = hp.StaticTable.findName(lname) orelse 0;
             return Encoder.emitLiteral(gpa, out, s_nidx, if (s_nidx == 0) lname else "", value, false);
         }
 
         // 3. Search connection dynamic table for full or name-only match.
-        const dyn_match = self.dyn.find(lname, value);
+        const static_hint: u8 = @intCast(s_nidx);
+        const dyn_match = self.dyn.findWithStatic(lname, value, static_hint);
         if (dyn_match.full) |d_idx| {
-            return Encoder.emitIndexed(gpa, out, static_len + 1 + d_idx);
+            const full_idx = static_len + 1 + d_idx;
+            if (full_idx < 127) {
+                return out.append(gpa, 0x80 | @as(u8, @intCast(full_idx)));
+            }
+            return Encoder.emitIndexed(gpa, out, full_idx);
         }
 
-        const nidx = hp.StaticTable.findName(lname) orelse
-            if (dyn_match.name_only) |dn| static_len + 1 + dn else 0;
+        const nidx = if (s_nidx != 0) s_nidx else if (dyn_match.name_only) |dn| static_len + 1 + dn else 0;
 
         // 4. CDN selective indexing: skip dynamic insertion for entries > 3/4 of `dyn.max_size`.
         const entry_size = (lname.len +| value.len) +| 32;
@@ -608,11 +892,6 @@ pub const EncoderContext = struct {
             return Encoder.emitLiteral(gpa, out, nidx, if (nidx == 0) lname else "", value, false);
         }
 
-        // 6.2.1 Literal Header Field with Incremental Indexing (`0x40`, 6-bit prefix).
-        // Pre-reserve worst-case output bytes BEFORE mutating `self.dyn` so wire
-        // output and dynamic table state stay strictly synchronized on OOM; if
-        // `dyn.addWithAllocator` hits OOM, fall back to literal-without-indexing (`0x00`)
-        // using the already-reserved `out` capacity.
         var buf: [11]u8 = undefined;
         const n = hp.encodeInteger(nidx, 6, &buf) catch unreachable;
         const name_hlen: usize = if (nidx == 0) hp.huffmanLen(lname) else 0;
@@ -620,15 +899,36 @@ pub const EncoderContext = struct {
         const name_wire: usize = if (nidx == 0) 11 +| @min(lname.len, name_hlen) else 0;
         const val_wire: usize = 11 +| @min(value.len, val_hlen);
         try out.ensureUnusedCapacity(gpa, 11 +| name_wire +| val_wire);
-        self.dyn.addWithAllocator(gpa, lname, value) catch {
+        self.dyn.addWithStaticHint(gpa, lname, value, static_hint) catch {
             return Encoder.emitLiteral(gpa, out, nidx, if (nidx == 0) lname else "", value, false);
         };
         buf[0] |= 0x40;
         out.appendSliceAssumeCapacity(buf[0..n]);
-        if (nidx == 0) hp.encodeStringWithHuffmanLen(lname, name_hlen, gpa, out) catch unreachable;
-        hp.encodeStringWithHuffmanLen(value, val_hlen, gpa, out) catch unreachable;
+        if (nidx == 0) Encoder.appendEncodedStrAssumeCapacity(out, lname, name_hlen);
+        Encoder.appendEncodedStrAssumeCapacity(out, value, val_hlen);
     }
 };
+
+/// Fast literal-without-indexing emitter for `content-length` (static index 28 => `0x0f, 0x0d`).
+fn emitContentLengthLiteral(gpa: std.mem.Allocator, out: *std.ArrayList(u8), cl: u64) Error!void {
+    if (cl < 10) {
+        return out.appendSlice(gpa, &.{ 0x0f, 0x0d, 1, '0' + @as(u8, @intCast(cl)) });
+    }
+    if (cl < 100) {
+        return out.appendSlice(gpa, &.{ 0x0f, 0x0d, 2, '0' + @as(u8, @intCast(cl / 10)), '0' + @as(u8, @intCast(cl % 10)) });
+    }
+    var digits: [20]u8 = undefined;
+    var pos: usize = digits.len;
+    var v = cl;
+    while (v > 0) {
+        pos -= 1;
+        digits[pos] = '0' + @as(u8, @intCast(v % 10));
+        v /= 10;
+    }
+    const cl_str = digits[pos..];
+    try out.appendSlice(gpa, &.{ 0x0f, 0x0d });
+    return hp.encodeStringShortest(cl_str, gpa, out);
+}
 
 fn validateResponseFields(status: u16, headers: []const Header) Error!void {
     if (status < 100 or status > 599 or status == 101) return Error.InvalidHeader;
@@ -647,8 +947,9 @@ fn validateRequestFields(
     protocol: ?[]const u8,
     headers: []const Header,
 ) Error!void {
-    if (!proto.isValidToken(method)) return Error.InvalidHeader;
-    const is_connect = std.mem.eql(u8, method, "CONNECT");
+    const is_get_or_post = std.mem.eql(u8, method, "GET") or std.mem.eql(u8, method, "POST");
+    if (!is_get_or_post and !proto.isValidToken(method)) return Error.InvalidHeader;
+    const is_connect = !is_get_or_post and method.len == 7 and std.mem.eql(u8, method, "CONNECT");
     const is_plain_connect = is_connect and protocol == null;
     if (is_plain_connect) {
         // RFC 9113 §8.5 / RFC 9110 §9.3.6: plain CONNECT MUST include `host:port` `:authority` and omit `:scheme`/`:path`.
@@ -660,19 +961,18 @@ fn validateRequestFields(
                 return Error.InvalidHeader;
             }
         }
-        if (!proto.isValidScheme(scheme) or path.len == 0) {
-            return Error.InvalidHeader;
-        }
+        const is_https_or_http = std.mem.eql(u8, scheme, "https") or std.mem.eql(u8, scheme, "http");
+        if (!is_https_or_http and !proto.isValidScheme(scheme)) return Error.InvalidHeader;
+        if (path.len == 0) return Error.InvalidHeader;
         for (path) |ch| {
             if (ch <= 0x20 or ch >= 0x7f) return Error.InvalidHeader;
         }
-        // RFC 9113 §8.3.1: for http/https/ws/wss URIs, `:path` MUST start
-        // with '/' unless the request is `OPTIONS *`.
-        const is_http_like = std.ascii.eqlIgnoreCase(scheme, "http") or
+        const is_http_like = is_https_or_http or
+            std.ascii.eqlIgnoreCase(scheme, "http") or
             std.ascii.eqlIgnoreCase(scheme, "https") or
             std.ascii.eqlIgnoreCase(scheme, "ws") or
             std.ascii.eqlIgnoreCase(scheme, "wss");
-        if (is_http_like and path[0] != '/' and !(std.mem.eql(u8, method, "OPTIONS") and std.mem.eql(u8, path, "*"))) {
+        if (is_http_like and path[0] != '/' and !(method.len == 7 and std.mem.eql(u8, method, "OPTIONS") and std.mem.eql(u8, path, "*"))) {
             return Error.InvalidHeader;
         }
         if (authority.len > 0 and !proto.isValidAuthority(authority)) {
@@ -682,14 +982,12 @@ fn validateRequestFields(
     var saw_host = false;
     for (headers) |h| {
         if (!proto.isValidOutboundHeaderName(h.name)) return Error.InvalidHeader;
-        if (std.ascii.eqlIgnoreCase(h.name, "te")) {
-            // Allow HTTP/1.1 OWS around `te` (trimmed & normalized to `"trailers"` on emit),
-            // while still rejecting CTLs / CRLF / NUL inside the value.
+        if (h.name.len == 2 and std.ascii.eqlIgnoreCase(h.name, "te")) {
             if (!proto.isValidFieldValue(std.mem.trim(u8, h.value, " \t"))) return Error.InvalidHeader;
             continue;
         }
         if (!proto.isValidFieldValue(h.value)) return Error.InvalidHeader;
-        if (std.ascii.eqlIgnoreCase(h.name, "host")) {
+        if (h.name.len == 4 and std.ascii.eqlIgnoreCase(h.name, "host")) {
             if (saw_host) return Error.InvalidHeader;
             saw_host = true;
             const valid_host = if (is_plain_connect)
@@ -750,22 +1048,27 @@ pub const Encoder = struct {
         headers: []const Header,
         forbid_cl: bool,
     ) Error!void {
-        // :status — use a static full-entry index when one exists, else literal.
-        // Sized for the widest u16 ("65535"): `encodeResponseUnchecked` may format
-        // 4- or 5-digit status codes without panicking.
-        var sbuf: [5]u8 = undefined;
-        const status_str = std.fmt.bufPrint(&sbuf, "{d}", .{status}) catch unreachable;
-        if (hp.StaticTable.findNameValue(":status", status_str)) |idx| {
-            try emitIndexed(arena, out, idx);
+        const static_status_byte: ?u8 = switch (status) {
+            200 => 0x80 | 8,
+            204 => 0x80 | 9,
+            206 => 0x80 | 10,
+            304 => 0x80 | 11,
+            400 => 0x80 | 12,
+            404 => 0x80 | 13,
+            500 => 0x80 | 14,
+            else => null,
+        };
+        if (static_status_byte) |b| {
+            try out.append(arena, b);
         } else {
-            // name index 8 == ":status" (first :status entry in the static table).
-            try emitLiteral(arena, out, 8, ":status", status_str, false);
+            var sbuf: [5]u8 = undefined;
+            const status_str = std.fmt.bufPrint(&sbuf, "{d}", .{status}) catch unreachable;
+            try emitLiteral(arena, out, 8, "", status_str, false);
         }
 
         for (headers) |h| {
-            // RFC 9113 §8.2.2: drop connection-specific headers and any `te` on responses.
-            if (isConnectionSpecific(h.name) or std.ascii.eqlIgnoreCase(h.name, "te")) continue;
-            if (forbid_cl and std.ascii.eqlIgnoreCase(h.name, "content-length")) continue;
+            if (isConnectionSpecific(h.name) or (h.name.len == 2 and std.ascii.eqlIgnoreCase(h.name, "te"))) continue;
+            if (forbid_cl and h.name.len == 14 and std.ascii.eqlIgnoreCase(h.name, "content-length")) continue;
             try emitField(arena, out, h.name, h.value);
         }
     }
@@ -822,37 +1125,41 @@ pub const Encoder = struct {
         protocol: ?[]const u8,
         headers: []const Header,
     ) Error!void {
-        const is_plain_connect = std.mem.eql(u8, method, "CONNECT") and protocol == null;
-        try emitPseudo(arena, out, ":method", method);
-        if (protocol) |proto_val| try emitPseudo(arena, out, ":protocol", proto_val);
-        if (!is_plain_connect) {
-            try emitPseudo(arena, out, ":scheme", scheme);
-            try emitPseudo(arena, out, ":path", path);
+        const is_plain_connect = method.len == 7 and std.mem.eql(u8, method, "CONNECT") and protocol == null;
+        if (std.mem.eql(u8, method, "GET")) {
+            try out.append(arena, 0x80 | 2);
+        } else if (std.mem.eql(u8, method, "POST")) {
+            try out.append(arena, 0x80 | 3);
+        } else {
+            try emitLiteral(arena, out, 2, "", method, false);
         }
-        if (authority.len > 0) try emitPseudo(arena, out, ":authority", authority);
+        if (protocol) |proto_val| try emitLiteral(arena, out, 0, ":protocol", proto_val, false);
+        if (!is_plain_connect) {
+            if (std.mem.eql(u8, scheme, "https")) {
+                try out.append(arena, 0x80 | 7);
+            } else if (std.mem.eql(u8, scheme, "http")) {
+                try out.append(arena, 0x80 | 6);
+            } else {
+                try emitLiteral(arena, out, 6, "", scheme, false);
+            }
+            if (path.len == 1 and path[0] == '/') {
+                try out.append(arena, 0x80 | 4);
+            } else if (path.len == 11 and std.mem.eql(u8, path, "/index.html")) {
+                try out.append(arena, 0x80 | 5);
+            } else {
+                try emitLiteral(arena, out, 4, "", path, false);
+            }
+        }
+        if (authority.len > 0) try emitLiteral(arena, out, 1, "", authority, false);
         for (headers) |h| {
-            // RFC 9113 §8.2.2: drop connection-specific headers; in requests
-            // `te` is permitted only with token `trailers` (HTTP/1.1 input may
-            // use mixed case or OWS — fold & normalize to lowercase "trailers").
             if (isConnectionSpecific(h.name)) continue;
-            if (std.ascii.eqlIgnoreCase(h.name, "te")) {
+            if (h.name.len == 2 and std.ascii.eqlIgnoreCase(h.name, "te")) {
                 const trimmed = std.mem.trim(u8, h.value, " \t");
                 if (!std.ascii.eqlIgnoreCase(trimmed, "trailers")) continue;
                 try emitField(arena, out, "te", "trailers");
                 continue;
             }
             try emitField(arena, out, h.name, h.value);
-        }
-    }
-
-    /// Emits one pseudo-header: an indexed static entry when name+value match
-    /// (e.g. `:method GET`), else a literal keyed on the pseudo name's index.
-    fn emitPseudo(arena: std.mem.Allocator, out: *std.ArrayList(u8), name: []const u8, value: []const u8) Error!void {
-        if (hp.StaticTable.findNameValue(name, value)) |idx| {
-            try emitIndexed(arena, out, idx);
-        } else {
-            const nidx = hp.StaticTable.findName(name) orelse 0;
-            try emitLiteral(arena, out, nidx, name, value, false);
         }
     }
 
@@ -878,50 +1185,67 @@ pub const Encoder = struct {
         }
     }
 
-    /// Emits a regular header field, avoiding lowercasing allocations whenever
-    /// the name matches the static table, is already lowercase, or fits a small
-    /// stack buffer. Marks sensitive headers as Never Indexed (RFC 7541 §6.2.3).
     fn emitField(arena: std.mem.Allocator, out: *std.ArrayList(u8), name: []const u8, value: []const u8) Error!void {
+        if (!hasUpper(name)) {
+            const nidx = hp.StaticTable.findNameLower(name) orelse 0;
+            const never_index = isSensitiveLower(name);
+            return emitLiteral(arena, out, nidx, if (nidx != 0) "" else name, value, never_index);
+        }
         const nidx = hp.StaticTable.findName(name) orelse 0;
         const never_index = isSensitiveHeader(name);
         if (nidx != 0) {
-            try emitLiteral(arena, out, nidx, "", value, never_index);
-            return;
-        }
-        if (!hasUpper(name)) {
-            try emitLiteral(arena, out, 0, name, value, never_index);
-            return;
+            return emitLiteral(arena, out, nidx, "", value, never_index);
         }
         var stack_buf: [256]u8 = undefined;
         if (name.len <= stack_buf.len) {
             for (name, 0..) |ch, i| stack_buf[i] = std.ascii.toLower(ch);
-            try emitLiteral(arena, out, 0, stack_buf[0..name.len], value, never_index);
-        } else {
-            const lname = try lower(arena, name);
-            defer arena.free(lname);
-            try emitLiteral(arena, out, 0, lname, value, never_index);
+            return emitLiteral(arena, out, 0, stack_buf[0..name.len], value, never_index);
         }
+        const lname = try lower(arena, name);
+        defer arena.free(lname);
+        return emitLiteral(arena, out, 0, lname, value, never_index);
     }
 
-    /// Encodes an HPACK Dynamic Table Size Update instruction (RFC 7541 §6.3,
-    /// 5-bit prefix `001xxxxx`) into `buf` without allocation. Required at the
-    /// start of the next header block after acknowledging a peer's reduced
-    /// `SETTINGS_HEADER_TABLE_SIZE` (RFC 9113 §4.3.1 / RFC 7541 §4.2).
     pub fn encodeTableSizeUpdate(max_size: usize, buf: *[11]u8) []const u8 {
         const n = hp.encodeInteger(max_size, 5, buf) catch unreachable;
-        buf[0] |= 0x20; // Dynamic Table Size Update flag (001xxxxx).
+        buf[0] |= 0x20;
         return buf[0..n];
     }
 
     fn emitIndexed(arena: std.mem.Allocator, out: *std.ArrayList(u8), idx: usize) Error!void {
+        if (idx < 127) {
+            return out.append(arena, 0x80 | @as(u8, @intCast(idx)));
+        }
         var buf: [11]u8 = undefined;
         const n = hp.encodeInteger(idx, 7, &buf) catch unreachable;
-        buf[0] |= 0x80; // Indexed Header Field flag.
+        buf[0] |= 0x80;
         try out.appendSlice(arena, buf[0..n]);
     }
 
-    /// Literal without Indexing (`0x00` pattern) or Never Indexed (`0x10`
-    /// pattern, RFC 7541 §6.2.3). `name_idx == 0` ⇒ literal name.
+    fn appendEncodedStrAssumeCapacity(out: *std.ArrayList(u8), str: []const u8, hlen: usize) void {
+        if (hlen < str.len) {
+            if (hlen < 127) {
+                out.appendAssumeCapacity(0x80 | @as(u8, @intCast(hlen)));
+            } else {
+                var lbuf: [11]u8 = undefined;
+                const ln = hp.encodeInteger(hlen, 7, &lbuf) catch unreachable;
+                lbuf[0] |= 0x80;
+                out.appendSliceAssumeCapacity(lbuf[0..ln]);
+            }
+            const dst = out.addManyAsSliceAssumeCapacity(hlen);
+            hp.HuffmanCodec.encodeInto(str, dst);
+        } else {
+            if (str.len < 127) {
+                out.appendAssumeCapacity(@intCast(str.len));
+            } else {
+                var lbuf: [11]u8 = undefined;
+                const ln = hp.encodeInteger(str.len, 7, &lbuf) catch unreachable;
+                out.appendSliceAssumeCapacity(lbuf[0..ln]);
+            }
+            out.appendSliceAssumeCapacity(str);
+        }
+    }
+
     fn emitLiteral(
         arena: std.mem.Allocator,
         out: *std.ArrayList(u8),
@@ -930,14 +1254,26 @@ pub const Encoder = struct {
         value: []const u8,
         never_index: bool,
     ) Error!void {
-        var buf: [11]u8 = undefined;
-        const n = hp.encodeInteger(name_idx, 4, &buf) catch unreachable;
-        if (never_index) buf[0] |= 0x10;
-        try out.appendSlice(arena, buf[0..n]);
-        // Shorter-of-two: Huffman-encode only when it is strictly smaller than
-        // the raw octets (RFC 7541 §5.2); never larger than raw.
-        if (name_idx == 0) try hp.encodeStringShortest(name, arena, out);
-        try hp.encodeStringShortest(value, arena, out);
+        const flag: u8 = if (never_index) 0x10 else 0x00;
+        const name_hlen: usize = if (name_idx == 0) hp.huffmanLen(name) else 0;
+        const val_hlen: usize = hp.huffmanLen(value);
+        const name_wire: usize = if (name_idx == 0) 11 +| @min(name.len, name_hlen) else 0;
+        const val_wire: usize = 11 +| @min(value.len, val_hlen);
+        try out.ensureUnusedCapacity(arena, 11 +| name_wire +| val_wire);
+
+        if (name_idx < 15) {
+            out.appendAssumeCapacity(flag | @as(u8, @intCast(name_idx)));
+        } else if (name_idx < 15 + 128) {
+            out.appendAssumeCapacity(flag | 0x0f);
+            out.appendAssumeCapacity(@intCast(name_idx - 15));
+        } else {
+            var buf: [11]u8 = undefined;
+            const n = hp.encodeInteger(name_idx, 4, &buf) catch unreachable;
+            buf[0] |= flag;
+            out.appendSliceAssumeCapacity(buf[0..n]);
+        }
+        if (name_idx == 0) appendEncodedStrAssumeCapacity(out, name, name_hlen);
+        appendEncodedStrAssumeCapacity(out, value, val_hlen);
     }
 };
 
@@ -955,17 +1291,25 @@ fn lower(arena: std.mem.Allocator, s: []const u8) Error![]const u8 {
 /// Headers forbidden on HTTP/2 (RFC 9113 §8.2.2). Case-insensitive so callers
 /// do not have to allocate a lowercased copy before filtering.
 fn isConnectionSpecific(name: []const u8) bool {
-    const banned = [_][]const u8{ "connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade" };
-    for (banned) |b| if (std.ascii.eqlIgnoreCase(name, b)) return true;
-    return false;
+    return switch (name.len) {
+        7 => std.ascii.eqlIgnoreCase(name, "upgrade"),
+        10 => std.ascii.eqlIgnoreCase(name, "connection") or std.ascii.eqlIgnoreCase(name, "keep-alive"),
+        16 => std.ascii.eqlIgnoreCase(name, "proxy-connection"),
+        17 => std.ascii.eqlIgnoreCase(name, "transfer-encoding"),
+        else => false,
+    };
 }
 
 /// Sensitive header fields emitted as Never Indexed (RFC 7541 §6.2.3) so
 /// intermediaries do not compress secrets into shared dynamic tables.
 fn isSensitiveHeader(name: []const u8) bool {
-    const sensitive = [_][]const u8{ "authorization", "proxy-authorization", "cookie", "set-cookie" };
-    for (sensitive) |s| if (std.ascii.eqlIgnoreCase(name, s)) return true;
-    return false;
+    return switch (name.len) {
+        6 => std.ascii.eqlIgnoreCase(name, "cookie"),
+        10 => std.ascii.eqlIgnoreCase(name, "set-cookie"),
+        13 => std.ascii.eqlIgnoreCase(name, "authorization"),
+        19 => std.ascii.eqlIgnoreCase(name, "proxy-authorization"),
+        else => false,
+    };
 }
 
 fn isSensitiveLower(lname: []const u8) bool {
@@ -1003,15 +1347,19 @@ const StrResult = struct { value: []u8, len: usize };
 const StrLenOnly = struct { decoded_len: usize, consumed: usize };
 const StrScratch = struct { slice: []const u8, owned: ?[]u8, consumed: usize };
 
-inline fn decInt(data: []const u8, prefix_bits: u4) Error!IntResult {
+inline fn decInt(data: []const u8, comptime prefix_bits: u4) Error!IntResult {
+    if (data.len == 0) return Error.Truncated;
+    const max_prefix: u8 = @intCast((@as(u16, 1) << prefix_bits) - 1);
+    const first = data[0] & max_prefix;
+    if (first < max_prefix) return .{ .value = first, .len = 1 };
     const r = hp.decodeInteger(data, prefix_bits) catch return Error.Truncated;
     return .{ .value = r.value, .len = r.len };
 }
 
-fn decStrBounded(data: []const u8, arena: std.mem.Allocator, max_len: ?usize) Error!StrResult {
+fn decStrBump(data: []const u8, bump: *DecodeBump, max_len: ?usize) Error!StrResult {
     if (data.len == 0) return Error.Truncated;
     const huffman = (data[0] & 0x80) != 0;
-    const len_res = hp.decodeInteger(data, 7) catch return Error.Truncated;
+    const len_res = try decInt(data, 7);
     const rem = data.len - len_res.len;
     if (len_res.value > rem) return Error.Truncated;
     const str_len: usize = @intCast(len_res.value);
@@ -1021,23 +1369,35 @@ fn decStrBounded(data: []const u8, arena: std.mem.Allocator, max_len: ?usize) Er
         if (max_len) |cap| {
             if (str_len > cap) return Error.HeaderListTooLarge;
         }
-        const copy = try arena.dupe(u8, str_data);
-        return .{ .value = copy, .len = total_len };
+        return .{ .value = try bump.dupeBytes(str_data), .len = total_len };
     }
-    // Shortest RFC 7541 Huffman code is 5 bits -> upper bound `floor(str_len * 8 / 5)`.
-    if ((str_len *| 8) / 5 <= 512) {
-        var stack: [512]u8 = undefined;
+    const max_dec = (str_len *| 8) / 5;
+    if (max_dec <= 512) {
+        if (max_len == null or max_dec <= max_len.?) {
+            try bump.ensureSlab(max_dec + 1);
+        }
+        if (bump.buf.len - bump.pos >= max_dec + 1) {
+            const dst = bump.buf[bump.pos .. bump.pos + max_dec + 1];
+            const n = hp.HuffmanCodec.decodeBoundedInto(str_data, dst) catch return Error.Truncated;
+            if (max_len) |cap| {
+                if (n > cap) return Error.HeaderListTooLarge;
+            }
+            const out = bump.buf[bump.pos .. bump.pos + n];
+            bump.pos += n;
+            return .{ .value = out, .len = total_len };
+        }
+        var stack: [513]u8 = undefined;
         const n = hp.HuffmanCodec.decodeBoundedInto(str_data, &stack) catch return Error.Truncated;
         if (max_len) |cap| {
             if (n > cap) return Error.HeaderListTooLarge;
         }
-        return .{ .value = try arena.dupe(u8, stack[0..n]), .len = total_len };
+        return .{ .value = try bump.dupeBytes(stack[0..n]), .len = total_len };
     }
     const dec_len = hp.HuffmanCodec.decodeLengthOnly(str_data) catch return Error.Truncated;
     if (max_len) |cap| {
         if (dec_len > cap) return Error.HeaderListTooLarge;
     }
-    const decoded = try arena.alloc(u8, dec_len);
+    const decoded = try bump.allocBytes(dec_len);
     hp.HuffmanCodec.decodeExactInto(str_data, decoded);
     return .{ .value = decoded, .len = total_len };
 }

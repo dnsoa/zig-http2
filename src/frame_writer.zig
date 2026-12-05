@@ -31,6 +31,8 @@ pub const FrameWriter = struct {
 
     mu: Io.Mutex = .init,
     batch_waiters: std.atomic.Value(u32) = .init(0),
+    reader_batch: std.atomic.Value(bool) = .init(false),
+    has_unflushed: std.atomic.Value(bool) = .init(false),
     /// Caller's `Io.CancelProtection` saved while `mu` is held so external task
     /// cancellation (`Io.Select.cancel` / `Io.Group.cancel`) never aborts an
     /// in-flight frame write or poisons `broken = true` on a shared connection.
@@ -96,7 +98,7 @@ pub const FrameWriter = struct {
     }
 
     pub fn canDeferBatchFlush(self: *FrameWriter, wire_bytes: usize) bool {
-        if (self.batch_waiters.load(.acquire) == 0) return false;
+        if (self.batch_waiters.load(.acquire) == 0 and !self.reader_batch.load(.acquire)) return false;
         const cap = self.w.buffer.len;
         if (cap < 4096) return false;
         const limit = (cap * 3) / 4;
@@ -105,6 +107,11 @@ pub const FrameWriter = struct {
         const ok = !self.ctrl_broken and self.ctrl_buf.items.len == 0;
         self.ctrl_mu.unlock(self.io);
         return ok;
+    }
+
+    pub inline fn noteDeferredFlushLocked(self: *FrameWriter) void {
+        self.ctrl_unflushed = true;
+        self.has_unflushed.store(true, .seq_cst);
     }
 
     fn tryLock(self: *FrameWriter) bool {
@@ -129,6 +136,7 @@ pub const FrameWriter = struct {
     fn markBrokenLocked(self: *FrameWriter) void {
         self.broken = true;
         self.ctrl_unflushed = false;
+        self.has_unflushed.store(false, .seq_cst);
         self.ctrl_mu.lockUncancelable(self.io);
         self.ctrl_broken = true;
         self.ctrl_buf.clearRetainingCapacity();
@@ -174,6 +182,7 @@ pub const FrameWriter = struct {
     pub fn flushLocked(self: *FrameWriter) !void {
         try self.w.flush();
         self.ctrl_unflushed = false;
+        self.has_unflushed.store(false, .seq_cst);
     }
 
     /// Marks the control queue broken on an OOM/cap overflow while `ctrl_mu` is
@@ -228,13 +237,25 @@ pub const FrameWriter = struct {
             if (end_stream) try self.frameLocked(.data, proto.flag_end_stream, sid, "");
             return;
         }
+        if (data.len <= max_frame) {
+            const flags: u8 = if (end_stream) proto.flag_end_stream else 0;
+            return self.frameLocked(.data, flags, sid, data);
+        }
         var off: usize = 0;
+        var hdrs: [8][9]u8 = undefined;
+        var vecs: [16][]const u8 = undefined;
         while (off < data.len) {
-            const chunk_len = @min(data.len - off, max_frame);
-            const is_last = off + chunk_len == data.len;
-            const flags: u8 = if (end_stream and is_last) proto.flag_end_stream else 0;
-            try self.frameLocked(.data, flags, sid, data[off .. off + chunk_len]);
-            off += chunk_len;
+            var fcount: usize = 0;
+            while (off < data.len and fcount < hdrs.len) : (fcount += 1) {
+                const chunk_len = @min(data.len - off, max_frame);
+                const is_last = off + chunk_len == data.len;
+                const flags: u8 = if (end_stream and is_last) proto.flag_end_stream else 0;
+                proto.putHeader(&hdrs[fcount], chunk_len, .data, flags, sid);
+                vecs[fcount * 2] = &hdrs[fcount];
+                vecs[fcount * 2 + 1] = data[off .. off + chunk_len];
+                off += chunk_len;
+            }
+            try self.w.writeVecAll(vecs[0 .. fcount * 2]);
         }
     }
 
@@ -366,7 +387,7 @@ pub const FrameWriter = struct {
             self.ctrl_mu.unlock(self.io);
             defer self.resetCtrlDrain();
             try self.w.writeAll(self.ctrl_drain.items);
-            self.ctrl_unflushed = true;
+            self.noteDeferredFlushLocked();
         }
     }
 
@@ -405,7 +426,10 @@ pub const FrameWriter = struct {
                 return error.WriteFailed;
             }
             if (self.ctrl_buf.items.len == 0) {
-                if (!self.ctrl_unflushed or self.batch_waiters.load(.acquire) > 0) {
+                const defer_reader = self.reader_batch.load(.seq_cst) and
+                    self.w.buffer.len >= 4096 and
+                    self.w.end <= (self.w.buffer.len * 3) / 4;
+                if (!self.ctrl_unflushed or self.batch_waiters.load(.acquire) > 0 or defer_reader) {
                     self.unlock();
                     self.ctrl_mu.unlock(self.io);
                     return;
@@ -461,6 +485,15 @@ pub const FrameWriter = struct {
         else |e|
             e;
         return self.finishAndUnlockEx(err_opt, fire_callback);
+    }
+
+    /// Clears `reader_batch` and flushes any deferred bytes buffered in `w`.
+    pub fn flushIfPending(self: *FrameWriter, fire_callback: bool) !void {
+        if (self.reader_batch.load(.monotonic)) {
+            self.reader_batch.store(false, .seq_cst);
+        }
+        if (!self.has_unflushed.load(.seq_cst)) return;
+        return self.flush(fire_callback);
     }
 
     pub fn writeSingleFrameThunk(
