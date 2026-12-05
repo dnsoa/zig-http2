@@ -19,6 +19,19 @@ const body_1k: [1024]u8 = @splat('A');
 const body_64k: [64 * 1024]u8 = @splat('B');
 const body_1m: [1024 * 1024]u8 = @splat('C');
 
+fn benchInlineHandler(ctx: *h2.Context) anyerror!bool {
+    const p = ctx.req.path();
+    if (std.mem.eql(u8, p, "/small")) {
+        try ctx.res.send(200, "application/json", small_body);
+        return true;
+    }
+    if (std.mem.eql(u8, p, "/1k")) {
+        try ctx.res.send(200, "application/octet-stream", &body_1k);
+        return true;
+    }
+    return false;
+}
+
 fn benchHandler(ctx: *h2.Context) anyerror!void {
     const p = ctx.req.path();
     if (std.mem.eql(u8, p, "/small")) {
@@ -238,7 +251,7 @@ const PollWriter = struct {
 
     fn drainImpl(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
         const self: *PollWriter = @alignCast(@fieldParentPtr("interface", w));
-        var iovs: [16]std.posix.iovec_const = undefined;
+        var iovs: [32]std.posix.iovec_const = undefined;
         var count: usize = 0;
         if (w.end > 0) {
             iovs[count] = .{ .base = w.buffer.ptr, .len = w.end };
@@ -336,6 +349,7 @@ pub fn main(init: std.process.Init) !void {
         .io = io,
         .gpa = gpa,
         .handler = benchHandler,
+        .inline_handler = benchInlineHandler,
         .config = .{
             .head_timeout_ms = 0,
             .write_timeout_ms = 0,

@@ -50,6 +50,7 @@ pub const Sink = types.Sink;
 pub const Context = types.Context;
 pub const BodyReader = types.BodyReader;
 pub const Handler = types.Handler;
+pub const InlineHandler = types.InlineHandler;
 
 pub const Server = server_mod.Server;
 pub const Config = server_mod.Config;
@@ -84,6 +85,7 @@ test "Stream re-export names the client stream type" {
     // re-export must be exactly the type openStream hands out.
     if (Stream != client_mod.Stream) @compileError("h2.Stream must be the client stream type");
     if (HeaderValueIterator != types.HeaderValueIterator) @compileError("h2.HeaderValueIterator must be types.HeaderValueIterator");
+    if (InlineHandler != types.InlineHandler) @compileError("h2.InlineHandler must be types.InlineHandler");
     if (ConnOptions != server_mod.ConnOptions) @compileError("h2.ConnOptions must be server_mod.ConnOptions");
     if (ReadDeadline != server_mod.ReadDeadline) @compileError("h2.ReadDeadline must be server_mod.ReadDeadline");
     _ = serveConnWithOptions;

@@ -189,6 +189,18 @@ pub const StaticTable = struct {
         return null;
     }
 
+    /// Exact lowercase fast path for `findName` when `lname` is already lowercase.
+    pub fn findNameLower(lname: []const u8) ?usize {
+        if (lname.len > max_name_len) return null;
+        const bucket = name_buckets[lname.len];
+        for (bucket.indices[0..bucket.len]) |idx| {
+            if (mem.eql(u8, entries[idx].name, lname)) {
+                return @as(usize, idx) + 1;
+            }
+        }
+        return null;
+    }
+
     const non_empty_indices = blk: {
         var count: usize = 0;
         for (entries) |e| if (e.value.len > 0) {
@@ -264,9 +276,24 @@ pub const DynamicEntry = struct {
 pub const DynamicTable = struct {
     pub const Slot = struct {
         offset: u32,
-        name_len: u32,
+        name_meta: u32,
         value_len: u32,
         name_hash: u32,
+
+        const name_len_mask: u32 = (1 << 26) - 1;
+
+        pub inline fn packMeta(name_len: usize, static_idx: u8) u32 {
+            const sidx: u32 = if (static_idx <= 61 and name_len <= name_len_mask) static_idx else 0;
+            return @as(u32, @intCast(name_len)) | (sidx << 26);
+        }
+
+        pub inline fn nameLen(self: Slot) usize {
+            return self.name_meta & name_len_mask;
+        }
+
+        pub inline fn staticNameIdx(self: Slot) u8 {
+            return @intCast(self.name_meta >> 26);
+        }
     };
 
     const HashLink = struct {
@@ -367,6 +394,13 @@ pub const DynamicTable = struct {
     /// Adds a new entry to the beginning of the dynamic table using `gpa` only
     /// on initial/growth backing-pool allocation (zero allocations in steady state).
     pub fn addWithAllocator(self: *Self, gpa: Allocator, name: []const u8, value: []const u8) !void {
+        return self.addWithStaticHint(gpa, name, value, null);
+    }
+
+    /// Like `addWithAllocator`, passing an optional pre-resolved `StaticTable`
+    /// 1-based name index (`0` = known non-static, `1..61` = static match,
+    /// `null` = resolve lazily) so `get()` borrows `.rodata` name slices.
+    pub fn addWithStaticHint(self: *Self, gpa: Allocator, name: []const u8, value: []const u8, static_hint: ?u8) !void {
         const str_len = std.math.add(usize, name.len, value.len) catch {
             self.clearAll();
             return;
@@ -382,40 +416,60 @@ pub const DynamicTable = struct {
             return;
         }
 
-        // Pre-allocate required backing buffers BEFORE evicting live entries so an
-        // `OutOfMemory` error leaves `self` completely intact. Also cap `min_storage`
-        // to `maxInt(u32)` so `Slot.offset` never truncates on 64-bit targets.
-        const min_storage = std.math.mul(usize, @max(self.max_size, 64), 2) catch return error.OutOfMemory;
-        if (min_storage > std.math.maxInt(u32)) return error.OutOfMemory;
+        const full_storage = std.math.mul(usize, @max(self.max_size, 64), 2) catch return error.OutOfMemory;
+        if (full_storage > std.math.maxInt(u32) or name.len > Slot.name_len_mask) return error.OutOfMemory;
 
-        var new_storage_opt: ?[]u8 = if (self.storage.len < min_storage)
-            try gpa.alloc(u8, min_storage)
-        else
-            null;
-        errdefer if (new_storage_opt) |buf| gpa.free(buf);
-
-        // Compute surviving count after eviction to decide whether `slots` must grow.
-        // `self.slots.len` is always 0 or a power of 2 so index wrap uses `& mask`.
+        // Compute surviving count/bytes after eviction BEFORE allocating or
+        // mutating live state so an `OutOfMemory` error leaves `self` intact.
         var surv_count = self.count;
         var surv_size = self.current_size;
         const old_slot_mask = self.slots.len -% 1;
         while (surv_count > 0 and surv_size > self.max_size - entry_size) {
             const oldest_phys = (self.head + surv_count - 1) & old_slot_mask;
             const oldest_sl = self.slots[oldest_phys];
-            surv_size -= @as(usize, oldest_sl.name_len) + @as(usize, oldest_sl.value_len) + 32;
+            surv_size -= oldest_sl.nameLen() + @as(usize, oldest_sl.value_len) + 32;
             surv_count -= 1;
         }
+        const surv_str_bytes = surv_size - surv_count * 32;
+        const needed_str_bytes = surv_str_bytes + str_len;
+
+        const fits_current_storage = blk: {
+            if (self.storage.len == 0) break :blk false;
+            if (surv_count == 0 or surv_str_bytes == 0) break :blk str_len <= self.storage.len;
+            const surv_oldest = self.slots[(self.head + surv_count - 1) & old_slot_mask];
+            const oldest_off: usize = surv_oldest.offset;
+            if (self.write_pos > oldest_off) {
+                break :blk (self.write_pos + str_len <= self.storage.len) or (str_len <= oldest_off);
+            }
+            break :blk self.write_pos + str_len <= oldest_off;
+        };
+
+        var new_storage_opt: ?[]u8 = if (!fits_current_storage) blk: {
+            var cap: usize = if (self.storage.len == 0) 512 else self.storage.len;
+            const min_cap = @min(full_storage, @max(needed_str_bytes *| 2, str_len));
+            while (cap < min_cap or cap <= self.storage.len) {
+                if (cap >= full_storage / 2) {
+                    cap = full_storage;
+                    break;
+                }
+                cap *= 2;
+            }
+            if (cap > full_storage) cap = full_storage;
+            break :blk try gpa.alloc(u8, cap);
+        } else null;
+        errdefer if (new_storage_opt) |buf| gpa.free(buf);
+
         var new_slots_opt: ?[]Slot = if (surv_count == self.slots.len) blk: {
-            const min_needed = @max(@as(usize, 16), (self.max_size / 32) + 1);
-            const min_pow2 = std.math.ceilPowerOfTwo(usize, min_needed) catch return error.OutOfMemory;
-            const doubled = if (self.slots.len == 0) @as(usize, 16) else (std.math.mul(usize, self.slots.len, 2) catch return error.OutOfMemory);
-            const new_cap: usize = @max(min_pow2, doubled);
+            const new_cap: usize = if (self.slots.len == 0)
+                16
+            else
+                (std.math.mul(usize, self.slots.len, 2) catch return error.OutOfMemory);
             break :blk try gpa.alloc(Slot, new_cap);
         } else null;
         errdefer if (new_slots_opt) |s| gpa.free(s);
 
-        const need_index_alloc = self.index_enabled and (new_slots_opt != null or self.buckets.len != self.slots.len);
         const index_cap: usize = if (new_slots_opt) |ns| ns.len else self.slots.len;
+        const need_index_alloc = self.index_enabled and index_cap >= 32 and (new_slots_opt != null or self.buckets.len != index_cap);
         var new_buckets_opt: ?[]u32 = if (need_index_alloc) try gpa.alloc(u32, index_cap) else null;
         errdefer if (new_buckets_opt) |b| gpa.free(b);
         var new_links_opt: ?[]HashLink = if (need_index_alloc) try gpa.alloc(HashLink, index_cap) else null;
@@ -427,7 +481,6 @@ pub const DynamicTable = struct {
         }
         if (new_storage_opt) |new_storage| {
             new_storage_opt = null;
-            // Compact live entries oldest-first so physical order matches `write_pos`.
             var pos: usize = 0;
             var rev: usize = self.count;
             const slot_mask = self.slots.len -% 1;
@@ -435,7 +488,7 @@ pub const DynamicTable = struct {
                 rev -= 1;
                 const phys = (self.head + rev) & slot_mask;
                 const sl = &self.slots[phys];
-                const sl_bytes: usize = @as(usize, sl.name_len) + @as(usize, sl.value_len);
+                const sl_bytes: usize = sl.nameLen() + @as(usize, sl.value_len);
                 @memcpy(new_storage[pos .. pos + sl_bytes], self.storage[sl.offset .. sl.offset + sl_bytes]);
                 sl.offset = @intCast(pos);
                 pos += sl_bytes;
@@ -463,7 +516,6 @@ pub const DynamicTable = struct {
             if (self.hash_links.len > 0) gpa.free(self.hash_links);
             self.buckets = new_buckets;
             self.hash_links = new_links;
-            // Rebuild hash chains oldest-first so newest entries sit at bucket heads.
             const slot_mask = self.slots.len - 1;
             var rev: usize = self.count;
             while (rev > 0) {
@@ -473,14 +525,14 @@ pub const DynamicTable = struct {
             }
         }
 
-        if (self.count == 0 or self.write_pos + str_len > self.storage.len) {
+        if (self.count == 0 or surv_str_bytes == 0 or self.write_pos + str_len > self.storage.len) {
             self.write_pos = 0;
         }
         const cur_slot_mask = self.slots.len - 1;
-        if (self.count > 0) {
+        if (self.count > 0 and surv_str_bytes > 0) {
             const oldest = self.slots[(self.head + self.count - 1) & cur_slot_mask];
             const oldest_start: usize = oldest.offset;
-            const oldest_end: usize = oldest_start + oldest.name_len + oldest.value_len;
+            const oldest_end: usize = oldest_start + oldest.nameLen() + oldest.value_len;
             std.debug.assert(self.write_pos + str_len <= oldest_start or self.write_pos >= oldest_end);
         }
 
@@ -489,10 +541,13 @@ pub const DynamicTable = struct {
         if (value.len > 0) @memcpy(self.storage[off + name.len .. off + str_len], value);
         self.write_pos = off + str_len;
 
+        const resolved_sidx: u8 = static_hint orelse
+            if (StaticTable.findNameLower(name)) |idx| @intCast(idx) else 0;
+
         self.head = (self.head -% 1) & cur_slot_mask;
         self.slots[self.head] = .{
             .offset = @intCast(off),
-            .name_len = @intCast(name.len),
+            .name_meta = Slot.packMeta(name.len, resolved_sidx),
             .value_len = @intCast(value.len),
             .name_hash = hashExact(name),
         };
@@ -504,7 +559,11 @@ pub const DynamicTable = struct {
     }
 
     pub fn add(self: *Self, name: []const u8, value: []const u8) !void {
-        return self.addWithAllocator(self.allocator.?, name, value);
+        return self.addWithStaticHint(self.allocator.?, name, value, null);
+    }
+
+    pub fn addWithStatic(self: *Self, name: []const u8, value: []const u8, static_hint: ?u8) !void {
+        return self.addWithStaticHint(self.allocator.?, name, value, static_hint);
     }
 
     /// Evicts the oldest entry (logical index `count - 1`) in O(1) with zero frees.
@@ -516,7 +575,7 @@ pub const DynamicTable = struct {
         }
         const sl = self.slots[tail];
         self.count -= 1;
-        self.current_size -= @as(usize, sl.name_len) + @as(usize, sl.value_len) + 32;
+        self.current_size -= sl.nameLen() + @as(usize, sl.value_len) + 32;
         if (self.count == 0) {
             self.head = 0;
             self.write_pos = 0;
@@ -528,35 +587,41 @@ pub const DynamicTable = struct {
         if (index >= self.count) return null;
         const sl = self.slots[(self.head + index) & (self.slots.len - 1)];
         const n_off: usize = sl.offset;
-        const v_off: usize = n_off + sl.name_len;
+        const n_len = sl.nameLen();
+        const v_off: usize = n_off + n_len;
+        const sidx = sl.staticNameIdx();
         return .{
-            .name = self.storage[n_off .. n_off + sl.name_len],
+            .name = if (sidx != 0) StaticTable.entries[sidx - 1].name else self.storage[n_off .. n_off + n_len],
             .value = self.storage[v_off .. v_off + sl.value_len],
         };
     }
 
     /// Searches the dynamic table (newest-first) for an exact `(name, value)`
-    /// or `name`-only match. Uses O(1) name-hash buckets when `index_enabled`
-    /// is active (encoders), falling back to linear pre-filtered scan otherwise.
+    /// or `name`-only match.
     pub fn find(self: *const Self, name: []const u8, value: []const u8) Match {
+        return self.findWithStatic(name, value, null);
+    }
+
+    pub fn findWithStatic(self: *const Self, name: []const u8, value: []const u8, static_hint: ?u8) Match {
         if (self.count == 0) return .{};
-        const h = hashExact(name);
         const mask = self.slots.len - 1;
         if (self.buckets.len == self.slots.len) {
+            const h = hashExact(name);
             var cur = self.buckets[h & mask];
             var name_only: ?usize = null;
             while (cur != no_slot) {
                 const sl = self.slots[cur];
-                if (sl.name_len == name.len and sl.name_hash == h) {
-                    const n_off: usize = sl.offset;
-                    if (mem.eql(u8, self.storage[n_off .. n_off + sl.name_len], name)) {
-                        const logical_idx = (@as(usize, cur) -% self.head) & mask;
-                        if (name_only == null) name_only = logical_idx;
-                        if (sl.value_len == value.len) {
-                            const v_off: usize = n_off + sl.name_len;
-                            if (mem.eql(u8, self.storage[v_off .. v_off + sl.value_len], value)) {
-                                return .{ .full = logical_idx, .name_only = name_only };
-                            }
+                const name_eq = if (static_hint) |sh|
+                    (if (sh != 0) sl.staticNameIdx() == sh else (sl.staticNameIdx() == 0 and sl.nameLen() == name.len and sl.name_hash == h and mem.eql(u8, self.storage[sl.offset .. sl.offset + name.len], name)))
+                else
+                    (sl.nameLen() == name.len and sl.name_hash == h and mem.eql(u8, self.storage[sl.offset .. sl.offset + name.len], name));
+                if (name_eq) {
+                    const logical_idx = (@as(usize, cur) -% self.head) & mask;
+                    if (name_only == null) name_only = logical_idx;
+                    if (sl.value_len == value.len) {
+                        const v_off: usize = @as(usize, sl.offset) + sl.nameLen();
+                        if (mem.eql(u8, self.storage[v_off .. v_off + sl.value_len], value)) {
+                            return .{ .full = logical_idx, .name_only = name_only };
                         }
                     }
                 }
@@ -565,14 +630,31 @@ pub const DynamicTable = struct {
             return .{ .full = null, .name_only = name_only };
         }
         var name_only: ?usize = null;
+        if (static_hint) |sh| {
+            if (sh != 0) {
+                for (0..self.count) |i| {
+                    const sl = self.slots[(self.head + i) & mask];
+                    if (sl.staticNameIdx() != sh) continue;
+                    if (name_only == null) name_only = i;
+                    if (sl.value_len == value.len) {
+                        const v_off: usize = @as(usize, sl.offset) + sl.nameLen();
+                        if (mem.eql(u8, self.storage[v_off .. v_off + sl.value_len], value)) {
+                            return .{ .full = i, .name_only = name_only };
+                        }
+                    }
+                }
+                return .{ .full = null, .name_only = name_only };
+            }
+        }
+        const h = hashExact(name);
         for (0..self.count) |i| {
             const sl = self.slots[(self.head + i) & mask];
-            if (sl.name_len != name.len or sl.name_hash != h) continue;
+            if (sl.nameLen() != name.len or sl.name_hash != h) continue;
             const n_off: usize = sl.offset;
-            if (!mem.eql(u8, self.storage[n_off .. n_off + sl.name_len], name)) continue;
+            if (!mem.eql(u8, self.storage[n_off .. n_off + name.len], name)) continue;
             if (name_only == null) name_only = i;
             if (sl.value_len == value.len) {
-                const v_off: usize = n_off + sl.name_len;
+                const v_off: usize = n_off + name.len;
                 if (mem.eql(u8, self.storage[v_off .. v_off + sl.value_len], value)) {
                     return .{ .full = i, .name_only = name_only };
                 }
@@ -809,18 +891,23 @@ pub const HuffmanCodec = struct {
             bit_buffer = (bit_buffer << len) | code;
             bit_count += len;
 
-            while (bit_count >= 8) {
-                bit_count -= 8;
-                out[pos] = @intCast((bit_buffer >> bit_count) & 0xFF);
-                pos += 1;
+            if (bit_count >= 32) {
+                bit_count -= 32;
+                std.mem.writeInt(u32, out[pos..][0..4], @truncate(bit_buffer >> bit_count), .big);
+                pos += 4;
             }
         }
 
-        // Pad with EOS prefix bits if needed.
+        while (bit_count >= 8) {
+            bit_count -= 8;
+            out[pos] = @truncate(bit_buffer >> bit_count);
+            pos += 1;
+        }
+
         if (bit_count > 0) {
             const pad_bits: u6 = 8 - bit_count;
             bit_buffer = (bit_buffer << pad_bits) | ((@as(u64, 1) << pad_bits) - 1);
-            out[pos] = @intCast(bit_buffer & 0xFF);
+            out[pos] = @truncate(bit_buffer);
             pos += 1;
         }
         std.debug.assert(pos == out.len);
@@ -963,9 +1050,29 @@ pub const HuffmanCodec = struct {
     /// Decodes Huffman-encoded `data` in a single pass into `out` via the 4-bit
     /// nibble DFA, validating codes and RFC 7541 §5.2 EOS padding.
     pub fn decodeBoundedInto(data: []const u8, out: []u8) !usize {
+        if (data.len == 0) return 0;
         var pos: usize = 0;
         var state: u8 = 0;
         var accept: bool = true;
+
+        // Branchless fast path when `out` has `>= floor(data.len * 8 / 5) + 1` bytes
+        // (`flag_emit == 1`, so `pos += flags & flag_emit` advances without branches).
+        const max_syms = (data.len *| 8) / 5;
+        if (max_syms < std.math.maxInt(usize) and out.len >= max_syms + 1) {
+            for (data) |byte| {
+                const t1 = nibble_table[state][byte >> 4];
+                out[pos] = t1.sym;
+                pos += t1.flags & flag_emit;
+                const t2 = nibble_table[t1.next_state][byte & 0x0f];
+                out[pos] = t2.sym;
+                pos += t2.flags & flag_emit;
+                if (((t1.flags | t2.flags) & flag_fail) != 0) return error.InvalidHuffmanCode;
+                state = t2.next_state;
+                accept = (t2.flags & flag_accept) != 0;
+            }
+            if (!accept) return error.InvalidHuffmanPadding;
+            return pos;
+        }
 
         for (data) |byte| {
             const t1 = nibble_table[state][byte >> 4];
@@ -995,7 +1102,18 @@ pub const HuffmanCodec = struct {
     pub fn decodeExactInto(data: []const u8, out: []u8) void {
         var pos: usize = 0;
         var state: u8 = 0;
-        for (data) |byte| {
+        var i: usize = 0;
+        while (i < data.len and pos + 2 <= out.len) : (i += 1) {
+            const byte = data[i];
+            const t1 = nibble_table[state][byte >> 4];
+            out[pos] = t1.sym;
+            pos += t1.flags & flag_emit;
+            const t2 = nibble_table[t1.next_state][byte & 0x0f];
+            out[pos] = t2.sym;
+            pos += t2.flags & flag_emit;
+            state = t2.next_state;
+        }
+        for (data[i..]) |byte| {
             const t1 = nibble_table[state][byte >> 4];
             if ((t1.flags & flag_emit) != 0) {
                 out[pos] = t1.sym;
@@ -1015,7 +1133,7 @@ pub const HuffmanCodec = struct {
     /// intermediate `ArrayList` reallocations).
     pub fn decode(data: []const u8, allocator: Allocator) ![]u8 {
         if ((data.len *| 8) / 5 <= 512) {
-            var stack: [512]u8 = undefined;
+            var stack: [513]u8 = undefined;
             const n = try decodeBoundedInto(data, &stack);
             return allocator.dupe(u8, stack[0..n]);
         }
@@ -1034,11 +1152,10 @@ pub const HuffmanCodec = struct {
 
         for (data) |byte| {
             const t1 = nibble_table[state][byte >> 4];
-            if ((t1.flags & flag_fail) != 0) return error.InvalidHuffmanCode;
             decoded_len += t1.flags & flag_emit;
             const t2 = nibble_table[t1.next_state][byte & 0x0f];
-            if ((t2.flags & flag_fail) != 0) return error.InvalidHuffmanCode;
             decoded_len += t2.flags & flag_emit;
+            if (((t1.flags | t2.flags) & flag_fail) != 0) return error.InvalidHuffmanCode;
             state = t2.next_state;
             accept = (t2.flags & flag_accept) != 0;
         }
@@ -1113,12 +1230,12 @@ test "Batch 2: canonical Huffman 256-byte round-trip and DynamicTable OOM preser
 test "CDN audit: DynamicTable uses power-of-2 slots and Huffman 4-bit nibble DFA enforces RFC 7541 §5.2" {
     const testing = std.testing;
 
-    // 1. DynamicTable slot capacity is always a power of 2 (eliminating `% 129` udiv).
+    // 1. DynamicTable slot capacity starts at 16 and stays a power of 2 across growth.
     var dt: DynamicTable = .{ .max_size = 4096 };
     defer dt.deinitWithAllocator(testing.allocator);
     try dt.addWithAllocator(testing.allocator, "x-cdn", "edge-1");
     try testing.expect(std.math.isPowerOfTwo(dt.slots.len));
-    try testing.expectEqual(@as(usize, 256), dt.slots.len);
+    try testing.expectEqual(@as(usize, 16), dt.slots.len);
     for (0..200) |i| {
         var nbuf: [16]u8 = undefined;
         var vbuf: [32]u8 = undefined;

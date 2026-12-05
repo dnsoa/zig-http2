@@ -224,6 +224,8 @@ pub const Server = struct {
     io: Io,
     gpa: std.mem.Allocator,
     handler: types.Handler,
+    /// Optional non-blocking reader-thread fast path for bodyless requests (`!ctx.has_body`).
+    inline_handler: ?types.InlineHandler = null,
     config: Config = .{},
     /// Opaque shared state handed to each handler via Context.userdata.
     userdata: ?*anyopaque = null,
@@ -477,79 +479,82 @@ const H2Stream = struct {
     /// once past half the initial window. rx_mu.
     recv_pending: i64 = 0,
 
-    /// Per-RPC deadline (absolute awake-clock timestamp), guarded by `deadline_mu`.
-    deadline: ?Io.Timestamp = null,
-    deadline_mu: Io.Mutex = .init,
+    /// Per-RPC deadline (awake-clock ns clamped to `i64`; `deadline_none` = disarmed).
+    deadline_ns: std.atomic.Value(i64) = .init(deadline_none),
+    io_waiters: std.atomic.Value(u32) = .init(0),
     timed_out: std.atomic.Value(bool) = .init(false),
-    /// Set by the worker as it exits (one-way, never cleared); the watchdog
-    /// uses it to distinguish "worker finished" from "re-armed".
-    done: std.atomic.Value(bool) = .init(false),
-    /// Whether the watchdog has been started (worker-thread-only; no lock needed).
-    armed: bool = false,
-    /// Merged wakeup: set when the worker finishes (after setting `done`) or
-    /// when `armDeadline` re-arms; the watchdog `reset`s it after handling.
-    wake_event: Io.Event = .unset,
-    /// Ownership reference count: `1` for the stream worker (`runStream`),
-    /// incremented to `2` when `deadlineWaiter` spawns. Whichever task drops
-    /// `refs` from `1 -> 0` calls `conn.recycleStream(st)`, completely
-    /// eliminating post-signal `Event.set` / `futexWake` UAF on `st`.
-    refs: std.atomic.Value(u32) = .init(1),
 
     /// Total response DATA bytes written to the wire and optional committed
     /// `content-length` header value (`null` when omitted or body forbidden).
     committed_content_length: ?u64 = null,
     tx_body_bytes: u64 = 0,
 
+    const deadline_none: i64 = std.math.maxInt(i64);
+    const max_cond_wait_slice_ns: i64 = 24 * std.time.ns_per_hour;
     const close_flag_rx: u8 = 1 << 0;
     const close_flag_tx: u8 = 1 << 1;
     const close_flag_both: u8 = close_flag_rx | close_flag_tx;
 
-    /// Sets/tightens/extends the per-RPC deadline; the first call starts the
-    /// watchdog, subsequent calls wake it up to re-read the new deadline.
-    /// Only called from this stream's worker thread (handler → ctx.setDeadline).
+    inline fn clampDeadlineNs64(ns: i96) i64 {
+        return @intCast(std.math.clamp(ns, std.math.minInt(i64), deadline_none - 1));
+    }
+
     fn armDeadline(self: *H2Stream, deadline: Io.Timestamp) void {
         if (self.timed_out.load(.acquire)) return;
         const conn = self.conn;
-        if (Io.Timestamp.now(conn.io, .awake).nanoseconds >= deadline.nanoseconds) {
-            self.deadline_mu.lockUncancelable(conn.io);
-            self.deadline = deadline;
-            if (self.armed) self.wake_event.set(conn.io);
-            self.deadline_mu.unlock(conn.io);
+        const dl_ns = clampDeadlineNs64(deadline.nanoseconds);
+        self.deadline_ns.store(dl_ns, .seq_cst);
+        if (Io.Timestamp.now(conn.io, .awake).nanoseconds >= @as(i96, dl_ns)) {
             fireDeadline(self);
             return;
         }
-        self.deadline_mu.lockUncancelable(conn.io);
-        self.deadline = deadline; // write the deadline (source of truth) first
-        if (self.armed) {
-            self.wake_event.set(conn.io); // wake the existing watchdog under `deadline_mu`
-            self.deadline_mu.unlock(conn.io);
-            return;
-        }
-        self.armed = true;
-        _ = self.refs.fetchAdd(1, .acq_rel);
-        self.deadline_mu.unlock(conn.io);
-        if (!spawnTask(conn, deadlineWaiter, .{self})) {
-            self.deadline_mu.lockUncancelable(conn.io);
-            self.armed = false;
-            self.deadline_mu.unlock(conn.io);
-            _ = self.refs.fetchSub(1, .acq_rel);
+        if (self.io_waiters.load(.seq_cst) > 0) {
+            self.rx_mu.lockUncancelable(conn.io);
+            self.rx_cond.broadcast(conn.io);
+            self.rx_mu.unlock(conn.io);
+            conn.wakeStreamSender(self);
         }
     }
 
     fn isDeadlineExpired(self: *H2Stream) bool {
         if (self.timed_out.load(.acquire)) return true;
-        if (!self.armed and self.deadline != null) {
-            self.deadline_mu.lockUncancelable(self.conn.io);
-            const dl_opt = self.deadline;
-            self.deadline_mu.unlock(self.conn.io);
-            if (dl_opt) |dl| {
-                if (Io.Timestamp.now(self.conn.io, .awake).nanoseconds >= dl.nanoseconds) {
-                    self.timed_out.store(true, .release);
-                    return true;
-                }
+        const dl_ns = self.deadline_ns.load(.acquire);
+        if (dl_ns != deadline_none) {
+            if (Io.Timestamp.now(self.conn.io, .awake).nanoseconds >= @as(i96, dl_ns)) {
+                self.timed_out.store(true, .release);
+                return true;
             }
         }
         return false;
+    }
+
+    fn waitStreamCond(self: *H2Stream, cond: *Io.Condition, mutex: *Io.Mutex) void {
+        const conn = self.conn;
+        _ = self.io_waiters.fetchAdd(1, .seq_cst);
+        defer _ = self.io_waiters.fetchSub(1, .seq_cst);
+        const dl_ns = self.deadline_ns.load(.seq_cst);
+        if (dl_ns == deadline_none) {
+            cond.waitUncancelable(conn.io, mutex);
+            return;
+        }
+        const now_ns = Io.Timestamp.now(conn.io, .awake).nanoseconds;
+        if (now_ns >= @as(i96, dl_ns)) {
+            self.timed_out.store(true, .release);
+            return;
+        }
+        const rem_ns = @min(@as(i96, dl_ns) - now_ns, @as(i96, max_cond_wait_slice_ns));
+        const prev_prot = conn.io.swapCancelProtection(.blocked);
+        defer _ = conn.io.swapCancelProtection(prev_prot);
+        cond.waitTimeout(conn.io, mutex, .{
+            .duration = .{ .raw = .{ .nanoseconds = rem_ns }, .clock = .awake },
+        }) catch |err| switch (err) {
+            error.Timeout => {
+                if (Io.Timestamp.now(conn.io, .awake).nanoseconds >= @as(i96, self.deadline_ns.load(.acquire))) {
+                    self.timed_out.store(true, .release);
+                }
+            },
+            error.Canceled => unreachable,
+        };
     }
 
     fn arena(self: *H2Stream) std.mem.Allocator {
@@ -619,7 +624,7 @@ const H2Stream = struct {
                     continue;
                 }
             }
-            self.rx_cond.waitUncancelable(conn.io, &self.rx_mu);
+            self.waitStreamCond(&self.rx_cond, &self.rx_mu);
         }
     }
 
@@ -698,7 +703,7 @@ const H2Stream = struct {
                                 continue;
                             }
                         }
-                        self.send_cond.waitUncancelable(conn.io, &conn.send_mu);
+                        self.waitStreamCond(&self.send_cond, &conn.send_mu);
                         continue;
                     }
                     const remaining = total_len - off;
@@ -719,7 +724,7 @@ const H2Stream = struct {
                             }
                             self.waiting_conn_window = true;
                             defer self.waiting_conn_window = false;
-                            conn.send_cond.waitUncancelable(conn.io, &conn.send_mu);
+                            self.waitStreamCond(&conn.send_cond, &conn.send_mu);
                             continue;
                         }
                         const avail = @min(self.send_window, conn.send_window);
@@ -744,7 +749,7 @@ const H2Stream = struct {
                         }
                         self.waiting_conn_window = true;
                         defer self.waiting_conn_window = false;
-                        conn.send_cond.waitUncancelable(conn.io, &conn.send_mu);
+                        self.waitStreamCond(&conn.send_cond, &conn.send_mu);
                         continue;
                     }
                     if (conn.sched.top()) |top| {
@@ -757,7 +762,7 @@ const H2Stream = struct {
                                 conn.notePeerWaitEnd();
                                 waiting = false;
                             }
-                            self.send_cond.waitUncancelable(conn.io, &conn.send_mu);
+                            self.waitStreamCond(&self.send_cond, &conn.send_mu);
                             continue;
                         }
                     }
@@ -846,54 +851,10 @@ fn fireDeadline(st: *H2Stream) void {
     conn.wakeStreamSender(st);
 }
 
-/// Watchdog task: blocks on a single `wake_event` until the deadline arrives,
-/// the worker finishes, or the deadline is re-armed. No polling, no nested
-/// task spawning (`waitTimeout` is a single underlying `futexWaitTimeout`).
-fn deadlineWaiter(st: *H2Stream) void {
-    const conn = st.conn;
-    while (true) {
-        st.deadline_mu.lockUncancelable(conn.io);
-        if (st.done.load(.acquire)) {
-            st.deadline_mu.unlock(conn.io);
-            break;
-        }
-        const dl = st.deadline.?;
-        // Safe: `deadlineWaiter` is the sole waiter on `wake_event`, and every
-        // producer (`armDeadline`, `runStream`) calls `wake_event.set()` while
-        // holding `deadline_mu`. Resetting under `deadline_mu` eliminates both
-        // concurrent `reset()`/`set()` races and StoreLoad lost wakeups.
-        st.wake_event.reset();
-        st.deadline_mu.unlock(conn.io);
-
-        st.wake_event.waitTimeout(conn.io, .{ .deadline = dl.withClock(.awake) }) catch |err| switch (err) {
-            error.Timeout => {
-                // Timer fired or spurious wakeup: re-check against the current deadline.
-                const now = Io.Timestamp.now(conn.io, .awake);
-                st.deadline_mu.lockUncancelable(conn.io);
-                const done = st.done.load(.acquire);
-                const cur = st.deadline.?;
-                st.deadline_mu.unlock(conn.io);
-                if (done) break;
-                if (now.nanoseconds >= cur.nanoseconds) {
-                    fireDeadline(st);
-                    break;
-                }
-                continue; // spurious wakeup / deadline extended → re-wait with the latest dl
-            },
-            else => break, // error.Canceled → exit without firing
-        };
-    }
-    // Drop our reference to `st` (recycling/destroying only if `runStream` has
-    // already finished and dropped its own reference): zero futexWake UAF.
-    conn.releaseStreamRef(st);
-    // The watchdog is also a spawnTask-counted task; give back the count on exit
-    // (touches only `conn`):
-    conn.decrementActiveWorkers();
-}
-
 /// Response sink that frames a handler's output onto an HTTP/2 stream.
 const H2Sink = struct {
     stream: *H2Stream,
+    inline_mode: bool = false,
 
     const vtable: types.Sink.Vtable = .{
         .sendHead = sendHead,
@@ -911,10 +872,11 @@ const H2Sink = struct {
 
     fn sendInformational(ctx: *anyopaque, status_code: u16, headers: []const types.Header) anyerror!void {
         const self: *H2Sink = @ptrCast(@alignCast(ctx));
+        if (self.inline_mode) return error.WouldBlockInline;
         const st = self.stream;
         if (st.isDeadlineExpired()) return error.DeadlineExceeded;
         if (st.reset.load(.acquire) or st.conn.closing.load(.acquire)) return error.StreamReset;
-        _ = try st.conn.encodeAndWriteResponse(st, status_code, headers, null, true, "", false, false);
+        _ = try st.conn.encodeAndWriteResponseEx(st, status_code, headers, null, true, "", false, false, false, true);
     }
 
     fn isValidFinalStatus(status_code: u16) bool {
@@ -934,13 +896,14 @@ const H2Sink = struct {
 
     fn sendHead(ctx: *anyopaque, res: *types.Response) anyerror!void {
         const self: *H2Sink = @ptrCast(@alignCast(ctx));
+        if (self.inline_mode and !res.allow_post_deadline_head) return error.WouldBlockInline;
         const st = self.stream;
         if (st.isDeadlineExpired() and !res.allow_post_deadline_head) return error.DeadlineExceeded;
         if (st.reset.load(.acquire) or st.conn.closing.load(.acquire)) return error.StreamReset;
         if (!isValidFinalStatus(res.status_code)) return error.InvalidHeader;
         const forbid_cl = contentLengthForbidden(st, res.status_code);
         const cl = if (forbid_cl) null else res.content_length;
-        _ = try st.conn.encodeAndWriteResponse(st, res.status_code, res.extra.items, cl, forbid_cl, "", false, false);
+        _ = try st.conn.encodeAndWriteResponseEx(st, res.status_code, res.extra.items, cl, forbid_cl, "", false, false, self.inline_mode, true);
     }
 
     fn writeBody(ctx: *anyopaque, res: *types.Response, bytes: []const u8) anyerror!void {
@@ -951,6 +914,7 @@ const H2Sink = struct {
             if (st.reset.load(.acquire) or st.conn.closing.load(.acquire)) return error.StreamReset;
             return;
         }
+        if (self.inline_mode) return error.WouldBlockInline;
         if (st.committed_content_length) |cl| {
             const next_total = std.math.add(u64, st.tx_body_bytes, bytes.len) catch return error.ContentLengthMismatch;
             if (next_total > cl) return error.ContentLengthMismatch;
@@ -966,6 +930,7 @@ const H2Sink = struct {
             if (st.reset.load(.acquire) or st.conn.closing.load(.acquire)) return error.StreamReset;
             return;
         }
+        if (self.inline_mode) return error.WouldBlockInline;
         if (st.committed_content_length) |cl| {
             var total: u64 = 0;
             for (slices) |s| {
@@ -979,6 +944,7 @@ const H2Sink = struct {
 
     fn flushSink(ctx: *anyopaque, _: *types.Response) anyerror!void {
         const self: *H2Sink = @ptrCast(@alignCast(ctx));
+        if (self.inline_mode) return error.WouldBlockInline;
         const st = self.stream;
         if (st.isDeadlineExpired()) return error.DeadlineExceeded;
         if (st.reset.load(.acquire) or st.conn.closing.load(.acquire)) return error.StreamReset;
@@ -1007,13 +973,13 @@ const H2Sink = struct {
         if (body.len == 0 or body_forbidden) {
             // Allow header-only completion (e.g. gRPC Trailers-Only DEADLINE_EXCEEDED
             // or empty 504) after `DeadlineExceeded`, matching `sendHead` + `finish`.
-            _ = try conn.encodeAndWriteResponse(st, res.status_code, res.extra.items, cl, forbid_cl, "", true, false);
+            _ = try conn.encodeAndWriteResponseEx(st, res.status_code, res.extra.items, cl, forbid_cl, "", true, false, self.inline_mode, true);
             st.response_finished.store(true, .release);
             return;
         }
         if (st.isDeadlineExpired()) return error.DeadlineExceeded;
 
-        const first_n = try conn.encodeAndWriteResponse(st, res.status_code, res.extra.items, cl, forbid_cl, body, true, true);
+        const first_n = try conn.encodeAndWriteResponseEx(st, res.status_code, res.extra.items, cl, forbid_cl, body, true, true, self.inline_mode, true);
         res.head_sent = true;
         errdefer res.body_bytes +|= @as(u64, first_n);
         if (first_n < body.len) {
@@ -1032,7 +998,7 @@ const H2Sink = struct {
             }
         }
         if (res.trailers.items.len > 0 and res.status_code != 204 and res.status_code != 304) {
-            try st.conn.encodeAndWriteTrailers(st, res.trailers.items);
+            try st.conn.encodeAndWriteTrailersEx(st, res.trailers.items, true);
         } else {
             try st.endStream();
         }
@@ -1193,11 +1159,25 @@ const Connection = struct {
     close_event: Io.Event = .unset,
     /// Reusable inbound frame payload scratch buffer (reader-thread-only, #41).
     rx_scratch: std.ArrayList(u8) = .empty,
+    /// Reader-thread-only warm `H2Stream` + `Arena` for `Server.inline_handler`
+    /// and pipelined batch timestamp cache (`0` outside buffered read batches).
+    inline_stream: ?*H2Stream = null,
+    batch_now_ns: i64 = 0,
     /// Unacknowledged server `SETTINGS` frames sent (initialized to 1 for initial
     /// `sendOurSettings`). Unsolicited `SETTINGS(ACK)` frames count toward `flood`.
     unacked_settings_sent: u32 = 1,
     /// Control-frame and empty-DATA flood accounting (reader-thread-only, #36).
     flood: FloodGuard = .{},
+
+    inline fn readerNowNs64(self: *const Connection) i64 {
+        if (self.batch_now_ns != 0) return self.batch_now_ns;
+        return clampAwakeNs64(Io.Timestamp.now(self.io, .awake).nanoseconds);
+    }
+
+    inline fn flushInlineBatch(self: *Connection, fire_callback: bool) !void {
+        self.batch_now_ns = 0;
+        return self.cw.flushIfPending(fire_callback);
+    }
 
     inline fn noteStreamProgress(self: *Connection) void {
         if (!self.draining_atomic.load(.acquire)) return;
@@ -1213,11 +1193,20 @@ const Connection = struct {
         if (need_idle) self.last_activity_ns.store(now_ns, .release);
     }
 
+    inline fn noteOutboundActivityReader(self: *Connection) void {
+        const need_idle = self.srv.config.idle_timeout_ms > 0;
+        const need_prog = self.draining;
+        if (!need_idle and !need_prog) return;
+        const now_ns = self.readerNowNs64();
+        if (need_prog) self.last_stream_progress_ns.store(now_ns, .release);
+        if (need_idle) self.last_activity_ns.store(now_ns, .release);
+    }
+
     inline fn noteInboundRx(self: *Connection, substantive: bool) void {
         const need_ka = self.srv.config.keepalive_time_ms > 0;
         const need_idle = substantive and self.srv.config.idle_timeout_ms > 0;
         if (!need_ka and !need_idle) return;
-        const now_ns = clampAwakeNs64(Io.Timestamp.now(self.io, .awake).nanoseconds);
+        const now_ns = self.readerNowNs64();
         if (need_ka) {
             self.last_rx_ns.store(now_ns, .release);
             self.ka_ping_outstanding.store(false, .release);
@@ -1232,7 +1221,7 @@ const Connection = struct {
         const need_idle = self.srv.config.idle_timeout_ms > 0;
         const need_prog = self.draining;
         if (!need_ka and !need_idle and !need_prog) return;
-        const now_ns = clampAwakeNs64(Io.Timestamp.now(self.io, .awake).nanoseconds);
+        const now_ns = self.readerNowNs64();
         if (need_ka) {
             self.last_rx_ns.store(now_ns, .release);
             self.ka_ping_outstanding.store(false, .release);
@@ -1369,18 +1358,48 @@ const Connection = struct {
         return st;
     }
 
+    fn acquireInlineStream(self: *Connection, sid: u31) ?*H2Stream {
+        if (self.inline_stream) |st| {
+            self.inline_stream = null;
+            const saved_arena = st.arena_state;
+            const saved_rx = st.rx_buf;
+            st.* = .{
+                .conn = self,
+                .id = sid,
+                .arena_state = saved_arena,
+                .req = .{},
+                .send_window = self.peer.initial_window_size,
+                .recv_window = @intCast(clampInitialWindow(self.srv.config.initial_window_size)),
+                .rx_buf = saved_rx,
+                .slot_counted = false,
+            };
+            return st;
+        }
+        const st = self.acquireStream(sid, null) orelse return null;
+        st.slot_counted = false;
+        return st;
+    }
+
+    fn recycleInlineStream(self: *Connection, st: *H2Stream) void {
+        std.debug.assert(!st.slot_counted and st.global_shard == null and st.rx_trailers.len == 0 and st.rx_buf.len == 0);
+        if (self.inline_stream == null and self.effectiveStreamPoolCap() > 0 and !self.closing.load(.acquire)) {
+            if (!st.arena_state.reset(.{ .retain_with_limit = 32 * 1024 })) {
+                _ = st.arena_state.reset(.free_all);
+            }
+            self.inline_stream = st;
+            return;
+        }
+        st.rx_buf.deinit(self.gpa);
+        st.arena_state.deinit();
+        self.gpa.destroy(st);
+    }
+
     inline fn rxRetainCap(self: *const Connection) usize {
         return @max(proto2.rx_ring_retain_cap, @as(usize, effectiveMaxFrameSize(self.srv.config)) * 2);
     }
 
     inline fn effectiveStreamPoolCap(self: *const Connection) usize {
         return @min(@as(usize, self.srv.config.stream_pool_cap), stream_pool_cap);
-    }
-
-    inline fn releaseStreamRef(self: *Connection, st: *H2Stream) void {
-        if (st.refs.fetchSub(1, .acq_rel) == 1) {
-            self.recycleStream(st);
-        }
     }
 
     fn recycleStream(self: *Connection, st: *H2Stream) void {
@@ -1427,6 +1446,12 @@ const Connection = struct {
     fn deinit(self: *Connection) void {
         self.joinAllFallbackThreads();
         self.fallback_threads.deinit(self.gpa);
+        if (self.inline_stream) |st| {
+            st.rx_buf.deinit(self.gpa);
+            st.arena_state.deinit();
+            self.gpa.destroy(st);
+            self.inline_stream = null;
+        }
         for (self.stream_pool[0..self.stream_pool_len]) |st_opt| {
             if (st_opt) |st| {
                 st.rx_buf.deinit(self.gpa);
@@ -1792,6 +1817,25 @@ const Connection = struct {
         end_stream: bool,
         reserve_body_window: bool,
     ) !usize {
+        return self.encodeAndWriteResponseEx(st, status_code, headers, auto_cl, forbid_cl, body, end_stream, reserve_body_window, false, false);
+    }
+
+    fn encodeAndWriteResponseEx(
+        self: *Connection,
+        st: *H2Stream,
+        status_code: u16,
+        headers: []const types.Header,
+        auto_cl: ?u64,
+        forbid_cl: bool,
+        body: []const u8,
+        end_stream: bool,
+        reserve_body_window: bool,
+        inline_only: bool,
+        prevalidated: bool,
+    ) !usize {
+        if (inline_only and reserve_body_window and body.len > max_write_batch) {
+            return error.WouldBlockInline;
+        }
         const sid = st.id;
         const alloc = self.cw.gpa orelse self.gpa;
         self.cw.lockForBatch();
@@ -1817,8 +1861,46 @@ const Connection = struct {
         }
         // Reload peer `SETTINGS_MAX_FRAME_SIZE` AFTER draining queued `SETTINGS(ACK)`.
         const max: usize = self.peer.max_frame_size.load(.acquire);
+
+        var data_slice: []const u8 = body;
+        var chunk_end_stream = end_stream;
+        var reserved_n: usize = 0;
+        if (reserve_body_window) {
+            const batch_cap: i64 = @intCast(@max(max_write_batch, max));
+            self.send_mu.lockUncancelable(self.io);
+            const avail = @min(st.send_window, self.send_window);
+            if (avail > 0 and self.canSendImmediateLocked(st)) {
+                const cap: i64 = if (self.sched.count > 0) @intCast(max) else batch_cap;
+                const want: i64 = @intCast(@min(body.len, @as(usize, @intCast(@min(avail, cap)))));
+                if (!inline_only or @as(usize, @intCast(want)) == body.len) {
+                    st.send_window -= want;
+                    self.send_window -= want;
+                    reserved_n = @intCast(want);
+                }
+            }
+            self.send_mu.unlock(self.io);
+            if (inline_only and reserved_n < body.len) {
+                try self.cw.finishAndUnlock(null);
+                return error.WouldBlockInline;
+            }
+            data_slice = body[0..reserved_n];
+            chunk_end_stream = end_stream and (reserved_n == body.len);
+        }
+
         self.cw.hpack_buf.clearRetainingCapacity();
-        self.cw.enc.encodeResponseEx(alloc, &self.cw.hpack_buf, status_code, headers, auto_cl, forbid_cl) catch |err| {
+        const enc_res = if (prevalidated)
+            self.cw.enc.encodeResponseExUnchecked(alloc, &self.cw.hpack_buf, status_code, headers, auto_cl, forbid_cl)
+        else
+            self.cw.enc.encodeResponseEx(alloc, &self.cw.hpack_buf, status_code, headers, auto_cl, forbid_cl);
+        enc_res catch |err| {
+            if (reserved_n > 0) {
+                self.send_mu.lockUncancelable(self.io);
+                st.send_window = @min(@as(i64, 0x7fff_ffff), st.send_window + @as(i64, @intCast(reserved_n)));
+                self.send_window = @min(@as(i64, 0x7fff_ffff), self.send_window + @as(i64, @intCast(reserved_n)));
+                self.send_cond.broadcast(self.io);
+                self.sched.wakeNext(self.io, self.send_window);
+                self.send_mu.unlock(self.io);
+            }
             self.cw.resetHpackBuf(self.gpa);
             if (err == error.InvalidHeader) {
                 try self.cw.finishAndUnlock(null);
@@ -1828,26 +1910,8 @@ const Connection = struct {
             return err;
         };
 
-        var data_slice: []const u8 = body;
-        var chunk_end_stream = end_stream;
-        if (reserve_body_window) {
-            const batch_cap: i64 = @intCast(@max(max_write_batch, max));
-            var first_n: usize = 0;
-            self.send_mu.lockUncancelable(self.io);
-            const avail = @min(st.send_window, self.send_window);
-            if (avail > 0 and self.canSendImmediateLocked(st)) {
-                const cap: i64 = if (self.sched.count > 0) @intCast(max) else batch_cap;
-                const want: i64 = @intCast(@min(body.len, @as(usize, @intCast(@min(avail, cap)))));
-                st.send_window -= want;
-                self.send_window -= want;
-                first_n = @intCast(want);
-            }
-            self.send_mu.unlock(self.io);
-            data_slice = body[0..first_n];
-            chunk_end_stream = end_stream and (first_n == body.len);
-        }
         if (chunk_end_stream) {
-            self.noteOutboundActivity();
+            if (inline_only) self.noteOutboundActivityReader() else self.noteOutboundActivity();
             self.markStreamHalfClosed(st, H2Stream.close_flag_tx);
         }
         const hdr_frames = @max(@as(usize, 1), (self.cw.hpack_buf.items.len + max - 1) / max);
@@ -1859,7 +1923,7 @@ const Connection = struct {
             if (data_slice.len > 0) {
                 self.cw.writeDataFramesLocked(sid, data_slice, true, max) catch |e| break :blk e;
             }
-            self.cw.ctrl_unflushed = true;
+            self.cw.noteDeferredFlushLocked();
             break :blk null;
         } else if (runTimed(self.io, self.cw.write_timeout_ms, writeHeadersAndDataThunk, .{ &self.cw, sid, max, self.cw.hpack_buf.items, data_slice, chunk_end_stream })) |_|
             null
@@ -1879,7 +1943,9 @@ const Connection = struct {
             st.committed_content_length = resolved_cl;
             st.tx_body_bytes +|= @as(u64, data_slice.len);
         }
-        if (!chunk_end_stream) self.noteOutboundActivity();
+        if (!chunk_end_stream) {
+            if (inline_only) self.noteOutboundActivityReader() else self.noteOutboundActivity();
+        }
         return data_slice.len;
     }
 
@@ -1887,6 +1953,15 @@ const Connection = struct {
         self: *Connection,
         st: *H2Stream,
         trailers: []const types.Header,
+    ) !void {
+        return self.encodeAndWriteTrailersEx(st, trailers, false);
+    }
+
+    fn encodeAndWriteTrailersEx(
+        self: *Connection,
+        st: *H2Stream,
+        trailers: []const types.Header,
+        prevalidated: bool,
     ) !void {
         const sid = st.id;
         const alloc = self.cw.gpa orelse self.gpa;
@@ -1906,7 +1981,11 @@ const Connection = struct {
         }
         const max: usize = self.peer.max_frame_size.load(.acquire);
         self.cw.hpack_buf.clearRetainingCapacity();
-        self.cw.enc.encodeTrailers(alloc, &self.cw.hpack_buf, trailers) catch |err| {
+        const enc_res = if (prevalidated)
+            self.cw.enc.encodeTrailersUnchecked(alloc, &self.cw.hpack_buf, trailers)
+        else
+            self.cw.enc.encodeTrailers(alloc, &self.cw.hpack_buf, trailers);
+        enc_res catch |err| {
             self.cw.resetHpackBuf(self.gpa);
             if (err == error.InvalidHeader) {
                 try self.cw.finishAndUnlock(null);
@@ -2110,6 +2189,7 @@ fn readSliceTimed(conn: *Connection, r: *Io.Reader, buf: []u8, ms: u64) !void {
 /// `conn.closing`, drain completion, and `drain_timeout_ms`.
 fn readSliceTimedNs(conn: *Connection, r: *Io.Reader, buf: []u8, ns: i96) !void {
     if (r.bufferedLen() >= buf.len) return r.readSliceAll(buf);
+    try conn.flushInlineBatch(true);
     if (conn.read_deadline) |rd| {
         return readSliceTimedTransport(conn, rd, r, buf, ns);
     }
@@ -2337,7 +2417,7 @@ fn waitStopSlice(srv: *Server, conn_opt: ?*const Connection, earliest_dl: ?i96) 
 }
 
 const IdleStep = union(enum) {
-    wait: ?i96,
+    wait: struct { deadline_ns: ?i96, now_ns: i96 },
     timeout,
     aborted,
     canceled,
@@ -2360,8 +2440,12 @@ const IdleMonitor = struct {
             @min(cfg.keepalive_time_ms, 20_000)
         else
             20_000;
+        const start_ns: i96 = if (idle_timeout_ms > 0 and conn.last_activity_ns.load(.acquire) == 0)
+            Io.Timestamp.now(conn.io, .awake).nanoseconds
+        else
+            0;
         return .{
-            .start_ns = Io.Timestamp.now(conn.io, .awake).nanoseconds,
+            .start_ns = start_ns,
             .idle_ns = if (idle_timeout_ms > 0) @as(i96, idle_timeout_ms) * std.time.ns_per_ms else null,
             .ka_time_ns = if (allow_keepalive and cfg.keepalive_time_ms > 0)
                 @as(i96, cfg.keepalive_time_ms) * std.time.ns_per_ms
@@ -2372,13 +2456,11 @@ const IdleMonitor = struct {
     }
 
     fn step(self: *const IdleMonitor, conn: *Connection, active_recheck_ns: i96) IdleStep {
-        // Re-read `last_activity_ns` on every iteration so stream completions
-        // (`recycleStream`) and outbound stream writes extend the idle deadline.
-        // Do not fire `idle_timeout_ms` while at least one active stream is
-        // actively computing or streaming (`active_stream_slots > peer_waiters`);
-        // instead re-check after a bounded slice so truly idle or peer-stalled
-        // connections still time out cleanly.
+        if (self.idle_ns == null and self.ka_time_ns == null) {
+            return .{ .wait = .{ .deadline_ns = null, .now_ns = 0 } };
+        }
         const now0 = Io.Timestamp.now(conn.io, .awake).nanoseconds;
+        var cur_now = now0;
         var deadline_ns: ?i96 = if (self.idle_ns) |ins| blk: {
             const act_raw = conn.last_activity_ns.load(.acquire);
             const anchor_ns: i96 = if (act_raw > 0) @as(i96, act_raw) else self.start_ns;
@@ -2403,17 +2485,13 @@ const IdleMonitor = struct {
             } else {
                 const probe_dl = @as(i96, conn.last_rx_ns.load(.acquire)) + kt;
                 if (now0 >= probe_dl) {
-                    // Check cancellation first so a racing frame arrival or external
-                    // cancel exits without emitting a redundant `PING`.
-                    // Once inside `conn.cw.frame(...)`, `FrameWriter` blocks task
-                    // cancellation across `mu` so `sel.cancel()` can never abort
-                    // a `PING` mid-write or poison `FrameWriter.broken`.
                     conn.io.checkCancel() catch return .canceled;
                     conn.ka_ping_sent_ns.store(clampAwakeNs64(now0), .release);
                     conn.ka_ping_outstanding.store(true, .release);
                     _ = conn.unacked_ka_pings.fetchAdd(1, .acq_rel);
                     conn.cw.frame(.ping, 0, 0, &keepalive_ping_payload) catch return .aborted;
                     const sent_ns = Io.Timestamp.now(conn.io, .awake).nanoseconds;
+                    cur_now = sent_ns;
                     conn.ka_ping_sent_ns.store(clampAwakeNs64(sent_ns), .release);
                     next_ka_ns = sent_ns + self.ka_timeout_ns;
                 } else {
@@ -2426,7 +2504,7 @@ const IdleMonitor = struct {
             (if (next_ka_ns) |ka| @min(dl, ka) else dl)
         else
             next_ka_ns;
-        return .{ .wait = earliest_dl };
+        return .{ .wait = .{ .deadline_ns = earliest_dl, .now_ns = cur_now } };
     }
 };
 
@@ -2439,7 +2517,7 @@ fn idleWaitThunk(conn: *Connection, idle_timeout_ms: u64, allow_keepalive: bool)
         if (conn.closing.load(.acquire)) return .aborted;
 
         const earliest_dl = switch (mon.step(conn, stop_poll_ns)) {
-            .wait => |dl| dl,
+            .wait => |w| w.deadline_ns,
             .timeout => {
                 forwardStopLeaderIfVacant(srv);
                 return .timeout;
@@ -2518,8 +2596,12 @@ fn readIdleHeaderTransport(
             continue;
         }
 
+        var step_now_ns: ?i96 = null;
         var earliest_dl: ?i96 = if (got == 0) switch (mon.step(conn, slice_ns orelse stop_poll_ns)) {
-            .wait => |dl| dl,
+            .wait => |w| blk: {
+                if (w.deadline_ns != null) step_now_ns = w.now_ns;
+                break :blk w.deadline_ns;
+            },
             .timeout => return error.Timeout,
             .aborted => return error.WriteFailed,
             .canceled => return error.Canceled,
@@ -2532,7 +2614,8 @@ fn readIdleHeaderTransport(
 
         var wait_ns_opt: ?i96 = slice_ns;
         if (earliest_dl) |dl| {
-            const rem = dl - Io.Timestamp.now(conn.io, .awake).nanoseconds;
+            const now_ns = step_now_ns orelse Io.Timestamp.now(conn.io, .awake).nanoseconds;
+            const rem = dl - now_ns;
             if (rem <= 0) {
                 if (got == 0) continue;
                 return error.Timeout;
@@ -2574,6 +2657,7 @@ fn readIdleHeader(conn: *Connection, r: *Io.Reader, hb: *[9]u8, timeout_ms: u64,
         try r.readSliceAll(hb);
         return .frame;
     }
+    try conn.flushInlineBatch(true);
     if (conn.read_deadline) |rd| {
         return readIdleHeaderTransport(conn, rd, r, hb, timeout_ms, allow_keepalive);
     }
@@ -2849,6 +2933,7 @@ fn readDrainHeaderTransport(conn: *Connection, rd: ReadDeadline, r: *Io.Reader, 
 /// Returns `true` when `hb` holds a frame header, `false` when all workers have
 /// drained, or an error on EOF / read error / write abort / drain deadline expiry.
 fn readDrainHeader(conn: *Connection, r: *Io.Reader, hb: *[9]u8) !bool {
+    if (r.bufferedLen() < hb.len) try conn.flushInlineBatch(true);
     if (conn.closing.load(.acquire)) return error.WriteFailed;
     conn.workers_mu.lockUncancelable(conn.io);
     const done_now = conn.active_workers.load(.seq_cst) == 0;
@@ -2866,6 +2951,7 @@ fn readDrainHeader(conn: *Connection, r: *Io.Reader, hb: *[9]u8) !bool {
         try r.readSliceAll(hb);
         return true;
     }
+    try conn.flushInlineBatch(true);
     if (conn.read_deadline) |rd| {
         return readDrainHeaderTransport(conn, rd, r, hb);
     }
@@ -3208,6 +3294,7 @@ pub fn serveConnWithOptions(srv: *Server, r: *Io.Reader, w: *Io.Writer, opts: Co
 /// so in-flight workers finish cleanly; returns false on teardown (EOF, read
 /// error, idle timeout, fatal protocol error, or non-NO_ERROR GOAWAY).
 fn readLoop(conn: *Connection, r: *Io.Reader) bool {
+    defer conn.flushInlineBatch(false) catch {};
     var goaway_sent = false;
     var peer_settings_seen = false;
     while (true) {
@@ -3281,10 +3368,18 @@ fn readLoop(conn: *Connection, r: *Io.Reader) bool {
             sendGoaway(conn, .protocol_error);
             return false;
         }
-        const payload = conn.borrowScratch(fh.length) catch return false;
-        defer conn.releaseScratch();
-        if (payload.len > 0) {
-            readSliceTimed(conn, r, payload, conn.srv.config.head_timeout_ms) catch |err| {
+        var used_scratch = false;
+        defer if (used_scratch) conn.releaseScratch();
+        const payload: []const u8 = if (fh.length == 0)
+            &.{}
+        else if (r.buffered().len >= fh.length) blk: {
+            const buf = r.buffered()[0..fh.length];
+            r.toss(fh.length);
+            break :blk buf;
+        } else blk: {
+            const scratch = conn.borrowScratch(fh.length) catch return false;
+            used_scratch = true;
+            readSliceTimed(conn, r, scratch, conn.srv.config.head_timeout_ms) catch |err| {
                 if (err == error.Stopped) {
                     if (!goaway_sent) {
                         conn.enterDraining();
@@ -3295,11 +3390,24 @@ fn readLoop(conn: *Connection, r: *Io.Reader) bool {
                 }
                 return err == error.Drained;
             };
-        }
+            break :blk scratch;
+        };
 
         if (validateInboundFrame(fh, payload)) |code| {
             sendGoaway(conn, code);
             return false;
+        }
+
+        if (!conn.draining and r.buffered().len >= 9) {
+            if (conn.batch_now_ns == 0) {
+                conn.batch_now_ns = clampAwakeNs64(Io.Timestamp.now(conn.io, .awake).nanoseconds);
+            }
+            conn.cw.reader_batch.store(true, .release);
+        } else {
+            conn.batch_now_ns = 0;
+            if (conn.cw.reader_batch.load(.monotonic)) {
+                conn.cw.reader_batch.store(false, .seq_cst);
+            }
         }
 
         // Only validated, effective frames update keepalive `last_rx_ns` or
@@ -4224,7 +4332,9 @@ fn handleHeaders(conn: *Connection, r: *Io.Reader, fh: ParsedHeader, first: []co
             }
             var tmp = std.heap.ArenaAllocator.init(conn.gpa);
             defer tmp.deinit();
-            const decoded = conn.decoder.decode(tmp.allocator(), hdr_block) catch |err| {
+            var hdr_scratch: [32]hpack.Header = undefined;
+            var hdr_overflow: std.ArrayList(hpack.Header) = .empty;
+            const decoded = conn.decoder.decodeScratch(tmp.allocator(), hdr_block, &hdr_scratch, &hdr_overflow) catch |err| {
                 sendGoaway(conn, hpackErrorToCode(err));
                 return error.ProtocolError;
             };
@@ -4276,6 +4386,100 @@ fn handleHeaders(conn: *Connection, r: *Io.Reader, fh: ParsedHeader, first: []co
     // Concurrency cap (per-connection and server-wide): rate-limit overloaded
     // REFUSED_STREAM bursts so a peer pinning concurrency slots cannot flood HEADERS.
     const count = conn.active_stream_slots.load(.acquire);
+    const inline_fn_opt: ?types.InlineHandler = if ((fh.flags & flag_end_stream) != 0) conn.srv.inline_handler else null;
+    if (inline_fn_opt) |il_fn| {
+        if (count >= conn.srv.config.max_concurrent_streams) {
+            const now_ns = Io.Timestamp.now(conn.io, .awake).nanoseconds;
+            if (conn.flood.recordReset(now_ns, conn.srv.config)) {
+                sendGoaway(conn, .enhance_your_calm);
+                return error.ProtocolError;
+            }
+            return refuseStream(conn, fh.sid, hdr_block, .refused_stream);
+        }
+        var global_shard: ?u8 = null;
+        if (conn.srv.config.max_global_streams > 0) {
+            global_shard = conn.srv.tryAcquireGlobalStream(@intFromPtr(conn));
+            if (global_shard == null) {
+                const now_ns = Io.Timestamp.now(conn.io, .awake).nanoseconds;
+                if (conn.flood.recordReset(now_ns, conn.srv.config)) {
+                    sendGoaway(conn, .enhance_your_calm);
+                    return error.ProtocolError;
+                }
+                return refuseStream(conn, fh.sid, hdr_block, .refused_stream);
+            }
+        }
+
+        const pending_prio = conn.takePendingPriority(fh.sid);
+        const st = conn.acquireInlineStream(fh.sid) orelse {
+            if (global_shard) |sh| conn.srv.releaseGlobalStream(sh);
+            return refuseStream(conn, fh.sid, hdr_block, .internal_error);
+        };
+        const arena = st.arena();
+        var hdr_scratch: [32]hpack.Header = undefined;
+        var hdr_overflow: std.ArrayList(hpack.Header) = .empty;
+        const decoded = conn.decoder.decodeScratch(arena, hdr_block, &hdr_scratch, &hdr_overflow) catch |err| {
+            if (global_shard) |sh| conn.srv.releaseGlobalStream(sh);
+            conn.recycleInlineStream(st);
+            sendGoaway(conn, hpackErrorToCode(err));
+            return error.ProtocolError;
+        };
+        conn.last_stream_id = fh.sid;
+        st.req = buildRequestEx(arena, decoded, conn.srv.config.enable_connect_protocol) catch |err| {
+            if (global_shard) |sh| conn.srv.releaseGlobalStream(sh);
+            conn.recycleInlineStream(st);
+            rstStreamCode(conn, fh.sid, if (err == error.BadRequest) .protocol_error else .internal_error);
+            if (err == error.BadRequest and recordServerResetFlood(conn)) return error.ProtocolError;
+            return;
+        };
+        st.priority = pending_prio orelse st.req.priority;
+        if (st.req.content_length) |cl| {
+            if (cl != 0) {
+                if (global_shard) |sh| conn.srv.releaseGlobalStream(sh);
+                conn.recycleInlineStream(st);
+                rstStreamCode(conn, fh.sid, .protocol_error);
+                if (recordServerResetFlood(conn)) return error.ProtocolError;
+                return;
+            }
+        }
+        st.rx_eof = true;
+        st.close_flags.store(H2Stream.close_flag_rx, .release);
+        conn.noteInboundStreamOpen();
+
+        if (tryRunInline(conn, st, il_fn)) {
+            if (global_shard) |sh| conn.srv.releaseGlobalStream(sh);
+            if (conn.conn_recv_pending_atomic.load(.acquire) > 0) {
+                const dc = creditConnEx(conn, 0, true, false);
+                if (dc > 0) sendWindowUpdate(conn, 0, dc);
+            }
+            conn.recycleInlineStream(st);
+            return;
+        }
+
+        if (global_shard == null) {
+            global_shard = conn.srv.tryAcquireGlobalStream(@intFromPtr(conn)) orelse {
+                conn.recycleInlineStream(st);
+                rstStreamCode(conn, fh.sid, .refused_stream);
+                if (recordServerResetFlood(conn)) return error.ProtocolError;
+                return;
+            };
+        }
+        _ = conn.active_stream_slots.fetchAdd(1, .acq_rel);
+        st.slot_counted = true;
+        st.global_shard = global_shard;
+
+        conn.streams_mu.lockUncancelable(conn.io);
+        conn.streams.put(gpa, fh.sid, st) catch {
+            conn.streams_mu.unlock(conn.io);
+            conn.recycleStream(st);
+            rstStreamCode(conn, fh.sid, .internal_error);
+            return;
+        };
+        conn.streams_opened +%= 1;
+        conn.streams_mu.unlock(conn.io);
+        if (!spawnWorker(conn, st)) return error.ProtocolError;
+        return;
+    }
+
     const global_shard: ?u8 = if (count < conn.srv.config.max_concurrent_streams)
         conn.srv.tryAcquireGlobalStream(@intFromPtr(conn))
     else
@@ -4301,7 +4505,9 @@ fn handleHeaders(conn: *Connection, r: *Io.Reader, fh: ParsedHeader, first: []co
         return refuseStream(conn, fh.sid, hdr_block, .internal_error);
     };
     const arena = st.arena();
-    const decoded = conn.decoder.decode(arena, hdr_block) catch |err| {
+    var hdr_scratch: [32]hpack.Header = undefined;
+    var hdr_overflow: std.ArrayList(hpack.Header) = .empty;
+    const decoded = conn.decoder.decodeScratch(arena, hdr_block, &hdr_scratch, &hdr_overflow) catch |err| {
         conn.recycleStream(st);
         sendGoaway(conn, hpackErrorToCode(err));
         return error.ProtocolError;
@@ -4697,78 +4903,92 @@ fn buildRequestEx(arena: std.mem.Allocator, decoded: []const hpack.Header, allow
     var seen_protocol = false;
 
     for (decoded) |h| {
-        // RFC 9113 §8.2.1: field names MUST NOT be empty; field values MUST NOT
-        // have leading/trailing SP/HTAB or any CTL octets (0x00-0x08, 0x0a-0x1f, 0x7f).
         if (h.name.len == 0) return error.BadRequest;
-        if (!proto2.isValidFieldValue(h.value)) return error.BadRequest;
+        if (!hpack.isStaticSlice(h.value) and !proto2.isValidFieldValue(h.value)) return error.BadRequest;
         if (h.name[0] == ':') {
             if (saw_regular) return error.BadRequest;
-            if (std.mem.eql(u8, h.name, ":method")) {
-                if (seen_method) return error.BadRequest;
-                seen_method = true;
-                method = h.value;
-            } else if (std.mem.eql(u8, h.name, ":scheme")) {
-                if (seen_scheme) return error.BadRequest;
-                seen_scheme = true;
-                scheme = h.value;
-            } else if (std.mem.eql(u8, h.name, ":path")) {
-                if (seen_path) return error.BadRequest;
-                seen_path = true;
-                path = h.value;
-            } else if (std.mem.eql(u8, h.name, ":authority")) {
-                if (seen_authority) return error.BadRequest;
-                seen_authority = true;
-                authority = h.value;
-            } else if (std.mem.eql(u8, h.name, ":protocol")) {
-                if (seen_protocol) return error.BadRequest;
-                seen_protocol = true;
-                protocol = h.value;
-            } else {
-                return error.BadRequest;
+            switch (h.name.len) {
+                5 => {
+                    if (!std.mem.eql(u8, h.name, ":path") or seen_path) return error.BadRequest;
+                    seen_path = true;
+                    path = h.value;
+                },
+                7 => {
+                    if (std.mem.eql(u8, h.name, ":method")) {
+                        if (seen_method) return error.BadRequest;
+                        seen_method = true;
+                        method = h.value;
+                    } else if (std.mem.eql(u8, h.name, ":scheme")) {
+                        if (seen_scheme) return error.BadRequest;
+                        seen_scheme = true;
+                        scheme = h.value;
+                    } else return error.BadRequest;
+                },
+                9 => {
+                    if (!std.mem.eql(u8, h.name, ":protocol") or seen_protocol) return error.BadRequest;
+                    seen_protocol = true;
+                    protocol = h.value;
+                },
+                10 => {
+                    if (!std.mem.eql(u8, h.name, ":authority") or seen_authority) return error.BadRequest;
+                    seen_authority = true;
+                    authority = h.value;
+                },
+                else => return error.BadRequest,
             }
             continue;
         }
         saw_regular = true;
-        // RFC 9113 §8.2.1 & §8.2.2: lowercase field name syntax + no connection headers.
-        if (!proto2.isValidFieldName(h.name)) return error.BadRequest;
+        if (!hpack.isStaticSlice(h.name) and !proto2.isValidFieldName(h.name)) return error.BadRequest;
         if (isConnectionSpecificHeader(h.name)) return error.BadRequest;
-        if (std.mem.eql(u8, h.name, "te") and !std.mem.eql(u8, h.value, "trailers")) return error.BadRequest;
-        if (std.mem.eql(u8, h.name, "content-length")) {
-            const cl = proto2.parseContentLength(h.value) orelse return error.BadRequest;
-            if (content_length) |first| {
-                if (first != cl) return error.BadRequest;
-                continue; // identical duplicate: forward the field once
-            }
-            content_length = cl;
+        switch (h.name.len) {
+            2 => {
+                if (std.mem.eql(u8, h.name, "te") and !std.mem.eql(u8, h.value, "trailers")) return error.BadRequest;
+            },
+            4 => {
+                if (std.mem.eql(u8, h.name, "host")) {
+                    if (host != null or !proto2.isValidAuthority(h.value)) return error.BadRequest;
+                    host = h.value;
+                }
+            },
+            6 => {
+                if (std.mem.eql(u8, h.name, "cookie")) {
+                    if (cookie_idx != null) {
+                        cookie_count += 1;
+                        const sep_and_val = std.math.add(usize, 2, h.value.len) catch return error.OutOfMemory;
+                        cookie_total_len = std.math.add(usize, cookie_total_len, sep_and_val) catch return error.OutOfMemory;
+                        continue;
+                    }
+                    cookie_idx = hdrs.items.len;
+                    cookie_count = 1;
+                    cookie_total_len = h.value.len;
+                }
+            },
+            8 => {
+                if (std.mem.eql(u8, h.name, "priority")) {
+                    if (prio_count == 0) {
+                        prio_single = h.value;
+                        prio_total_len = h.value.len;
+                    } else {
+                        const sep_and_val = std.math.add(usize, 2, h.value.len) catch return error.OutOfMemory;
+                        prio_total_len = std.math.add(usize, prio_total_len, sep_and_val) catch return error.OutOfMemory;
+                    }
+                    prio_count += 1;
+                }
+            },
+            14 => {
+                if (std.mem.eql(u8, h.name, "content-length")) {
+                    const cl = proto2.parseContentLength(h.value) orelse return error.BadRequest;
+                    if (content_length) |first| {
+                        if (first != cl) return error.BadRequest;
+                        continue;
+                    }
+                    content_length = cl;
+                }
+            },
+            else => {},
         }
-        if (std.mem.eql(u8, h.name, "host")) {
-            if (host != null or !proto2.isValidAuthority(h.value)) return error.BadRequest;
-            host = h.value;
-        }
-        if (std.mem.eql(u8, h.name, "priority")) {
-            if (prio_count == 0) {
-                prio_single = h.value;
-                prio_total_len = h.value.len;
-            } else {
-                const sep_and_val = std.math.add(usize, 2, h.value.len) catch return error.OutOfMemory;
-                prio_total_len = std.math.add(usize, prio_total_len, sep_and_val) catch return error.OutOfMemory;
-            }
-            prio_count += 1;
-        }
-        // RFC 9113 §8.2.3: defer joining multiple `cookie` fields to a single
-        // O(N) arena allocation after the loop (#34).
-        if (std.mem.eql(u8, h.name, "cookie")) {
-            if (cookie_idx != null) {
-                cookie_count += 1;
-                const sep_and_val = std.math.add(usize, 2, h.value.len) catch return error.OutOfMemory;
-                cookie_total_len = std.math.add(usize, cookie_total_len, sep_and_val) catch return error.OutOfMemory;
-                continue;
-            }
-            cookie_idx = hdrs.items.len;
-            cookie_count = 1;
-            cookie_total_len = h.value.len;
-        }
-        try hdrs.append(arena, .{ .name = h.name, .value = h.value });
+        hdrs.appendAssumeCapacity(.{ .name = h.name, .value = h.value });
     }
 
     if (cookie_count > 1) {
@@ -4813,32 +5033,33 @@ fn buildRequestEx(arena: std.mem.Allocator, decoded: []const hpack.Header, allow
         break :blk proto2.parsePriorityField(joined_p);
     };
 
-    if (!seen_method or !proto2.isValidToken(method)) return error.BadRequest;
-    const is_connect = std.mem.eql(u8, method, "CONNECT");
+    if (!seen_method) return error.BadRequest;
+    const is_get_or_post = std.mem.eql(u8, method, "GET") or std.mem.eql(u8, method, "POST");
+    if (!is_get_or_post and !proto2.isValidToken(method)) return error.BadRequest;
+    const is_connect = !is_get_or_post and method.len == 7 and std.mem.eql(u8, method, "CONNECT");
     const is_plain_connect = is_connect and !seen_protocol;
     if (seen_protocol) {
-        // RFC 8441 §4: `:protocol` is only valid on `CONNECT` when enabled, and
-        // requires `:scheme`, `:path`, and non-empty valid `:authority`.
         if (!allow_extended_connect or !is_connect) return error.BadRequest;
         if (!proto2.isValidToken(protocol.?)) return error.BadRequest;
         if (!seen_authority or !proto2.isValidAuthority(authority)) return error.BadRequest;
     } else if (is_plain_connect) {
-        // RFC 9113 §8.5 / RFC 9110 §9.3.6: standard `CONNECT` MUST omit `:scheme`
-        // and `:path` and MUST carry a `host:port` `:authority` with numeric port.
         if (seen_scheme or seen_path) return error.BadRequest;
         if (!seen_authority or !proto2.isValidConnectAuthority(authority)) return error.BadRequest;
     }
     if (!is_plain_connect) {
-        if (!seen_scheme or !proto2.isValidScheme(scheme)) return error.BadRequest;
+        if (!seen_scheme) return error.BadRequest;
+        const is_https_or_http = std.mem.eql(u8, scheme, "https") or std.mem.eql(u8, scheme, "http");
+        if (!is_https_or_http and !proto2.isValidScheme(scheme)) return error.BadRequest;
         if (!seen_path or path.len == 0) return error.BadRequest;
         for (path) |ch| if (ch <= 0x20 or ch >= 0x7f) return error.BadRequest;
 
-        const is_http_scheme = std.ascii.eqlIgnoreCase(scheme, "http") or
+        const is_http_scheme = is_https_or_http or
+            std.ascii.eqlIgnoreCase(scheme, "http") or
             std.ascii.eqlIgnoreCase(scheme, "https") or
             std.ascii.eqlIgnoreCase(scheme, "ws") or
             std.ascii.eqlIgnoreCase(scheme, "wss");
         if (is_http_scheme) {
-            const is_asterisk_options = std.mem.eql(u8, method, "OPTIONS") and std.mem.eql(u8, path, "*");
+            const is_asterisk_options = !is_get_or_post and method.len == 7 and std.mem.eql(u8, method, "OPTIONS") and std.mem.eql(u8, path, "*");
             if (path[0] != '/' and !is_asterisk_options) return error.BadRequest;
         }
 
@@ -4874,24 +5095,82 @@ fn buildRequestEx(arena: std.mem.Allocator, decoded: []const hpack.Header, allow
     };
 }
 
+fn tryRunInline(conn: *Connection, st: *H2Stream, il_fn: types.InlineHandler) bool {
+    var h2: H2Sink = .{ .stream = st, .inline_mode = true };
+    var res: types.Response = .{
+        .arena = st.arena(),
+        .sink = h2.sink(),
+        .minor_version = 0,
+        .suppress_body = std.mem.eql(u8, st.req.method, "HEAD"),
+    };
+    var ctx: types.Context = .{
+        .req = &st.req,
+        .res = &res,
+        .arena = st.arena(),
+        .io = conn.io,
+        .userdata = conn.srv.userdata,
+        .conn_userdata = conn.conn_userdata,
+        .body_reader = st.bodyReader(),
+        .has_body = false,
+        .client_ip = conn.client_ip,
+        .scheme = conn.scheme,
+        .set_deadline_ctx = st,
+        .set_deadline_fn = h2SetDeadline,
+        .trailers_ctx = st,
+        .trailers_fn = h2Trailers,
+    };
+
+    const claimed = il_fn(&ctx) catch |err| {
+        if (err == error.WouldBlockInline and !res.head_sent and !res.finished) {
+            return false;
+        }
+        if (st.reset.load(.acquire) or conn.closing.load(.acquire)) return true;
+        if (st.isDeadlineExpired()) {
+            if (!res.finished) {
+                st.reset.store(true, .release);
+                rstStreamCode(conn, st.id, .cancel);
+            }
+            return true;
+        }
+        log.warn("h2 inline handler error: {t}", .{err});
+        if (!res.finished) {
+            st.reset.store(true, .release);
+            rstStreamCode(conn, st.id, .internal_error);
+        }
+        return true;
+    };
+    if (!claimed and !res.head_sent and !res.finished) {
+        return false;
+    }
+    if (st.reset.load(.acquire) or conn.closing.load(.acquire)) return true;
+    if (st.isDeadlineExpired()) {
+        if (!res.finished) {
+            st.reset.store(true, .release);
+            rstStreamCode(conn, st.id, .cancel);
+        }
+        return true;
+    }
+    res.finish() catch |err| {
+        if (err == error.WouldBlockInline and !res.head_sent and !res.finished) {
+            return false;
+        }
+        if (st.reset.load(.acquire) or conn.closing.load(.acquire) or res.finished) return true;
+        if (st.isDeadlineExpired()) {
+            st.reset.store(true, .release);
+            rstStreamCode(conn, st.id, .cancel);
+            return true;
+        }
+        log.warn("h2 inline response finish error: {t}", .{err});
+        st.reset.store(true, .release);
+        rstStreamCode(conn, st.id, .internal_error);
+    };
+    return true;
+}
+
 fn runStream(st: *H2Stream) void {
     const conn = st.conn;
     defer {
-        // Signal the deadline watchdog to exit (only if armed — `st.armed` is
-        // worker-thread-only, so ordinary requests skip `deadline_mu` completely).
-        const has_watchdog = st.armed;
-        if (has_watchdog) {
-            st.deadline_mu.lockUncancelable(conn.io);
-            st.done.store(true, .release);
-            st.wake_event.set(conn.io);
-            st.deadline_mu.unlock(conn.io);
-        } else {
-            st.done.store(true, .release);
-        }
-        // Fast path for completed bodyless requests without a deadline watchdog:
-        // remove from `conn.streams` and push directly to `conn.stream_pool` in a
-        // single `streams_mu` lock acquisition instead of locking twice.
-        if (!st.has_body and !has_watchdog and !conn.closing.load(.acquire)) {
+        if (!st.has_body and !conn.closing.load(.acquire)) {
             if (st.ever_scheduled.load(.acquire)) {
                 conn.send_mu.lockUncancelable(conn.io);
                 conn.sched.leaveAndWake(conn.io, st, conn.send_window);
@@ -4928,17 +5207,9 @@ fn runStream(st: *H2Stream) void {
             conn.decrementActiveWorkers();
         } else {
             const early_closed = removeCompletedStream(conn, st);
-            // Optionally emit RFC 9113 §8.1 `RST_STREAM(NO_ERROR)` after an early
-            // response whose request send half is still open so uploading clients
-            // stop immediately instead of stalling on the stream receive window.
             if (early_closed and conn.srv.config.reset_early_response_streams and !conn.closing.load(.acquire)) {
                 rstStreamCode(conn, st.id, .no_error);
             }
-            // Return connection-level credit for body bytes the handler never
-            // consumed, and flush any remaining sub-threshold conn_recv_pending
-            // credit so the peer regains the full connection window once this
-            // stream completes. After removeCompletedStream the stream is
-            // unreachable by the reader thread, so rx_buf is stable without rx_mu.
             const leftover: i64 = @intCast(st.rx_buf.len);
             if (!conn.closing.load(.acquire) and (leftover > 0 or conn.conn_recv_pending_atomic.load(.acquire) > 0)) {
                 const dc = creditConnEx(conn, leftover, true, false);
@@ -4949,11 +5220,9 @@ fn runStream(st: *H2Stream) void {
                 conn.sched.leaveAndWake(conn.io, st, conn.send_window);
                 conn.send_mu.unlock(conn.io);
             }
-            // Release the concurrency slot and bump idle/progress timestamps
-            // immediately rather than waiting for an exiting watchdog ref drop.
             conn.releaseStreamSlot(st);
             conn.noteOutboundActivity();
-            conn.releaseStreamRef(st);
+            conn.recycleStream(st);
             conn.decrementActiveWorkers();
         }
     }
@@ -15376,4 +15645,134 @@ test "Issue #74: Server.Config.max_header_block_bytes configures inbound compres
         defer ga.deinit(testing.allocator);
         try testing.expectEqual(@as(u32, @backingInt(ErrorCode.enhance_your_calm)), std.mem.readInt(u32, ga.payload[4..8], .big));
     }
+}
+
+test "Server.inline_handler: pipelined batch coalescing, explicit false fallback, and WouldBlockInline window fallback" {
+    const State = struct {
+        inline_hits: std.atomic.Value(u32) = .init(0),
+        worker_hits: std.atomic.Value(u32) = .init(0),
+
+        fn inlineHandle(ctx: *types.Context) anyerror!bool {
+            const st: *@This() = @ptrCast(@alignCast(ctx.userdata.?));
+            const p = ctx.req.path();
+            if (std.mem.eql(u8, p, "/hit")) {
+                try ctx.res.send(200, "text/plain", "inline-ok");
+                _ = st.inline_hits.fetchAdd(1, .acq_rel);
+                return true;
+            }
+            if (std.mem.eql(u8, p, "/window-gated")) {
+                try ctx.res.send(200, "text/plain", "needs-window-credit");
+                _ = st.inline_hits.fetchAdd(1, .acq_rel);
+                return true;
+            }
+            return false;
+        }
+
+        fn workerHandle(ctx: *types.Context) anyerror!void {
+            const st: *@This() = @ptrCast(@alignCast(ctx.userdata.?));
+            _ = st.worker_hits.fetchAdd(1, .acq_rel);
+            const p = ctx.req.path();
+            if (std.mem.eql(u8, p, "/window-gated")) {
+                try ctx.res.send(200, "text/plain", "needs-window-credit");
+                return;
+            }
+            try ctx.res.send(200, "text/plain", "worker-ok");
+        }
+    };
+
+    var state: State = .{};
+    const fds = try newSocketPair();
+    errdefer _ = c.close(fds[1]);
+    var srv: Server = .{
+        .io = testing.io,
+        .gpa = testing.allocator,
+        .handler = State.workerHandle,
+        .inline_handler = State.inlineHandle,
+        .userdata = &state,
+        .config = .{ .write_timeout_ms = 0, .idle_timeout_ms = 5_000 },
+    };
+    const t = try std.Thread.spawn(.{}, serveRawH2OnFd, .{ &srv, fds[0] });
+    defer t.join();
+    defer _ = c.close(fds[1]);
+
+    var rbuf: [8192]u8 = undefined;
+    var wbuf: [8192]u8 = undefined;
+    var reader = peerStream(fds[1]).reader(testing.io, &rbuf);
+    var writer = peerStream(fds[1]).writer(testing.io, &wbuf);
+    try rawHandshake(&reader.interface, &writer.interface);
+
+    // 1. Pipelined burst of 4 `/hit` streams + 1 `/miss` stream in a single flush.
+    var enc = hpack.EncoderContext.initWithMaxSize(4096);
+    defer enc.deinit(testing.allocator);
+    var dec = hpack.Decoder.init(testing.allocator, 4096);
+    defer dec.deinit();
+    var hdr_arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer hdr_arena.deinit();
+    var blk: std.ArrayList(u8) = .empty;
+    defer blk.deinit(testing.allocator);
+
+    const sids = [_]u31{ 1, 3, 5, 7, 9 };
+    for (sids, 0..) |sid, idx| {
+        blk.clearRetainingCapacity();
+        const path = if (idx < 4) "/hit" else "/miss";
+        try enc.encodeRequest(testing.allocator, &blk, "GET", "https", path, "example.com", &.{});
+        var fh_bytes: [9]u8 = undefined;
+        putHeader(&fh_bytes, blk.items.len, .headers, flag_end_headers | flag_end_stream, sid);
+        try writer.interface.writeAll(&fh_bytes);
+        try writer.interface.writeAll(blk.items);
+    }
+    try writer.interface.flush();
+
+    var completed: usize = 0;
+    while (completed < sids.len) {
+        var f = try readFrameAlloc(testing.allocator, &reader.interface);
+        defer f.deinit(testing.allocator);
+        if (f.header.ftype == .headers) {
+            _ = hdr_arena.reset(.retain_capacity);
+            const hs = try dec.decode(hdr_arena.allocator(), f.payload);
+            try testing.expect(hs.len >= 2);
+            try testing.expectEqualStrings("200", hs[0].value);
+        }
+        if (f.header.sid != 0 and (f.header.flags & flag_end_stream) != 0) {
+            completed += 1;
+        }
+    }
+    try testing.expectEqual(@as(u32, 4), state.inline_hits.load(.acquire));
+    try testing.expectEqual(@as(u32, 1), state.worker_hits.load(.acquire));
+
+    // 2. Lower peer `SETTINGS_INITIAL_WINDOW_SIZE` to 0: `/window-gated` hits
+    //    `error.WouldBlockInline` before HPACK mutation and seamlessly hands off
+    //    to `workerHandle`, which completes once `WINDOW_UPDATE` arrives.
+    var set_iw0: [6]u8 = undefined;
+    putSetting(&set_iw0, set_initial_window_size, 0);
+    try writeFrame(&writer.interface, .settings, 0, 0, &set_iw0);
+    var ack_f = try readFrameOfType(testing.allocator, &reader.interface, .settings);
+    ack_f.deinit(testing.allocator);
+
+    blk.clearRetainingCapacity();
+    try enc.encodeRequest(testing.allocator, &blk, "GET", "https", "/window-gated", "example.com", &.{});
+    try writeFrame(&writer.interface, .headers, flag_end_headers | flag_end_stream, 11, blk.items);
+
+    var wu_payload: [4]u8 = undefined;
+    std.mem.writeInt(u32, &wu_payload, 65535, .big);
+    try writeFrame(&writer.interface, .window_update, 0, 11, &wu_payload);
+
+    var body_out: [64]u8 = undefined;
+    var body_len: usize = 0;
+    while (true) {
+        var f = try readFrameAlloc(testing.allocator, &reader.interface);
+        defer f.deinit(testing.allocator);
+        if (f.header.sid == 11 and f.header.ftype == .headers) {
+            _ = hdr_arena.reset(.retain_capacity);
+            const hs = try dec.decode(hdr_arena.allocator(), f.payload);
+            try testing.expectEqualStrings("200", hs[0].value);
+        } else if (f.header.sid == 11 and f.header.ftype == .data) {
+            @memcpy(body_out[body_len..][0..f.payload.len], f.payload);
+            body_len += f.payload.len;
+        }
+        if (f.header.sid == 11 and (f.header.flags & flag_end_stream) != 0) break;
+    }
+    try testing.expectEqualStrings("needs-window-credit", body_out[0..body_len]);
+    try testing.expectEqual(@as(u32, 4), state.inline_hits.load(.acquire));
+    try testing.expectEqual(@as(u32, 2), state.worker_hits.load(.acquire));
 }

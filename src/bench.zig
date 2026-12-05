@@ -332,6 +332,14 @@ const stream_ul_bytes: usize = 32 * 1024 * 1024;
 
 var g_dl_chunk: [64 * 1024]u8 = @splat('D');
 
+fn benchInlineHandler(ctx: *h2.Context) anyerror!bool {
+    if (std.mem.eql(u8, ctx.req.path(), "/small")) {
+        try ctx.res.send(200, "application/json", small_resp_body);
+        return true;
+    }
+    return false;
+}
+
 fn benchHandler(ctx: *h2.Context) anyerror!void {
     const p = ctx.req.path();
     if (std.mem.eql(u8, p, "/small")) {
@@ -559,6 +567,7 @@ fn runEndToEndBenchmarks(io: Io, gpa: Allocator, out: *Io.Writer, opts: BenchOpt
         .io = io,
         .gpa = gpa,
         .handler = benchHandler,
+        .inline_handler = benchInlineHandler,
         .config = benchServerConfig(),
     };
 
@@ -810,6 +819,7 @@ fn measureServerFootprint(io: Io, base_gpa: Allocator, pool_cap: u16, conn_count
         .io = io,
         .gpa = srv_counter.allocator(),
         .handler = benchHandler,
+        .inline_handler = benchInlineHandler,
         .config = .{
             .head_timeout_ms = 0,
             .write_timeout_ms = 0,

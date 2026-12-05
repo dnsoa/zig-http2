@@ -61,24 +61,38 @@ pub const Event = union(enum) {
     goaway,
 };
 
+const max_pooled_hdr_slab_bytes: usize = 4 * 1024;
+
 /// Contiguous single-slab header block queued on a `Stream`: both the `[]Header`
-/// array and all non-static name/value bytes reside in `slab` (`1` alloc on
-/// enqueue, `1` free on consume/teardown; static-table strings stay zero-copy).
+/// array and all non-static name/value bytes reside in `slab` (reusing `Stream.hdr_slab`
+/// on pooled streams when `<= 4 KiB`; static-table strings stay zero-copy).
 const QueuedHeaders = struct {
     headers: []const Header,
-    slab: []align(@alignOf(Header)) u8,
+    slab: []align(@alignOf(Header)) u8 = &.{},
+    borrowed_from_stream: bool = false,
 
-    fn deinit(self: QueuedHeaders, gpa: std.mem.Allocator) void {
-        if (self.slab.len > 0) gpa.free(self.slab);
+    fn release(self: QueuedHeaders, st: *Stream, gpa: std.mem.Allocator) void {
+        if (self.borrowed_from_stream) {
+            st.hdr_slab_in_use = false;
+        } else if (self.slab.len > 0) {
+            gpa.free(self.slab);
+        }
     }
 };
 
 /// One inbound item buffered on a stream's queue. Response DATA bytes are
 /// stored in the stream's contiguous circular `rx_buf` (`proto.RxRing`) rather
 /// than individual `gpa`-allocated slices; `data` tracks only `len` and `fc_cost`.
+const QueuedData = struct { len: u32, fc_cost: u32 };
+
 const QueuedKind = union(enum) {
     headers: QueuedHeaders,
-    data: struct { len: u32, fc_cost: u32 },
+    data: QueuedData,
+};
+
+const DeliverInput = union(enum) {
+    headers: []const Header,
+    data: QueuedData,
 };
 
 const QueuedItem = struct {
@@ -86,8 +100,7 @@ const QueuedItem = struct {
     kind: QueuedKind,
 };
 
-fn packQueuedHeaders(gpa: std.mem.Allocator, decoded: []const Header) !QueuedHeaders {
-    if (decoded.len == 0) return .{ .headers = &.{}, .slab = &.{} };
+fn measureQueuedHeaders(decoded: []const Header) !struct { hdr_bytes: usize, total_bytes: usize } {
     const hdr_bytes = std.math.mul(usize, decoded.len, @sizeOf(Header)) catch return error.OutOfMemory;
     var total_bytes = hdr_bytes;
     for (decoded) |h| {
@@ -98,7 +111,10 @@ fn packQueuedHeaders(gpa: std.mem.Allocator, decoded: []const Header) !QueuedHea
             total_bytes = std.math.add(usize, total_bytes, h.value.len) catch return error.OutOfMemory;
         }
     }
-    const slab = try gpa.alignedAlloc(u8, .of(Header), total_bytes);
+    return .{ .hdr_bytes = hdr_bytes, .total_bytes = total_bytes };
+}
+
+fn fillQueuedHeaders(slab: []align(@alignOf(Header)) u8, decoded: []const Header, hdr_bytes: usize, total_bytes: usize) []const Header {
     const out_hdrs: []Header = @as([*]Header, @ptrCast(slab.ptr))[0..decoded.len];
     var off: usize = hdr_bytes;
     for (decoded, 0..) |h, i| {
@@ -117,7 +133,7 @@ fn packQueuedHeaders(gpa: std.mem.Allocator, decoded: []const Header) !QueuedHea
         out_hdrs[i] = .{ .name = nm, .value = vl };
     }
     std.debug.assert(off == total_bytes);
-    return .{ .headers = out_hdrs, .slab = slab };
+    return out_hdrs;
 }
 
 /// Max DATA payload bytes coalesced into one `write_mu` acquisition + `w.flush()`
@@ -232,6 +248,8 @@ pub const Stream = struct {
     recv_cond: Io.Condition = .init,
     rx_buf: p2.RxRing = .{},
     queue: std.ArrayList(QueuedItem) = .empty,
+    hdr_slab: []align(@alignOf(Header)) u8 = &.{},
+    hdr_slab_in_use: bool = false,
     /// Read cursor into `queue`: `readEvent`/`readBody` advances this instead of
     /// `orderedRemove(0)` (`O(1)` per event). Backing array is cleared once drained.
     q_head: usize = 0,
@@ -295,6 +313,25 @@ pub const Stream = struct {
             self.queue.items.len = rem;
             self.q_head = 0;
         }
+    }
+
+    fn packHeadersLocked(self: *Stream, gpa: std.mem.Allocator, decoded: []const Header) !QueuedHeaders {
+        if (decoded.len == 0) return .{ .headers = &.{} };
+        const sz = try measureQueuedHeaders(decoded);
+        if (!self.hdr_slab_in_use and sz.total_bytes <= max_pooled_hdr_slab_bytes) {
+            if (self.hdr_slab.len < sz.total_bytes) {
+                const cap = @min(max_pooled_hdr_slab_bytes, @max(sz.total_bytes, 512));
+                const new_slab = try gpa.alignedAlloc(u8, .of(Header), cap);
+                if (self.hdr_slab.len > 0) gpa.free(self.hdr_slab);
+                self.hdr_slab = new_slab;
+            }
+            const out_hdrs = fillQueuedHeaders(self.hdr_slab, decoded, sz.hdr_bytes, sz.total_bytes);
+            self.hdr_slab_in_use = true;
+            return .{ .headers = out_hdrs, .borrowed_from_stream = true };
+        }
+        const slab = try gpa.alignedAlloc(u8, .of(Header), sz.total_bytes);
+        const out_hdrs = fillQueuedHeaders(slab, decoded, sz.hdr_bytes, sz.total_bytes);
+        return .{ .headers = out_hdrs, .slab = slab };
     }
 
     /// Updates stream-level pending receive credit while `self.recv_mu` is held.
@@ -552,7 +589,7 @@ pub const Stream = struct {
                             out[i] = .{ .name = name, .value = value };
                         }
                         self.advanceQueue();
-                        qh.deinit(c.gpa);
+                        qh.release(self, c.gpa);
                         if (end_stream) flush_conn_eof = true;
                         return .{ .headers = .{ .sid = self.id, .headers = out, .end_stream = end_stream } };
                     },
@@ -854,10 +891,15 @@ pub const Stream = struct {
     fn freeQueued(self: *Stream, gpa: std.mem.Allocator) void {
         for (self.queue.items[self.q_head..]) |entry| {
             switch (entry.kind) {
-                .headers => |qh| qh.deinit(gpa),
+                .headers => |qh| qh.release(self, gpa),
                 .data => {},
             }
         }
+        if (self.hdr_slab.len > 0) {
+            gpa.free(self.hdr_slab);
+            self.hdr_slab = &.{};
+        }
+        self.hdr_slab_in_use = false;
         self.rx_buf.deinit(gpa);
         self.queue.deinit(gpa);
         self.queue = .empty;
@@ -867,9 +909,14 @@ pub const Stream = struct {
     fn resetForPool(self: *Stream, gpa: std.mem.Allocator, retain_cap: usize) void {
         for (self.queue.items[self.q_head..]) |entry| {
             switch (entry.kind) {
-                .headers => |qh| qh.deinit(gpa),
+                .headers => |qh| qh.release(self, gpa),
                 .data => {},
             }
+        }
+        std.debug.assert(!self.hdr_slab_in_use);
+        if (self.hdr_slab.len > max_pooled_hdr_slab_bytes) {
+            gpa.free(self.hdr_slab);
+            self.hdr_slab = &.{};
         }
         self.rx_buf.head = 0;
         self.rx_buf.len = 0;
@@ -1907,9 +1954,9 @@ pub const Client = struct {
         defer huge_stateless.deinit(self.gpa);
         const use_stateless = estimateMaxEncodedBytes(head) > max_block -| 64;
         if (use_stateless) {
-            try hpack.Encoder.encodeRequestEx(self.gpa, &huge_stateless, head.method, head.scheme, head.path, head.authority, head.protocol, head.headers);
+            try hpack.Encoder.encodeRequestExUnchecked(self.gpa, &huge_stateless, head.method, head.scheme, head.path, head.authority, head.protocol, head.headers);
             if (emit_prio) |ps| {
-                try hpack.Encoder.encodeTrailers(self.gpa, &huge_stateless, &.{.{ .name = "priority", .value = ps }});
+                try hpack.Encoder.encodeTrailersUnchecked(self.gpa, &huge_stateless, &.{.{ .name = "priority", .value = ps }});
             }
             if (huge_stateless.items.len > max_block -| 20) return error.HeadersTooLarge;
         }
@@ -1998,6 +2045,7 @@ pub const Client = struct {
         });
         const saved_rx = if (pooled_st != null) st.rx_buf else p2.RxRing{};
         const saved_q = if (pooled_st != null) st.queue else std.ArrayList(QueuedItem).empty;
+        const saved_hdr_slab: []align(@alignOf(Header)) u8 = if (pooled_st != null) st.hdr_slab else &.{};
         st.* = .{
             .client = self,
             .id = sid,
@@ -2006,6 +2054,7 @@ pub const Client = struct {
             .recv_window = p2.clampInitialWindow(self.cfg.initial_window_size),
             .rx_buf = saved_rx,
             .queue = saved_q,
+            .hdr_slab = saved_hdr_slab,
             .local_closed = .init(false),
             .is_head_request = std.mem.eql(u8, head.method, "HEAD"),
             .is_connect_request = std.mem.eql(u8, head.method, "CONNECT"),
@@ -2059,9 +2108,9 @@ pub const Client = struct {
             }
             break :blk @as(anyerror!void, fw.hpack_buf.appendSlice(self.gpa, huge_stateless.items));
         } else blk: {
-            fw.enc.encodeRequestEx(self.gpa, &fw.hpack_buf, head.method, head.scheme, head.path, head.authority, head.protocol, head.headers) catch |e| break :blk @as(anyerror!void, e);
+            fw.enc.encodeRequestExUnchecked(self.gpa, &fw.hpack_buf, head.method, head.scheme, head.path, head.authority, head.protocol, head.headers) catch |e| break :blk @as(anyerror!void, e);
             if (emit_prio) |ps| {
-                fw.enc.encodeTrailers(self.gpa, &fw.hpack_buf, &.{.{ .name = "priority", .value = ps }}) catch |e| break :blk @as(anyerror!void, e);
+                fw.enc.encodeTrailersUnchecked(self.gpa, &fw.hpack_buf, &.{.{ .name = "priority", .value = ps }}) catch |e| break :blk @as(anyerror!void, e);
             }
             break :blk @as(anyerror!void, {});
         };
@@ -2094,7 +2143,7 @@ pub const Client = struct {
             if (data_slice.len > 0) {
                 fw.writeDataFramesLocked(sid, data_slice, true, write_max) catch |e| break :blk e;
             }
-            fw.ctrl_unflushed = true;
+            fw.noteDeferredFlushLocked();
             break :blk null;
         } else if (p2.runTimed(self.io, fw.write_timeout_ms, writeOpenStreamThunk, .{
             fw,
@@ -2279,23 +2328,30 @@ pub const Client = struct {
                 self.kill();
                 return;
             }
-            const payload = self.borrowScratch(fh.length) catch {
-                self.kill();
-                return;
-            };
-            defer self.releaseScratch();
-            if (payload.len > 0) {
-                const read_res = if (self.r.bufferedLen() >= payload.len)
-                    self.r.readSliceAll(payload)
-                else if (fh.ftype == .data)
-                    self.readBytesProgressBounded(payload)
+            var used_scratch = false;
+            defer if (used_scratch) self.releaseScratch();
+            const payload: []const u8 = if (fh.length == 0)
+                &.{}
+            else if (self.r.buffered().len >= fh.length) blk: {
+                const buf = self.r.buffered()[0..fh.length];
+                self.r.toss(fh.length);
+                break :blk buf;
+            } else blk: {
+                const scratch = self.borrowScratch(fh.length) catch {
+                    self.kill();
+                    return;
+                };
+                used_scratch = true;
+                const read_res = if (fh.ftype == .data)
+                    self.readBytesProgressBounded(scratch)
                 else
-                    self.readBytesBoundedSince(payload, Io.Timestamp.now(self.io, .awake).nanoseconds);
+                    self.readBytesBoundedSince(scratch, Io.Timestamp.now(self.io, .awake).nanoseconds);
                 read_res catch {
                     self.kill();
                     return;
                 };
-            }
+                break :blk scratch;
+            };
             // Same framing rules as the server (SETTINGS sid/length, PING
             // length, WINDOW_UPDATE length, DATA/HEADERS on stream 0, ...):
             // a violation is a connection error (RFC 7540 §4/§6), so GOAWAY
@@ -2603,7 +2659,9 @@ pub const Client = struct {
                 const has_bg_reader = self.reader_thread != null or self.reader_group_started.load(.acquire);
                 defer _ = self.hdr_decode_arena.?.reset(if (has_bg_reader) .{ .retain_with_limit = 8 * 1024 } else .free_all);
 
-                const raw_hs = self.dec.decode(self.hdr_decode_arena.?.allocator(), hdr_block) catch |err| {
+                var hdr_scratch: [32]Header = undefined;
+                var hdr_overflow: std.ArrayList(Header) = .empty;
+                const raw_hs = self.dec.decodeScratch(self.hdr_decode_arena.?.allocator(), hdr_block, &hdr_scratch, &hdr_overflow) catch |err| {
                     // RFC 9113 §4.3: HPACK decode failure is connection-fatal; map
                     // `HeaderListTooLarge` to `ENHANCE_YOUR_CALM`.
                     const code: p2.ErrorCode = switch (err) {
@@ -2614,11 +2672,7 @@ pub const Client = struct {
                     self.sendGoaway(code);
                     return err;
                 };
-                const qh = packQueuedHeaders(self.gpa, raw_hs) catch |err| {
-                    self.sendGoaway(.internal_error);
-                    return err;
-                };
-                try self.deliver(fh.sid, .{ .headers = qh }, &[_]u8{}, fh.flags & p2.flag_end_stream != 0);
+                try self.deliver(fh.sid, .{ .headers = raw_hs }, &[_]u8{}, fh.flags & p2.flag_end_stream != 0);
             },
             .data => {
                 // Flow control counts the whole frame (pad octet + data + pad).
@@ -2704,7 +2758,7 @@ pub const Client = struct {
     /// a stream error — freed and RST — while the connection-level window is
     /// returned immediately, since closed streams still consume conn credit
     /// (RFC 7540 §6.9).
-    fn deliver(self: *Client, sid: u31, kind: QueuedKind, bytes: []const u8, end_stream: bool) !void {
+    fn deliver(self: *Client, sid: u31, kind: DeliverInput, bytes: []const u8, end_stream: bool) !void {
         const is_headers = (kind == .headers);
         const fc_cost: u32 = switch (kind) {
             .headers => 0,
@@ -2718,7 +2772,6 @@ pub const Client = struct {
                 if (s.peer_reset or s.peer_early_closed or (s.remote_closed and s.local_closed.load(.acquire))) {
                     s.recv_mu.unlock(self.io);
                     self.streams_mu.unlock(self.io);
-                    if (kind == .headers) kind.headers.deinit(self.gpa);
                     self.sendGoaway(.stream_closed);
                     return error.ProtocolError;
                 }
@@ -2741,7 +2794,6 @@ pub const Client = struct {
                 }
                 s.recv_mu.unlock(self.io);
                 self.streams_mu.unlock(self.io);
-                if (kind == .headers) kind.headers.deinit(self.gpa);
                 if (fc_cost > 0) {
                     const conn_amt = self.creditConnEx(fc_cost, end_stream, false);
                     self.writeWindowUpdates(conn_amt, 0, 0);
@@ -2760,13 +2812,12 @@ pub const Client = struct {
                 if (s.local_closed.load(.acquire)) {
                     s.recv_mu.unlock(self.io);
                     self.streams_mu.unlock(self.io);
-                    if (kind == .headers) kind.headers.deinit(self.gpa);
                     self.sendGoaway(.stream_closed);
                     return error.ProtocolError;
                 }
                 rst = .stream_closed;
             } else if (kind == .headers) {
-                switch (validateStreamHeaders(s, kind.headers.headers, end_stream)) {
+                switch (validateStreamHeaders(s, kind.headers, end_stream)) {
                     .ok => {},
                     .protocol_error => rst = .protocol_error,
                     .enhance_your_calm => rst = .enhance_your_calm,
@@ -2801,11 +2852,24 @@ pub const Client = struct {
             if (rst == null) {
                 var oom = false;
                 var rx_appended = false;
-                if (!is_headers and bytes.len > 0) {
-                    s.rx_buf.appendSlice(self.gpa, bytes) catch {
-                        oom = true;
-                    };
-                    if (!oom) rx_appended = true;
+                var q_kind: QueuedKind = undefined;
+                if (is_headers) {
+                    if (s.packHeadersLocked(self.gpa, kind.headers)) |qh| {
+                        q_kind = .{ .headers = qh };
+                    } else |_| {
+                        s.recv_mu.unlock(self.io);
+                        self.streams_mu.unlock(self.io);
+                        self.sendGoaway(.internal_error);
+                        return error.OutOfMemory;
+                    }
+                } else {
+                    q_kind = .{ .data = kind.data };
+                    if (bytes.len > 0) {
+                        s.rx_buf.appendSlice(self.gpa, bytes) catch {
+                            oom = true;
+                        };
+                        if (!oom) rx_appended = true;
+                    }
                 }
                 if (!oom) {
                     // Coalesce adjacent small `.data` items onto the tail of `s.queue` up to
@@ -2829,20 +2893,18 @@ pub const Client = struct {
                         }
                     }
                     if (!coalesced) {
-                        s.queue.append(self.gpa, .{ .end_stream = end_stream, .kind = kind }) catch {
+                        s.queue.append(self.gpa, .{ .end_stream = end_stream, .kind = q_kind }) catch {
                             if (rx_appended) s.rx_buf.len -= bytes.len;
+                            if (is_headers) q_kind.headers.release(s, self.gpa);
                             oom = true;
                         };
                     }
                 }
                 if (oom) {
-                    if (kind == .headers) kind.headers.deinit(self.gpa);
                     s.recv_mu.unlock(self.io);
                     self.streams_mu.unlock(self.io);
                     return error.OutOfMemory;
                 }
-            } else {
-                if (kind == .headers) kind.headers.deinit(self.gpa);
             }
             if (rst) |code| {
                 s.aborted.store(true, .release);
@@ -2904,7 +2966,6 @@ pub const Client = struct {
             self.streams_mu.unlock(self.io);
             const idle = self.isIdleStream(sid);
             if (kind == .headers) {
-                kind.headers.deinit(self.gpa);
                 // RFC 9113 §5.1 / §5.1.1: HEADERS on an idle stream (even push
                 // id with ENABLE_PUSH=0, or client id never opened) is a
                 // connection PROTOCOL_ERROR. Frames for a stream we already
