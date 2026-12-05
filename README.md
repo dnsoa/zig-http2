@@ -1,6 +1,6 @@
 # zig-http2
 
-A dependency-free, transport-agnostic HTTP/2 (RFC 9113) and HPACK (RFC 7541) server and client library for Zig `0.17.0`'s `std.Io` model.
+A dependency-free, transport-agnostic HTTP/2 (RFC 9113) and HPACK (RFC 7541) server and client library for Zig `0.17.1`'s `std.Io` model.
 
 ## Features
 
@@ -26,7 +26,7 @@ A dependency-free, transport-agnostic HTTP/2 (RFC 9113) and HPACK (RFC 7541) ser
 
 ## Requirements
 
-- **Zig `0.17.0`** (uses `std.Io`, `@backingInt`, and `std.process.Init`).
+- **Zig `0.17.1`** (uses `std.Io`, `@backingInt`, and `std.process.Init`).
 
 ## Installation
 

@@ -548,6 +548,11 @@ pub const Context = struct {
     /// (e.g. negotiated TLS fingerprint, ALPN, or mTLS peer identity). Null for
     /// plain `serveConn`.
     conn_userdata: ?*anyopaque = null,
+    /// Optional per-stream opaque pointer persisted across an `InlineHandler`
+    /// fallback to `Server.handler` on the same stream (e.g. passing pre-parsed
+    /// request/WAF state allocated on `ctx.arena` without re-running side effects
+    /// on the worker pool). Always starts `null` for each new stream.
+    stream_userdata: ?*anyopaque = null,
     /// Streaming request-body reader. The HTTP/2 driver sets this so the handler
     /// can pull the body incrementally; null when there is no body.
     body_reader: ?BodyReader = null,
