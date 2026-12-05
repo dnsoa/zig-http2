@@ -488,6 +488,9 @@ const H2Stream = struct {
     /// `content-length` header value (`null` when omitted or body forbidden).
     committed_content_length: ?u64 = null,
     tx_body_bytes: u64 = 0,
+    /// Per-stream opaque pointer persisted from `InlineHandler` fallback into
+    /// `Server.handler` on the same stream; reset to `null` on stream acquire.
+    stream_userdata: ?*anyopaque = null,
 
     const deadline_none: i64 = std.math.maxInt(i64);
     const max_cond_wait_slice_ns: i64 = 24 * std.time.ns_per_hour;
@@ -5120,6 +5123,7 @@ fn tryRunInline(conn: *Connection, st: *H2Stream, il_fn: types.InlineHandler) bo
         .io = conn.io,
         .userdata = conn.srv.userdata,
         .conn_userdata = conn.conn_userdata,
+        .stream_userdata = st.stream_userdata,
         .body_reader = st.bodyReader(),
         .has_body = false,
         .client_ip = conn.client_ip,
@@ -5129,6 +5133,7 @@ fn tryRunInline(conn: *Connection, st: *H2Stream, il_fn: types.InlineHandler) bo
         .trailers_ctx = st,
         .trailers_fn = h2Trailers,
     };
+    defer st.stream_userdata = ctx.stream_userdata;
 
     const claimed = il_fn(&ctx) catch |err| {
         if (err == error.WouldBlockInline and !res.head_sent and !res.finished) {
@@ -5251,6 +5256,7 @@ fn runStream(st: *H2Stream) void {
         .io = conn.io,
         .userdata = conn.srv.userdata,
         .conn_userdata = conn.conn_userdata,
+        .stream_userdata = st.stream_userdata,
         .body_reader = st.bodyReader(),
         .has_body = st.has_body,
         .client_ip = conn.client_ip,
@@ -15661,20 +15667,27 @@ test "Server.inline_handler: pipelined batch coalescing, explicit false fallback
     const State = struct {
         inline_hits: std.atomic.Value(u32) = .init(0),
         worker_hits: std.atomic.Value(u32) = .init(0),
+        resume_hits: std.atomic.Value(u32) = .init(0),
 
         fn inlineHandle(ctx: *types.Context) anyerror!bool {
             const st: *@This() = @ptrCast(@alignCast(ctx.userdata.?));
+            if (ctx.stream_userdata != null) return error.UnexpectedStaleStreamUserdata;
             const p = ctx.req.path();
             if (std.mem.eql(u8, p, "/hit")) {
                 try ctx.res.send(200, "text/plain", "inline-ok");
                 _ = st.inline_hits.fetchAdd(1, .acq_rel);
                 return true;
             }
+            const tag = try ctx.arena.create(u32);
             if (std.mem.eql(u8, p, "/window-gated")) {
+                tag.* = 0x51a7_0002;
+                ctx.stream_userdata = tag;
                 try ctx.res.send(200, "text/plain", "needs-window-credit");
                 _ = st.inline_hits.fetchAdd(1, .acq_rel);
                 return true;
             }
+            tag.* = 0x51a7_0001;
+            ctx.stream_userdata = tag;
             return false;
         }
 
@@ -15682,10 +15695,15 @@ test "Server.inline_handler: pipelined batch coalescing, explicit false fallback
             const st: *@This() = @ptrCast(@alignCast(ctx.userdata.?));
             _ = st.worker_hits.fetchAdd(1, .acq_rel);
             const p = ctx.req.path();
+            const tag: *const u32 = @ptrCast(@alignCast(ctx.stream_userdata orelse return error.MissingStreamUserdata));
             if (std.mem.eql(u8, p, "/window-gated")) {
+                if (tag.* != 0x51a7_0002) return error.WrongStreamUserdata;
+                _ = st.resume_hits.fetchAdd(1, .acq_rel);
                 try ctx.res.send(200, "text/plain", "needs-window-credit");
                 return;
             }
+            if (tag.* != 0x51a7_0001) return error.WrongStreamUserdata;
+            _ = st.resume_hits.fetchAdd(1, .acq_rel);
             try ctx.res.send(200, "text/plain", "worker-ok");
         }
     };
@@ -15785,4 +15803,5 @@ test "Server.inline_handler: pipelined batch coalescing, explicit false fallback
     try testing.expectEqualStrings("needs-window-credit", body_out[0..body_len]);
     try testing.expectEqual(@as(u32, 4), state.inline_hits.load(.acquire));
     try testing.expectEqual(@as(u32, 2), state.worker_hits.load(.acquire));
+    try testing.expectEqual(@as(u32, 2), state.resume_hits.load(.acquire));
 }
