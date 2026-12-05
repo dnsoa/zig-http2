@@ -70,7 +70,8 @@ PY
 # 1a. Start zig-http2-bench-server (default Io.Select read path)
 ZIG_OUT="${TMP_DIR}/zig.out"
 PORT=0 ./zig-out/bin/zig-http2-bench-server >"${ZIG_OUT}" 2>&1 &
-PIDS+=($!)
+ZIG_PID=$!
+PIDS+=("${ZIG_PID}")
 ZIG_PORT=""
 for _ in $(seq 1 100); do
     if grep -q '^LISTENING ' "${ZIG_OUT}"; then
@@ -84,7 +85,8 @@ done
 # 1b. Start zig-http2-bench-server (production ReadDeadline poll() path — zero Io.Select on reads)
 ZIG_POLL_OUT="${TMP_DIR}/zig_poll.out"
 PORT=0 USE_POLL=1 ./zig-out/bin/zig-http2-bench-server >"${ZIG_POLL_OUT}" 2>&1 &
-PIDS+=($!)
+ZIG_POLL_PID=$!
+PIDS+=("${ZIG_POLL_PID}")
 ZIG_POLL_PORT=""
 for _ in $(seq 1 100); do
     if grep -q '^LISTENING ' "${ZIG_POLL_OUT}"; then
@@ -97,15 +99,18 @@ done
 
 # 2. Start nghttpd (if installed)
 NG_PORT=""
+NG_PID=""
 if command -v nghttpd >/dev/null 2>&1; then
     NG_PORT="$(pick_port)"
     nghttpd --no-tls -a 127.0.0.1 -d "${DOCROOT}" -n "${WORKERS}" -m 100 -w 20 -W 23 "${NG_PORT}" >"${TMP_DIR}/nghttpd.out" 2>&1 &
-    PIDS+=($!)
+    NG_PID=$!
+    PIDS+=("${NG_PID}")
     wait_tcp "${NG_PORT}"
 fi
 
 # 3. Start Go stdlib net/http h2c server (if Go >= 1.24 is installed)
 GO_PORT=""
+GO_PID=""
 if command -v go >/dev/null 2>&1; then
     cat > "${TMP_DIR}/go_h2c.go" <<'GO'
 package main
@@ -156,7 +161,8 @@ func main() {
 GO
     if go build -o "${TMP_DIR}/go_h2c" "${TMP_DIR}/go_h2c.go" 2>/dev/null; then
         "${TMP_DIR}/go_h2c" >"${TMP_DIR}/go.out" 2>&1 &
-        PIDS+=($!)
+        GO_PID=$!
+        PIDS+=("${GO_PID}")
         for _ in $(seq 1 100); do
             if grep -q '^LISTENING ' "${TMP_DIR}/go.out"; then
                 GO_PORT="$(awk '/^LISTENING / {print $2; exit}' "${TMP_DIR}/go.out")"
@@ -222,6 +228,21 @@ run_h2load_case "Mux 1c x 64s (44B)"        "/small" -t 1 -c 1 -m 64  -n 100000
 run_h2load_case "Multi-conn 8c x 32s (44B)" "/small" -t 4 -c 8 -m 32  -n 200000
 run_h2load_case "Medium 4c x 16s (64 KiB)"  "/64k"   -t 4 -c 4 -m 16  -n 20000
 run_h2load_case "Bulk DL 1c x 4s (1 MiB)"   "/1m"    -t 1 -c 1 -m 4   -n 512
+
+echo ""
+echo ">>> Post-Load Server Process RSS"
+printf "%-20s %13s\n" "server" "RSS (MiB)"
+printf "%s\n" "----------------------------------"
+for item in "zig-h2 (ReadDL):${ZIG_POLL_PID}" "zig-h2 (Select):${ZIG_PID}" "nghttpd:${NG_PID}" "go-net-http:${GO_PID}"; do
+    sname="${item%%:*}"
+    spid="${item##*:}"
+    if [[ -n "${spid}" ]]; then
+        rss_kb="$(ps -o rss= -p "${spid}" 2>/dev/null | awk '{print $1}')"
+        if [[ -n "${rss_kb}" ]]; then
+            awk -v n="${sname}" -v kb="${rss_kb}" 'BEGIN { printf "%-20s %10.2f MiB\n", n, kb / 1024.0 }'
+        fi
+    fi
+done
 
 # Part B: HPACK C microbenchmark vs libnghttp2
 if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists libnghttp2 && command -v cc >/dev/null 2>&1; then

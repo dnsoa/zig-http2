@@ -1162,6 +1162,7 @@ const Connection = struct {
     /// Reader-thread-only warm `H2Stream` + `Arena` for `Server.inline_handler`
     /// and pipelined batch timestamp cache (`0` outside buffered read batches).
     inline_stream: ?*H2Stream = null,
+    has_inline_stream: std.atomic.Value(bool) = .init(false),
     batch_now_ns: i64 = 0,
     /// Unacknowledged server `SETTINGS` frames sent (initialized to 1 for initial
     /// `sendOurSettings`). Unsolicited `SETTINGS(ACK)` frames count toward `flood`.
@@ -1361,6 +1362,7 @@ const Connection = struct {
     fn acquireInlineStream(self: *Connection, sid: u31) ?*H2Stream {
         if (self.inline_stream) |st| {
             self.inline_stream = null;
+            self.has_inline_stream.store(false, .monotonic);
             const saved_arena = st.arena_state;
             const saved_rx = st.rx_buf;
             st.* = .{
@@ -1383,10 +1385,11 @@ const Connection = struct {
     fn recycleInlineStream(self: *Connection, st: *H2Stream) void {
         std.debug.assert(!st.slot_counted and st.global_shard == null and st.rx_trailers.len == 0 and st.rx_buf.len == 0);
         if (self.inline_stream == null and self.effectiveStreamPoolCap() > 0 and !self.closing.load(.acquire)) {
-            if (!st.arena_state.reset(.{ .retain_with_limit = 32 * 1024 })) {
+            if (!st.arena_state.reset(.{ .retain_with_limit = 2 * 1024 })) {
                 _ = st.arena_state.reset(.free_all);
             }
             self.inline_stream = st;
+            self.has_inline_stream.store(true, .monotonic);
             return;
         }
         st.rx_buf.deinit(self.gpa);
@@ -1400,6 +1403,10 @@ const Connection = struct {
 
     inline fn effectiveStreamPoolCap(self: *const Connection) usize {
         return @min(@as(usize, self.srv.config.stream_pool_cap), stream_pool_cap);
+    }
+
+    inline fn workerStreamPoolCap(self: *const Connection) usize {
+        return self.effectiveStreamPoolCap() -| @intFromBool(self.has_inline_stream.load(.monotonic));
     }
 
     fn recycleStream(self: *Connection, st: *H2Stream) void {
@@ -1422,11 +1429,9 @@ const Connection = struct {
         if (st.rx_buf.buf.len > self.rxRetainCap()) {
             st.rx_buf.deinit(self.gpa);
         }
-        const pool_limit = self.effectiveStreamPoolCap();
+        const pool_limit = self.workerStreamPoolCap();
         if (pool_limit > 0 and !self.closing.load(.acquire)) {
-            // Retain up to 32 KiB (> 16 KiB `response_cork_watermark` + headers)
-            // so corked responses reuse the warm arena block without gpa churn.
-            if (!st.arena_state.reset(.{ .retain_with_limit = 32 * 1024 })) {
+            if (!st.arena_state.reset(.{ .retain_with_limit = 8 * 1024 })) {
                 _ = st.arena_state.reset(.free_all);
             }
             self.streams_mu.lockUncancelable(self.io);
@@ -4893,7 +4898,6 @@ fn buildRequestEx(arena: std.mem.Allocator, decoded: []const hpack.Header, allow
     var prio_single: []const u8 = "";
     var prio_total_len: usize = 0;
     var hdrs: std.ArrayList(types.Header) = .empty;
-    try hdrs.ensureTotalCapacity(arena, decoded.len + 1);
     var saw_regular = false;
 
     var seen_method = false;
@@ -4902,7 +4906,7 @@ fn buildRequestEx(arena: std.mem.Allocator, decoded: []const hpack.Header, allow
     var seen_authority = false;
     var seen_protocol = false;
 
-    for (decoded) |h| {
+    for (decoded, 0..) |h, idx| {
         if (h.name.len == 0) return error.BadRequest;
         if (!hpack.isStaticSlice(h.value) and !proto2.isValidFieldValue(h.value)) return error.BadRequest;
         if (h.name[0] == ':') {
@@ -4938,7 +4942,10 @@ fn buildRequestEx(arena: std.mem.Allocator, decoded: []const hpack.Header, allow
             }
             continue;
         }
-        saw_regular = true;
+        if (!saw_regular) {
+            saw_regular = true;
+            try hdrs.ensureTotalCapacityPrecise(arena, (decoded.len - idx) + @intFromBool(authority.len > 0));
+        }
         if (!hpack.isStaticSlice(h.name) and !proto2.isValidFieldName(h.name)) return error.BadRequest;
         if (isConnectionSpecificHeader(h.name)) return error.BadRequest;
         switch (h.name.len) {
@@ -5077,7 +5084,10 @@ fn buildRequestEx(arena: std.mem.Allocator, decoded: []const hpack.Header, allow
         } else {
             // No explicit host: synthesize one from :authority so callers that
             // route by host (e.g. a CDN's site lookup) work without extra logic.
-            try hdrs.append(arena, .{ .name = "host", .value = authority });
+            if (hdrs.capacity == 0) {
+                try hdrs.ensureTotalCapacityPrecise(arena, 1);
+            }
+            hdrs.appendAssumeCapacity(.{ .name = "host", .value = authority });
         }
     }
 
@@ -5182,9 +5192,9 @@ fn runStream(st: *H2Stream) void {
                 if (dc > 0) sendWindowUpdate(conn, 0, dc);
             }
             conn.noteOutboundActivity();
-            const pool_limit = conn.effectiveStreamPoolCap();
+            const pool_limit = conn.workerStreamPoolCap();
             if (pool_limit > 0) {
-                if (!st.arena_state.reset(.{ .retain_with_limit = 32 * 1024 })) {
+                if (!st.arena_state.reset(.{ .retain_with_limit = 8 * 1024 })) {
                     _ = st.arena_state.reset(.free_all);
                 }
             }
