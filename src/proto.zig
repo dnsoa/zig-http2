@@ -65,6 +65,12 @@ pub const min_continuation_frames: usize = 256;
 /// Inbound `WINDOW_UPDATE` increments smaller than this threshold are counted
 /// against `FloodGuard` to mitigate 1-byte silly-window amplification attacks.
 pub const small_window_update_threshold: i64 = 1024;
+/// Upper bound on unreplenished outbound `DATA` bytes carried over from closed
+/// streams to excuse legitimate in-flight post-`END_STREAM` stream-level
+/// `WINDOW_UPDATE` frames (RFC 9113 §5.1 / §6.9).
+pub const max_closed_window_update_credit: i64 = 256 * 1024 * 1024;
+/// Upper bound on banked one-shot post-close window-resize tokens across closed streams.
+pub const max_closed_window_update_tokens: u32 = 256;
 /// Default capacity ceiling retained in `RxRing` once fully drained (`len == 0`):
 /// `64 KiB` (`4 × 16 KiB` default frames, `>= 2 × our_max_frame_size`) avoids
 /// shrink/realloc churn across multi-frame bursts while still releasing large

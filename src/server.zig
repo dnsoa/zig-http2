@@ -419,6 +419,9 @@ const H2Stream = struct {
     req: types.Request,
     /// Flow-control window for DATA we send, guarded by `conn.send_mu`.
     send_window: i64,
+    unreplenished_tx: i64 = 0,
+    had_tx_data: std.atomic.Value(bool) = .init(false),
+    resize_wu_excused: std.atomic.Value(bool) = .init(false),
     /// Per-stream send wakeup condition (guarded by `conn.send_mu`) so stream-level
     /// `WINDOW_UPDATE`/`RST_STREAM` wakes only the target stream (`O(1)`).
     send_cond: Io.Condition = .init,
@@ -734,6 +737,10 @@ const H2Stream = struct {
                         const want: i64 = @intCast(@min(remaining, @as(usize, @intCast(@min(avail, batch_cap)))));
                         self.send_window -= want;
                         conn.send_window -= want;
+                        if (want > 0) {
+                            self.unreplenished_tx +|= want;
+                            self.had_tx_data.store(true, .release);
+                        }
                         break :blk .{ .n = @as(usize, @intCast(want)), .iw_gen = conn.peer_iw_reduce_gen.load(.monotonic) };
                     }
 
@@ -781,6 +788,10 @@ const H2Stream = struct {
                     const want: i64 = @intCast(@min(remaining, @as(usize, @intCast(@min(avail, quantum)))));
                     self.send_window -= want;
                     conn.send_window -= want;
+                    if (want > 0) {
+                        self.unreplenished_tx +|= want;
+                        self.had_tx_data.store(true, .release);
+                    }
                     const got: usize = @intCast(want);
                     stayed_in_sched = true;
                     if (off + got < total_len and self.priority.incremental) {
@@ -799,6 +810,7 @@ const H2Stream = struct {
                     // capped to RFC 9113 §6.9.1's 2^31-1 maximum in case a concurrent WINDOW_UPDATE landed.
                     self.send_window = @min(@as(i64, 0x7fff_ffff), self.send_window + @as(i64, @intCast(n)));
                     conn.send_window = @min(@as(i64, 0x7fff_ffff), conn.send_window + @as(i64, @intCast(n)));
+                    self.unreplenished_tx = @max(0, self.unreplenished_tx - @as(i64, @intCast(n)));
                     conn.send_cond.broadcast(conn.io);
                 }
                 conn.sched.remove(self);
@@ -1049,6 +1061,8 @@ const Connection = struct {
     send_mu: Io.Mutex = .init,
     send_cond: Io.Condition = .init,
     send_window: i64 = default_window,
+    closed_wu_credit: i64 = 0,
+    closed_wu_tokens: std.atomic.Value(u32) = .init(0),
     /// Incremented under `send_mu` whenever peer `SETTINGS_INITIAL_WINDOW_SIZE`
     /// decreases, so `writeDataVecBatchForStream` detects an unlocked-gap window
     /// reduction after `SETTINGS(ACK)` and retries without emitting over-window DATA.
@@ -1318,6 +1332,35 @@ const Connection = struct {
             .server_reset = server_reset,
         };
         self.early_closed_pos = (self.early_closed_pos + 1) % self.early_closed.len;
+    }
+
+    inline fn grantClosedWuToken(self: *Connection) void {
+        var cur = self.closed_wu_tokens.load(.monotonic);
+        while (cur < proto2.max_closed_window_update_tokens) {
+            cur = self.closed_wu_tokens.cmpxchgWeak(cur, cur + 1, .monotonic, .monotonic) orelse return;
+        }
+    }
+
+    inline fn tryConsumeClosedWuToken(self: *Connection) bool {
+        var cur = self.closed_wu_tokens.load(.monotonic);
+        while (cur > 0) {
+            cur = self.closed_wu_tokens.cmpxchgWeak(cur, cur - 1, .monotonic, .monotonic) orelse return true;
+        }
+        return false;
+    }
+
+    inline fn retireStreamClose(self: *Connection, st: *H2Stream) void {
+        if (st.had_tx_data.load(.acquire)) {
+            self.send_mu.lockUncancelable(self.io);
+            if (st.unreplenished_tx > 0) {
+                self.closed_wu_credit = @min(proto2.max_closed_window_update_credit, self.closed_wu_credit +| st.unreplenished_tx);
+                st.unreplenished_tx = 0;
+            }
+            self.send_mu.unlock(self.io);
+        }
+        if (!st.resize_wu_excused.load(.acquire)) {
+            self.grantClosedWuToken();
+        }
     }
 
     inline fn markStreamHalfClosed(self: *Connection, st: *H2Stream, bit: u8) void {
@@ -1697,6 +1740,7 @@ const Connection = struct {
             if (over_window) {
                 st.send_window = @min(@as(i64, 0x7fff_ffff), st.send_window + @as(i64, @intCast(byte_count)));
                 self.send_window = @min(@as(i64, 0x7fff_ffff), self.send_window + @as(i64, @intCast(byte_count)));
+                st.unreplenished_tx = @max(0, st.unreplenished_tx - @as(i64, @intCast(byte_count)));
                 self.send_cond.broadcast(self.io);
                 self.sched.wakeNext(self.io, self.send_window);
             }
@@ -1883,6 +1927,14 @@ const Connection = struct {
                 if (!inline_only or @as(usize, @intCast(want)) == body.len) {
                     st.send_window -= want;
                     self.send_window -= want;
+                    if (want > 0) {
+                        if (inline_only) {
+                            self.closed_wu_credit = @min(proto2.max_closed_window_update_credit, self.closed_wu_credit +| want);
+                        } else {
+                            st.unreplenished_tx +|= want;
+                            st.had_tx_data.store(true, .release);
+                        }
+                    }
                     reserved_n = @intCast(want);
                 }
             }
@@ -1905,6 +1957,11 @@ const Connection = struct {
                 self.send_mu.lockUncancelable(self.io);
                 st.send_window = @min(@as(i64, 0x7fff_ffff), st.send_window + @as(i64, @intCast(reserved_n)));
                 self.send_window = @min(@as(i64, 0x7fff_ffff), self.send_window + @as(i64, @intCast(reserved_n)));
+                if (inline_only) {
+                    self.closed_wu_credit = @max(0, self.closed_wu_credit - @as(i64, @intCast(reserved_n)));
+                } else {
+                    st.unreplenished_tx = @max(0, st.unreplenished_tx - @as(i64, @intCast(reserved_n)));
+                }
                 self.send_cond.broadcast(self.io);
                 self.sched.wakeNext(self.io, self.send_window);
                 self.send_mu.unlock(self.io);
@@ -3753,10 +3810,29 @@ fn handleWindowUpdate(conn: *Connection, fh: ParsedHeader, payload: []const u8) 
                         conn.wakeStreamSenderLocked(st);
                     } else {
                         st.send_window += incr;
+                        st.unreplenished_tx = @max(0, st.unreplenished_tx - incr);
                         updated_window = true;
                         if (st.send_window > 0) st.send_cond.broadcast(conn.io);
                     }
+                } else if (!charged_small) {
+                    // RFC 9113 §5.1 / §6.9: excuse in-flight post-END_STREAM WINDOW_UPDATEs
+                    // backed by transmitted DATA bytes (plus at most one resize per stream).
+                    if (st.unreplenished_tx >= incr) {
+                        st.unreplenished_tx -= incr;
+                    } else if (!st.resize_wu_excused.swap(true, .acq_rel)) {
+                        // Leave unreplenished_tx intact for trailing DATA replenishments.
+                    } else {
+                        st.unreplenished_tx = 0;
+                        ignored_closed = true;
+                    }
                 } else {
+                    ignored_closed = true;
+                }
+            } else if (!charged_small) {
+                if (conn.closed_wu_credit >= incr) {
+                    conn.closed_wu_credit -= incr;
+                } else if (!conn.tryConsumeClosedWuToken()) {
+                    conn.closed_wu_credit = 0;
                     ignored_closed = true;
                 }
             } else {
@@ -3785,6 +3861,8 @@ fn handleWindowUpdate(conn: *Connection, fh: ParsedHeader, payload: []const u8) 
             sendGoaway(conn, .enhance_your_calm);
             return false;
         }
+    } else if (!charged_small) {
+        conn.noteInboundRx(false);
     }
     if (stream_overflow) {
         rstStreamCode(conn, fh.sid, .flow_control_error);
@@ -4459,6 +4537,7 @@ fn handleHeaders(conn: *Connection, r: *Io.Reader, fh: ParsedHeader, first: []co
                 const dc = creditConnEx(conn, 0, true, false);
                 if (dc > 0) sendWindowUpdate(conn, 0, dc);
             }
+            conn.grantClosedWuToken();
             conn.recycleInlineStream(st);
             return;
         }
@@ -5206,6 +5285,7 @@ fn runStream(st: *H2Stream) void {
             var pooled = false;
             conn.streams_mu.lockUncancelable(conn.io);
             _ = conn.streams.remove(st.id);
+            conn.retireStreamClose(st);
             st.slot_counted = false;
             st.global_shard = null;
             if (pool_limit > 0 and conn.stream_pool_len < pool_limit and !conn.closing.load(.acquire)) {
@@ -5315,6 +5395,7 @@ fn removeCompletedStream(conn: *Connection, st: *H2Stream) bool {
     var early_closed = false;
     conn.streams_mu.lockUncancelable(conn.io);
     _ = conn.streams.remove(st.id);
+    conn.retireStreamClose(st);
     // After streams.remove, the reader can no longer deliver DATA/trailers to
     // `st`, so `rx_eof` is stable here.
     if (!st.rx_eof) {
@@ -15804,4 +15885,76 @@ test "Server.inline_handler: pipelined batch coalescing, explicit false fallback
     try testing.expectEqual(@as(u32, 4), state.inline_hits.load(.acquire));
     try testing.expectEqual(@as(u32, 2), state.worker_hits.load(.acquire));
     try testing.expectEqual(@as(u32, 2), state.resume_hits.load(.acquire));
+}
+
+test "server excuses post-END_STREAM WINDOW_UPDATEs backed by transmitted DATA while capping unbacked floods" {
+    const BulkHandler = struct {
+        fn handle(ctx: *types.Context) anyerror!void {
+            const payload: [65536]u8 = @splat('x');
+            try ctx.res.send(200, "application/octet-stream", &payload);
+        }
+    };
+
+    const fds = try newSocketPair();
+    errdefer _ = c.close(fds[1]);
+    var srv: Server = .{
+        .io = testing.io,
+        .gpa = testing.allocator,
+        .handler = BulkHandler.handle,
+        .config = .{ .max_control_frames_per_window = 4, .control_frame_window_ms = 10_000 },
+    };
+    var joined = false;
+    const th = try std.Thread.spawn(.{}, serveRawH2OnFd, .{ &srv, fds[0] });
+    defer {
+        srv.requestStop();
+        if (!joined) th.join();
+    }
+    defer _ = c.close(fds[1]);
+
+    var rbuf: [8192]u8 = undefined;
+    var wbuf: [8192]u8 = undefined;
+    var reader = peerStream(fds[1]).reader(testing.io, &rbuf);
+    var writer = peerStream(fds[1]).writer(testing.io, &wbuf);
+    try rawHandshake(&reader.interface, &writer.interface);
+
+    var set_iw: [6]u8 = undefined;
+    putSetting(&set_iw, set_initial_window_size, 4 * 1024 * 1024);
+    try writeFrame(&writer.interface, .settings, 0, 0, &set_iw);
+    var wu_conn: [4]u8 = undefined;
+    std.mem.writeInt(u32, &wu_conn, 4 * 1024 * 1024, .big);
+    try writeFrame(&writer.interface, .window_update, 0, 0, &wu_conn);
+    var set_ack = try readFrameOfType(testing.allocator, &reader.interface, .settings);
+    set_ack.deinit(testing.allocator);
+
+    try writeFrame(&writer.interface, .headers, flag_end_headers | flag_end_stream, 1, &trailers_req_block);
+    while (true) {
+        var f = try readFrameAlloc(testing.allocator, &reader.interface);
+        const es = f.header.sid == 1 and (f.header.flags & flag_end_stream) != 0;
+        f.deinit(testing.allocator);
+        if (es) break;
+    }
+
+    // 8 × 8 KiB post-END_STREAM WINDOW_UPDATEs (matching 64 KiB transmitted DATA, > limit=4) must be excused.
+    var wu8k: [4]u8 = undefined;
+    std.mem.writeInt(u32, &wu8k, 8192, .big);
+    for (0..8) |_| try writeFrame(&writer.interface, .window_update, 0, 1, &wu8k);
+
+    // Stream 3 succeeds with zero GOAWAY.
+    try writeFrame(&writer.interface, .headers, flag_end_headers | flag_end_stream, 3, &trailers_req_block);
+    while (true) {
+        var f = try readFrameAlloc(testing.allocator, &reader.interface);
+        defer f.deinit(testing.allocator);
+        try testing.expect(f.header.ftype != .goaway);
+        if (f.header.sid == 3 and (f.header.flags & flag_end_stream) != 0) break;
+    }
+
+    // Drain stream 3's 64 KiB credit + 2 resize tokens, then flood 5 unbacked WINDOW_UPDATEs (> limit=4).
+    for (0..8) |_| try writeFrame(&writer.interface, .window_update, 0, 3, &wu8k);
+    for (0..7) |_| writeFrame(&writer.interface, .window_update, 0, 3, &wu8k) catch break;
+    var ga = try readFrameOfType(testing.allocator, &reader.interface, .goaway);
+    defer ga.deinit(testing.allocator);
+    try testing.expectEqual(@backingInt(ErrorCode.enhance_your_calm), std.mem.readInt(u32, ga.payload[4..8], .big));
+    srv.requestStop();
+    th.join();
+    joined = true;
 }
