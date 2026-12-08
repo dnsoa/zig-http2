@@ -221,6 +221,9 @@ pub const Stream = struct {
     id: u31,
     /// Flow-control window for DATA we send, guarded by `client.send_mu`.
     send_window: i64,
+    unreplenished_tx: i64 = 0,
+    had_tx_data: std.atomic.Value(bool) = .init(false),
+    resize_wu_excused: std.atomic.Value(bool) = .init(false),
     /// Per-stream send wakeup condition (guarded by `client.send_mu`) so
     /// stream-level `WINDOW_UPDATE`/`RST_STREAM`/`cancel` wakes only this stream.
     send_cond: Io.Condition = .init,
@@ -430,6 +433,10 @@ pub const Stream = struct {
                     const want: i64 = @intCast(@min(remaining, @as(usize, @intCast(@min(avail, batch_cap)))));
                     self.send_window -= want;
                     c.conn_send_window -= want;
+                    if (want > 0) {
+                        self.unreplenished_tx +|= want;
+                        self.had_tx_data.store(true, .release);
+                    }
                     break :blk .{ .n = @as(usize, @intCast(want)), .iw_gen = c.peer_iw_reduce_gen.load(.monotonic) };
                 }
 
@@ -453,6 +460,10 @@ pub const Stream = struct {
                 const want: i64 = @intCast(@min(remaining, @as(usize, @intCast(@min(avail, quantum)))));
                 self.send_window -= want;
                 c.conn_send_window -= want;
+                if (want > 0) {
+                    self.unreplenished_tx +|= want;
+                    self.had_tx_data.store(true, .release);
+                }
                 const got: usize = @intCast(want);
                 stayed_in_sched = true;
                 if (off + got < total_len and self.priority.incremental) {
@@ -468,6 +479,7 @@ pub const Stream = struct {
                 if (err == error.StreamReset or err == error.StreamClosed) {
                     self.send_window = @min(@as(i64, 0x7fff_ffff), self.send_window + @as(i64, @intCast(n)));
                     c.conn_send_window = @min(@as(i64, 0x7fff_ffff), c.conn_send_window + @as(i64, @intCast(n)));
+                    self.unreplenished_tx = @max(0, self.unreplenished_tx - @as(i64, @intCast(n)));
                     c.send_cond.broadcast(c.io);
                 }
                 c.sched.remove(self);
@@ -1001,6 +1013,8 @@ pub const Client = struct {
     send_mu: Io.Mutex = .init,
     send_cond: Io.Condition = .init,
     conn_send_window: i64 = p2.default_window,
+    closed_wu_credit: i64 = 0,
+    closed_wu_tokens: std.atomic.Value(u32) = .init(0),
     /// Incremented under `send_mu` whenever peer `SETTINGS_INITIAL_WINDOW_SIZE`
     /// decreases, so `writeDataVecWindowForStream` detects an unlocked-gap window
     /// reduction after `SETTINGS(ACK)` and retries without emitting over-window DATA.
@@ -1651,6 +1665,7 @@ pub const Client = struct {
             if (over_window) {
                 st.send_window = @min(@as(i64, 0x7fff_ffff), st.send_window + @as(i64, @intCast(byte_count)));
                 self.conn_send_window = @min(@as(i64, 0x7fff_ffff), self.conn_send_window + @as(i64, @intCast(byte_count)));
+                st.unreplenished_tx = @max(0, st.unreplenished_tx - @as(i64, @intCast(byte_count)));
                 self.send_cond.broadcast(self.io);
                 self.sched.wakeNext(self.io, self.conn_send_window);
             }
@@ -2083,6 +2098,10 @@ pub const Client = struct {
                     const want: i64 = @intCast(@min(body.len, @as(usize, @intCast(@min(avail, cap)))));
                     st.send_window -= want;
                     self.conn_send_window -= want;
+                    if (want > 0) {
+                        st.unreplenished_tx +|= want;
+                        st.had_tx_data.store(true, .release);
+                    }
                     first_chunk = @intCast(want);
                 }
             }
@@ -2120,6 +2139,7 @@ pub const Client = struct {
             if (first_chunk > 0) {
                 self.send_mu.lockUncancelable(self.io);
                 self.conn_send_window = @min(@as(i64, 0x7fff_ffff), self.conn_send_window + @as(i64, @intCast(first_chunk)));
+                st.unreplenished_tx = 0;
                 self.send_cond.broadcast(self.io);
                 self.sched.wakeNext(self.io, self.conn_send_window);
                 self.send_mu.unlock(self.io);
@@ -2196,6 +2216,35 @@ pub const Client = struct {
         self.admit_mu.unlock(self.io);
     }
 
+    inline fn grantClosedWuToken(self: *Client) void {
+        var cur = self.closed_wu_tokens.load(.monotonic);
+        while (cur < p2.max_closed_window_update_tokens) {
+            cur = self.closed_wu_tokens.cmpxchgWeak(cur, cur + 1, .monotonic, .monotonic) orelse return;
+        }
+    }
+
+    inline fn tryConsumeClosedWuToken(self: *Client) bool {
+        var cur = self.closed_wu_tokens.load(.monotonic);
+        while (cur > 0) {
+            cur = self.closed_wu_tokens.cmpxchgWeak(cur, cur - 1, .monotonic, .monotonic) orelse return true;
+        }
+        return false;
+    }
+
+    inline fn retireStreamClose(self: *Client, st: *Stream) void {
+        if (st.had_tx_data.load(.acquire)) {
+            self.send_mu.lockUncancelable(self.io);
+            if (st.unreplenished_tx > 0) {
+                self.closed_wu_credit = @min(p2.max_closed_window_update_credit, self.closed_wu_credit +| st.unreplenished_tx);
+                st.unreplenished_tx = 0;
+            }
+            self.send_mu.unlock(self.io);
+        }
+        if (!st.resize_wu_excused.load(.acquire)) {
+            self.grantClosedWuToken();
+        }
+    }
+
     fn removeStream(self: *Client, sid: u31) void {
         self.streams_mu.lockUncancelable(self.io);
         if (self.isSealed()) {
@@ -2204,6 +2253,7 @@ pub const Client = struct {
         }
         if (self.streams.fetchRemove(sid)) |kv| {
             const st = kv.value;
+            self.retireStreamClose(st);
             st.recv_mu.lockUncancelable(self.io);
             const record_cancel = st.cancelled and !st.remote_closed and
                 st.reset == null and !st.goaway_refused and !st.peer_early_closed and st.recv_window > 0;
@@ -3179,10 +3229,27 @@ pub const Client = struct {
                             self.wakeStreamSenderLocked(st);
                         } else {
                             st.send_window += incr;
+                            st.unreplenished_tx = @max(0, st.unreplenished_tx - incr);
                             updated_window = true;
                             if (st.send_window > 0) st.send_cond.broadcast(self.io);
                         }
+                    } else if (!charged_small) {
+                        if (st.unreplenished_tx >= incr) {
+                            st.unreplenished_tx -= incr;
+                        } else if (!st.resize_wu_excused.swap(true, .acq_rel)) {
+                            // Leave unreplenished_tx intact for trailing DATA replenishments.
+                        } else {
+                            st.unreplenished_tx = 0;
+                            ignored_closed = true;
+                        }
                     } else {
+                        ignored_closed = true;
+                    }
+                } else if (!charged_small) {
+                    if (self.closed_wu_credit >= incr) {
+                        self.closed_wu_credit -= incr;
+                    } else if (!self.tryConsumeClosedWuToken()) {
+                        self.closed_wu_credit = 0;
                         ignored_closed = true;
                     }
                 } else {
